@@ -30,7 +30,11 @@ brew install lynns-lab/tap/xcode-mcpkit
 > curl -fsSL https://raw.githubusercontent.com/lynns-lab/homebrew-tap/5c7f776c81e8e520a481be34e46b3935c7e8d415/scripts/install-homebrew.sh | /bin/bash -s -- xcode-mcpkit
 > ```
 >
-> Restart the server and connected MCP clients afterward.
+> If Homebrew still provides `xcode-mcp-proxy-server` and you already have a
+> standalone `xcode-mcp-server`, migration stops without replacing the standalone
+> server or its helper. Retry when the formula provides `xcode-mcp-server`.
+>
+> After a successful migration, restart the server and connected MCP clients.
 
 With Homebrew set up, no additional `PATH` setting is needed.
 
