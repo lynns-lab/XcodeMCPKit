@@ -42,9 +42,11 @@ A rejected header returns `403`.
 
 ### Start a session
 
-1. Send `initialize` to `POST /mcp` with `Content-Type: application/json`. The response is always JSON. The server assigns a new `MCP-Session-Id` even if you supplied one. If shutdown is in progress, it returns `503`.
+1. Send `initialize` to `POST /mcp` with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. The response is always JSON. The server assigns a new `MCP-Session-Id` even if you supplied one. If shutdown is in progress, it returns `503`.
 2. Send that ID on every subsequent `POST`, `GET`, and `DELETE`. A missing ID returns `400`. An unknown or terminated session returns `404` before processing begins.
-3. If you send `MCP-Protocol-Version`, use the negotiated version. If you omit it, the server uses the version negotiated for the session. Without a negotiated version, it falls back to `2025-03-26` and returns `400` if that version is unsupported.
+3. Send a `notifications/initialized` notification to `POST /mcp` before calling tools. Include the session ID and set `MCP-Protocol-Version` to the negotiated version.
+
+The server checks the version on subsequent requests. If you omit it, the server uses the version negotiated for the session. Without a negotiated version, it falls back to `2025-03-26` and returns `400` if that version is unsupported.
 
 ### Send requests and receive progress
 
@@ -54,7 +56,9 @@ A notification or client response receives `202`. A request receives one JSON-RP
 
 To receive progress, include `text/event-stream` in `Accept` and set `params._meta.progressToken` to a unique string or integer for each request. Without event stream support, replies use JSON and omit progress. After initialization, a POST switches to an event stream when the request reports progress or takes more than 15 seconds. The stream carries keepalive comments every 15 seconds and ends with the response.
 
-Progress notifications appear only on the POST stream for their request token. They can be dropped if the client falls behind. Use a GET stream for other notifications from hosts used by the session. It sends a keepalive every 15 seconds. When the session buffer fills up, the oldest notification is dropped. The `dropped_notifications` count covers the entire session.
+Progress notifications appear only on the POST stream for their request token. They can be dropped if the client falls behind.
+
+To receive other notifications, open `GET /mcp` with the session ID and `Accept: text/event-stream`. Without this media type the server returns `406`. The stream sends a keepalive every 15 seconds. When the session buffer fills up, the oldest notification is dropped. The `dropped_notifications` count covers the entire session.
 
 ### End or resume a session
 

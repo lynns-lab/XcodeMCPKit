@@ -14,11 +14,19 @@ Standard acquisition does not operate Organizer.
 
 ## Start the report page
 
-Use Python 3.10+ and a server built from the same checkout as the reporter.
-The v0.27.3 server lacks the required crash tools. See
-[Build from source](../README.md#other-installation-options). These scripts have no third-party dependencies
-and are not installed by Homebrew. Start XcodeMCPKit using the
-[quick start](../README.md#quick-start), then run:
+Use Python 3.10+ and the reporter scripts in your checkout. The scripts
+have no third-party dependencies. Homebrew does not install them, and the
+v0.27.3 server lacks the required crash tools.
+
+[Build the server from the same checkout](../README.md#other-installation-options).
+Stop any running server. If you used the example installation directory,
+start the matching server by its full path.
+
+```bash
+"$HOME/.local/opt/xcode-mcpkit-dev/bin/xcode-mcp-server"
+```
+
+Leave it running. In another terminal, run the reporter from the repository root.
 
 ```bash
 python3 scripts/crash_report.py \
