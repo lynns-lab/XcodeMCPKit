@@ -42,7 +42,7 @@ A rejected header returns `403`.
 
 ### Start a session
 
-1. Send `initialize` to `POST /mcp` with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. The response is always JSON. The server assigns a new `MCP-Session-Id` even if you supplied one. If shutdown is in progress, it returns `503`.
+1. Send `initialize` to `POST /mcp` with `Content-Type: application/json` and `Accept: application/json, text/event-stream`. Check the HTTP status before decoding the body. A successful response contains JSON and a new `MCP-Session-Id` header. During shutdown, the server can return `503` with a plain-text body.
 2. Send that ID on every subsequent `POST`, `GET`, and `DELETE`. A missing ID returns `400`. An unknown or terminated session returns `404` before processing begins.
 3. Send a `notifications/initialized` notification to `POST /mcp` before calling tools. Include the session ID and set `MCP-Protocol-Version` to the negotiated version.
 
