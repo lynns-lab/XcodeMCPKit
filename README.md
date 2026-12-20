@@ -40,10 +40,13 @@ With Homebrew set up, no additional `PATH` setting is needed.
 
 ### Start the server
 
-Check which executable Homebrew installed with `brew list xcode-mcpkit`.
-If your version provides `xcode-mcp-proxy-server`, use that command in
-place of `xcode-mcp-server` below. See the [migration guide](Docs/migrations/native-backend.md#renamed-server-commands-and-products)
-when switching to the new name.
+Run `brew list xcode-mcpkit` to check which command you installed. If it
+lists `xcode-mcp-proxy-server`, start that command and follow the instructions
+for your installed version. For example, [v0.27.3](https://github.com/lynns-lab/XcodeMCPKit/blob/v0.27.3/README.md)
+lacks the tools required by the current crash reporter. To use the reporter
+from `main`, [build the server from the same checkout](#other-installation-options).
+
+Start the current server with the following command.
 
 ```bash
 xcode-mcp-server

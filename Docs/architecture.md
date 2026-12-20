@@ -37,7 +37,7 @@ The server checks `Host` and `Origin` on every route, including `/health`.
 A rejected header returns `403`.
 
 - If present, `Host` must name one IP address, `localhost`, or the configured listen host. The port can differ when you forward a connection.
-- A non-browser client may omit `Origin`. If present, it must be a single HTTP or HTTPS origin matching the listener's host and port. Empty, `null`, malformed, or cross-origin values are rejected.
+- A non-browser client can omit `Origin`. If present, use a single `http` origin with the listener's port, such as `http://localhost:8765`. HTTPS origins, paths, and `null` are rejected. A wildcard or loopback listener accepts only loopback origins. Other listeners require the configured host.
 - `/debug/hosts` and `/debug/reset` return `404` unless you enable `--debug-endpoints` and listen on loopback.
 
 ### Start a session
@@ -52,7 +52,7 @@ Send one JSON-RPC message per POST with `Content-Type: application/json`. Arrays
 
 A notification or client response receives `202`. A request receives one JSON-RPC response. If the host returns an invalid response, the client receives `-32603` (`invalid host response`).
 
-Include `text/event-stream` in `Accept` to receive progress. Without it, replies use JSON and omit progress. After initialization, a POST switches to an event stream when the request reports progress or takes more than 15 seconds. The stream carries keepalive comments every 15 seconds and ends with the response.
+To receive progress, include `text/event-stream` in `Accept` and set `params._meta.progressToken` to a unique string or integer for each request. Without event stream support, replies use JSON and omit progress. After initialization, a POST switches to an event stream when the request reports progress or takes more than 15 seconds. The stream carries keepalive comments every 15 seconds and ends with the response.
 
 Progress notifications appear only on the POST stream for their request token. They can be dropped if the client falls behind. Use a GET stream for other notifications from hosts used by the session. It sends a keepalive every 15 seconds. When the session buffer fills up, the oldest notification is dropped. The `dropped_notifications` count covers the entire session.
 

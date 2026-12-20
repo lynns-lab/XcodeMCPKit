@@ -14,7 +14,9 @@ Standard acquisition does not operate Organizer.
 
 ## Start the report page
 
-Use a checkout and Python 3.10+. These scripts have no third-party dependencies
+Use Python 3.10+ and a server built from the same checkout as the reporter.
+The v0.27.3 server lacks the required crash tools. See
+[Build from source](../README.md#other-installation-options). These scripts have no third-party dependencies
 and are not installed by Homebrew. Start XcodeMCPKit using the
 [quick start](../README.md#quick-start), then run:
 
