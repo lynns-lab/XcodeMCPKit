@@ -13,6 +13,9 @@ models in an owned headless process.
 
 ### Install
 
+If `brew tap` lists `lynnswap/tap` but not `lynns-lab/tap`, use
+`lynnswap/tap` in the commands below to avoid adding the same tap twice.
+
 For a new installation, use Homebrew or [pin a release with mise](#install-with-mise).
 
 ```bash
@@ -27,11 +30,23 @@ brew install lynns-lab/tap/xcode-mcpkit
 > curl -fsSL https://raw.githubusercontent.com/lynns-lab/homebrew-tap/5c7f776c81e8e520a481be34e46b3935c7e8d415/scripts/install-homebrew.sh | /bin/bash -s -- xcode-mcpkit
 > ```
 >
-> Restart the server and connected MCP clients afterward.
+> If Homebrew still provides `xcode-mcp-proxy-server` and you already have a
+> standalone `xcode-mcp-server`, migration stops without replacing the standalone
+> server or its helper. Retry when the formula provides `xcode-mcp-server`.
+>
+> After a successful migration, restart the server and connected MCP clients.
 
 With Homebrew set up, no additional `PATH` setting is needed.
 
 ### Start the server
+
+Run `brew list xcode-mcpkit` to check which command you installed. If it
+lists `xcode-mcp-proxy-server`, start that command and follow the instructions
+for your installed version. For example, [v0.27.3](https://github.com/lynns-lab/XcodeMCPKit/blob/v0.27.3/README.md)
+lacks the tools required by the current crash reporter. To use the reporter
+from `main`, [build the server from the same checkout](#other-installation-options).
+
+Start the current server with the following command.
 
 ```bash
 xcode-mcp-server
@@ -183,9 +198,11 @@ To uninstall, stop the server and run `brew uninstall xcode-mcpkit`.
 
 - [Configuration](Docs/configuration.md)
 - [Workspace and tool usage](Docs/usage.md)
+- [Crash reports](Docs/crash-reports.md)
 - [Troubleshooting](Docs/troubleshooting.md)
 - [Migration guides](Docs/migrations/README.md)
-- [Development and architecture](Docs/README.md)
+- [HTTP requests, sessions, and routing](Docs/architecture.md)
+- [Swift client, server, and testing libraries](Docs/README.md#use-the-swift-libraries)
 
 ## License
 

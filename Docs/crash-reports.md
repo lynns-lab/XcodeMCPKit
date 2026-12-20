@@ -14,9 +14,19 @@ Standard acquisition does not operate Organizer.
 
 ## Start the report page
 
-Use a checkout and Python 3.10+. These scripts have no third-party dependencies
-and are not installed by Homebrew. Start XcodeMCPKit using the
-[quick start](../README.md#quick-start), then run:
+Use Python 3.10+ and the reporter scripts in your checkout. The scripts
+have no third-party dependencies. Homebrew does not install them, and the
+v0.27.3 server lacks the required crash tools.
+
+[Build the server from the same checkout](../README.md#other-installation-options).
+Stop any running server. If you used the example installation directory,
+start the matching server by its full path.
+
+```bash
+"$HOME/.local/opt/xcode-mcpkit-dev/bin/xcode-mcp-server"
+```
+
+Leave it running. In another terminal, run the reporter from the repository root.
 
 ```bash
 python3 scripts/crash_report.py \
@@ -129,9 +139,3 @@ In Organizer mode, if a transport failure interrupts observation of a host job, 
 and state remain in `artifacts/*-job.json`. The report error identifies the job;
 use `WaitForOrganizerCrashSync` or `CancelOrganizerCrashSync` to resolve it before starting another
 collection. A failed HTTP request does not stop a host-owned job.
-
-## Verify changes to the reporter
-
-```bash
-python3 -B -m unittest discover -s scripts/tests -p 'test_crash_report*.py' -v
-```

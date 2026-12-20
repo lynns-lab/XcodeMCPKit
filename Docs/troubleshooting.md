@@ -93,8 +93,8 @@ For `Address already in use` / `errno: 48`, stop the known listener or use
 `xcode-mcp-server --force-restart` to replace a server on the selected port.
 
 Direct HTTP clients must send `Content-Type: application/json` for POST, and list
-`text/event-stream` in `Accept` to receive progress and slow replies as event
-streams. After initialize, use the
+`text/event-stream` in `Accept` for streamed replies. To request progress, also
+set `params._meta.progressToken` on the request. After initialize, use the
 server-issued `MCP-Session-Id`. An explicit `MCP-Protocol-Version` must match the
 negotiated supported version; omitted versions use the session's negotiation.
 See the [HTTP contract](architecture.md#streamable-http-contract).

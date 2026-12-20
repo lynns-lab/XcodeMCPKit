@@ -21,8 +21,8 @@ server, and package dependencies:
 | Discovery directory `XcodeMCPProxy` under the cache root | `XcodeMCPServer` |
 | `XCODE_MCP_PROXY_ENDPOINT` for `scripts/benchmark-live-server.py` | `XCODE_MCP_SERVER_ENDPOINT` |
 
-The Homebrew formula is still `xcode-mcpkit`; upgrading it replaces the
-`xcode-mcp-proxy-server` command with `xcode-mcp-server`. Upgrade the server and
+The Homebrew formula is still `xcode-mcpkit`. Run `brew list xcode-mcpkit`
+to check which server command your version installs. Upgrade the server and
 SDK clients together, because both look for the discovery record in the new
 directory.
 `--force-restart` recognizes only `xcode-mcp-server`, so stop a running
