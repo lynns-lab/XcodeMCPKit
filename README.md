@@ -13,6 +13,9 @@ models in an owned headless process.
 
 ### Install
 
+If `brew tap` lists `lynnswap/tap` but not `lynns-lab/tap`, use
+`lynnswap/tap` in the commands below to avoid adding the same tap twice.
+
 For a new installation, use Homebrew or [pin a release with mise](#install-with-mise).
 
 ```bash
