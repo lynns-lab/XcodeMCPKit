@@ -33,6 +33,11 @@ With Homebrew set up, no additional `PATH` setting is needed.
 
 ### Start the server
 
+Check which executable Homebrew installed with `brew list xcode-mcpkit`.
+If your version provides `xcode-mcp-proxy-server`, use that command in
+place of `xcode-mcp-server` below. See the [migration guide](Docs/migrations/native-backend.md#renamed-server-commands-and-products)
+when switching to the new name.
+
 ```bash
 xcode-mcp-server
 ```
@@ -183,9 +188,11 @@ To uninstall, stop the server and run `brew uninstall xcode-mcpkit`.
 
 - [Configuration](Docs/configuration.md)
 - [Workspace and tool usage](Docs/usage.md)
+- [Crash reports](Docs/crash-reports.md)
 - [Troubleshooting](Docs/troubleshooting.md)
 - [Migration guides](Docs/migrations/README.md)
-- [Development and architecture](Docs/README.md)
+- [HTTP requests, sessions, and routing](Docs/architecture.md)
+- [Swift client, server, and testing libraries](Docs/README.md#use-the-swift-libraries)
 
 ## License
 

@@ -2,22 +2,19 @@
 
 ## Use the server
 
-- [Quick start](../README.md#quick-start): install, start, and connect an MCP client.
-- [Workspace and tool usage](usage.md): find a workspace, run tools, and manage sessions.
-- [Crash reports](crash-reports.md): save dated reports for a selected period with a local button or CLI.
-- [Configuration](configuration.md): Xcode selection, CLI options, and environment settings.
-- [Troubleshooting](troubleshooting.md): connection, workspace, helper, and timeout errors.
-- [Migration](migrations/native-backend.md): update older tool calls, Swift APIs, and startup scripts.
+- [Install the server and connect an MCP client](../README.md#quick-start)
+- [Choose an Xcode installation and configure the server](configuration.md)
+- [Open workspaces, run tools, and manage sessions](usage.md)
+- [Save crash reports for a date range](crash-reports.md)
+- [Send HTTP requests and recover expired handles](architecture.md)
+- [Troubleshoot connections, workspaces, and timeouts](troubleshooting.md)
+- [Migrate tool calls, Swift APIs, and startup scripts](migrations/native-backend.md)
 
 ## Use the Swift libraries
 
-- [XcodeMCPKit](../Sources/XcodeMCPKit/README.md): discover and call MCP tools.
-- [XcodeMCPServerKit](../Sources/XcodeMCPServerKit/README.md): embed the server.
-- [XcodeMCPKitTesting](../Sources/XcodeMCPKitTesting/README.md): use the client API with an in-memory runtime.
+- [Call MCP tools with XcodeMCPKit](../Sources/XcodeMCPKit/README.md)
+- [Embed the server with XcodeMCPServerKit](../Sources/XcodeMCPServerKit/README.md)
+- [Test a client in memory with XcodeMCPKitTesting](../Sources/XcodeMCPKitTesting/README.md)
 
-## Maintain the project
-
-- [Architecture](architecture.md): public contracts, routing, sessions, and HTTP delivery.
-- [Maintainer guide](maintainer-architecture.md): module ownership, native integration constraints, and verification.
-- [Live tool verifier](../Sources/XcodeMCPToolVerifier/README.md): disposable fixtures and preview comparisons.
-- [Homebrew distribution](../Homebrew/README.md): release approval, publication, and recovery.
+To check a local server with a disposable copy of the sample workspace,
+run the [live tool verifier](../Sources/XcodeMCPToolVerifier/README.md).

@@ -129,9 +129,3 @@ In Organizer mode, if a transport failure interrupts observation of a host job, 
 and state remain in `artifacts/*-job.json`. The report error identifies the job;
 use `WaitForOrganizerCrashSync` or `CancelOrganizerCrashSync` to resolve it before starting another
 collection. A failed HTTP request does not stop a host-owned job.
-
-## Verify changes to the reporter
-
-```bash
-python3 -B -m unittest discover -s scripts/tests -p 'test_crash_report*.py' -v
-```
