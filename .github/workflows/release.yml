@@ -239,8 +239,9 @@ jobs:
     name: Test the prerelease Homebrew bottle
     needs: [prepare, assets, verify]
     if: github.event_name == 'push' && needs.prepare.outputs.prerelease == 'true'
-    # The disposable Xcode VMs do not include Homebrew or its package registry.
-    runs-on: xcode-27
+    runs-on: >-
+      ${{ github.repository_id == '1149680581' && github.repository_owner_id == '350999201' &&
+          'xcode-runnerkit-public' || 'xcode-27' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -251,6 +252,14 @@ jobs:
           artifact-ids: ${{ needs.assets.outputs.artifact_id }}
           path: release
           digest-mismatch: error
+      - name: Prepare the Homebrew prefix in the public VM
+        if: runner.environment == 'self-hosted'
+        uses: lynns-lab/homebrew-tap/.github/setup-vm-tools@0100ff93ec4109f9f9c3c20879602e2948b1c828 # homebrew-tap PR 104
+        with:
+          homebrew: 'true'
+      - name: Set up Homebrew in the public VM
+        if: runner.environment == 'self-hosted'
+        uses: Homebrew/actions/setup-homebrew@e99025eb970cfa124b8284a35463d87426917478 # 2026.09.28.1
       - name: Check the prerelease Formula in an isolated tap
         run: scripts/test-homebrew.sh release
 
