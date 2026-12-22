@@ -255,7 +255,7 @@ jobs:
         run: scripts/test-homebrew.sh release
 
   notes:
-    name: Generate release notes
+    name: Prepare release notes
     needs: [prepare, verify, check-formula]
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && needs.verify.result == 'success' &&
@@ -269,8 +269,12 @@ jobs:
     outputs:
       artifact_id: ${{ steps.notes.outputs.artifact-id }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
       - name: Install GitHub CLI in the public VM
-        if: runner.environment == 'self-hosted'
+        if: runner.environment == 'self-hosted' && !hashFiles(format('.github/release-notes/{0}.md', env.VERSION))
         working-directory: ${{ runner.temp }}
         run: |
           curl --fail --location --silent --show-error --retry 3 \
@@ -278,13 +282,13 @@ jobs:
           echo '1d64e18a3b08c9c22109179b4c7e71efee59851afdcf36a67f0dbedbb77dc509  gh.zip' | shasum -a 256 --check
           unzip -q gh.zip 'gh_2.108.0_macOS_arm64/bin/gh'
           echo "$RUNNER_TEMP/gh_2.108.0_macOS_arm64/bin" >> "$GITHUB_PATH"
-      - name: Generate the title and notes once for all publication attempts
+      - name: Prepare the title and notes once for all publication attempts
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -X POST \
-            -f tag_name="$VERSION" -f target_commitish="$TAG_COMMIT" > notes.json
+          python3 scripts/release.py notes --repo "$GITHUB_REPOSITORY" \
+            --version "$VERSION" --target "$TAG_COMMIT" > notes.json
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         id: notes
         with:

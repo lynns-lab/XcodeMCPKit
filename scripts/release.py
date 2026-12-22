@@ -110,6 +110,18 @@ def matching_releases(github, tag):
         page += 1
 
 
+def release_notes(github, tag, sha, directory):
+    is_prerelease(tag)
+    path = directory / f"{tag}.md"
+    try:
+        body = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return github.api("releases/generate-notes", "POST", dict(tag_name=tag, target_commitish=sha))
+    if not body.strip():
+        raise ReleaseError(f"Empty release notes in {path}.")
+    return dict(name=tag, body=body)
+
+
 def publish_tagged(github, tag, sha, run_id, paths, notes):
     prerelease = is_prerelease(tag)
     check_sha(sha)
@@ -317,6 +329,10 @@ def verify_homebrew_ready(github, tag, release_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    prepare = commands.add_parser("notes", help="Use the tagged Markdown or generate release notes")
+    prepare.add_argument("--repo", required=True)
+    prepare.add_argument("--version", required=True)
+    prepare.add_argument("--target", required=True)
     tagged = commands.add_parser("publish-tagged", help="Publish or resume a tagged release")
     tagged.add_argument("--repo", required=True)
     tagged.add_argument("--version", required=True)
@@ -336,6 +352,10 @@ def main():
         homebrew.add_argument("--github-output", type=Path)
     arguments = parser.parse_args()
     try:
+        if arguments.command == "notes":
+            print(json.dumps(release_notes(GitHub(arguments.repo), arguments.version, arguments.target,
+                                           Path(".github/release-notes"))))
+            return 0
         if arguments.command == "dispatch-tap":
             dispatch_tap(GitHub(HOMEBREW_TAP), arguments.source_repository, arguments.version,
                          arguments.target, arguments.release_dir)

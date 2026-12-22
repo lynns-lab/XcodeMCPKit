@@ -36,6 +36,31 @@ class TaggedPublicationTests(unittest.TestCase):
         release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths,
                                dict(name=self.tag, body="Generated notes"))
 
+    def test_publishes_the_tagged_markdown_verbatim(self):
+        directory = self.paths[0].parent
+        body = "## Example\n\n- Run `example` for “こんにちは”.\n"
+        (directory / f"{self.tag}.md").write_text(body, encoding="utf-8")
+        notes = release.release_notes(self.github, self.tag, self.sha, directory)
+        self.github.api.assert_not_called()
+        self.release["body"] = f"<!-- XcodeMCPKit release run 123 at {self.sha} -->\n\n{body}"
+        self.release["assets"] = [self.asset(path) for path in self.paths]
+        self.github.api.side_effect = [self.release, dict(self.release, draft=False)]
+        release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
+        self.assertEqual(self.github.api.call_args.args[2]["body"], self.release["body"])
+
+    def test_generates_notes_only_when_the_tag_has_no_file(self):
+        directory = self.paths[0].parent
+        (directory / "v1.2.2.md").write_text("Earlier release")
+        self.github.api.return_value = dict(name=self.tag, body="Generated notes")
+        self.assertEqual(release.release_notes(self.github, self.tag, self.sha, directory),
+                         self.github.api.return_value)
+        self.github.api.assert_called_once_with("releases/generate-notes", "POST",
+                                                dict(tag_name=self.tag, target_commitish=self.sha))
+        (directory / f"{self.tag}.md").write_text("  \n")
+        with self.assertRaises(release.ReleaseError):
+            release.release_notes(self.github, self.tag, self.sha, directory)
+        self.github.api.assert_called_once()
+
     def test_creates_draft_then_publishes_verified_assets(self):
         self.matches.return_value = []
         uploaded = dict(self.release, assets=[self.asset(path) for path in self.paths])
