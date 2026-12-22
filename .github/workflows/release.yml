@@ -93,7 +93,7 @@ jobs:
           compression-level: 0
 
   sign:
-    name: Sign and notarize release archive
+    name: Sign, notarize and verify the release archive
     needs: [tests, package]
     if: github.repository_id == '1149680581' && github.repository_owner_id == '350999201'
     runs-on: xcode-runnerkit-public
@@ -104,7 +104,10 @@ jobs:
       id-token: write
     outputs:
       artifact_id: ${{ steps.archive.outputs.artifact-id }}
+      sha256: ${{ steps.distribution.outputs.sha256 }}
     steps:
+      - name: Authorize Apple ticket lookup for this signing VM
+        run: xcode-runner host vm authorize-release --signing
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -121,54 +124,31 @@ jobs:
           echo "75a79b7955418d3e136864a0b388b62083f0502f753a59873aa3a38f8dc78641  $RUNNER_TEMP/sign-release.swift" | shasum -a 256 --check
           ditto -x -k unsigned.zip "$RUNNER_TEMP"
           scripts/sign-release.sh sign "$RUNNER_TEMP/xcode-mcpkit" "$PWD/signed.zip" "$RUNNER_TEMP/sign-release.swift"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        id: archive
-        with:
-          name: notarized-zip-${{ github.run_attempt }}
-          path: signed.zip
-          if-no-files-found: error
-          retention-days: ${{ github.event_name == 'push' && 35 || 1 }}
-          compression-level: 0
-
-  staple:
-    name: Staple the native host and verify the distribution
-    needs: sign
-    # The public VM does not need network access to Apple or the signing keys.
-    runs-on: xcode-27
-    timeout-minutes: 15
-    outputs:
-      artifact_id: ${{ steps.signed.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
-          digest-mismatch: error
-      - name: Attach the ticket and package the signed release
+      - name: Attach the ticket and verify the packaged distribution
+        id: distribution
         env:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
-          ditto -x -k signed.zip "$RUNNER_TEMP"
-          scripts/sign-release.sh package "$RUNNER_TEMP/xcode-mcpkit" "$PWD/$BINARY_ASSET"
-          mkdir "$RUNNER_TEMP/distribution"
+          mkdir "$RUNNER_TEMP/signed" "$RUNNER_TEMP/distribution"
+          ditto -x -k signed.zip "$RUNNER_TEMP/signed"
+          scripts/sign-release.sh package "$RUNNER_TEMP/signed/xcode-mcpkit" "$PWD/$BINARY_ASSET"
           tar -xzf "$BINARY_ASSET" -C "$RUNNER_TEMP/distribution"
           scripts/sign-release.sh verify "$RUNNER_TEMP/distribution"
+          digest=$(shasum -a 256 "$BINARY_ASSET")
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        id: signed
-        if: github.event_name == 'push'
+        id: archive
         with:
           name: signed-macos-arm64-${{ github.run_attempt }}
           path: ${{ env.BINARY_ASSET }}
           if-no-files-found: error
-          retention-days: 35
+          retention-days: ${{ github.event_name == 'push' && 35 || 1 }}
           compression-level: 0
 
   assets:
     name: Prepare the release and Homebrew Formula
     if: github.event_name == 'push'
-    needs: [prepare, staple]
+    needs: [prepare, sign]
     runs-on: >-
       ${{ github.repository_id == '1149680581' && github.repository_owner_id == '350999201' &&
           'xcode-runnerkit-public' || 'ubuntu-24.04' }}
@@ -190,7 +170,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          artifact-ids: ${{ needs.staple.outputs.artifact_id }}
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
           digest-mismatch: error
       - name: Prepare source and Formula
         env:
@@ -214,7 +194,52 @@ jobs:
 
   verify:
     name: Verify the signed release archive
-    needs: [prepare, assets]
+    needs: [sign, assets]
+    # Manual signing checks skip release preparation and use the signing job's archive directly.
+    if: >-
+      ${{ !cancelled() && needs.sign.result == 'success' &&
+          (github.event_name == 'workflow_dispatch' || needs.assets.result == 'success') }}
+    runs-on: xcode-runnerkit-public
+    timeout-minutes: 25
+    steps:
+      - name: Set up Python 3.13 in the public VM
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o python.tar.gz \
+            'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz'
+          echo 'd48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8  python.tar.gz' | shasum -a 256 --check
+          tar -xzf python.tar.gz
+          echo "$RUNNER_TEMP/python/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ github.event_name == 'push' && needs.assets.outputs.artifact_id || needs.sign.outputs.artifact_id }}
+          path: release
+          digest-mismatch: error
+      - name: Verify the release files and the exact archive checked by Gatekeeper
+        env:
+          SIGNED_SHA256: ${{ needs.sign.outputs.sha256 }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python3 scripts/package_release.py verify --version "$VERSION" --release-dir release
+          fi
+          echo "$SIGNED_SHA256  release/$BINARY_ASSET" | shasum -a 256 --check
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+        with:
+          version: 2026.10.3
+          sha256: 0999bd4943523ccdbd149b5ad4080281536801b3f6406ac4495699bd0310969c
+          install: false
+          cache: false
+      - name: Install through mise and exercise MCP
+        run: python3 scripts/test-mise.py release --version "$VERSION"
+
+  check-formula:
+    name: Test the prerelease Homebrew bottle
+    needs: [prepare, assets, verify]
+    if: github.event_name == 'push' && needs.prepare.outputs.prerelease == 'true'
+    # The disposable Xcode VMs do not include Homebrew or its package registry.
     runs-on: xcode-27
     timeout-minutes: 25
     steps:
@@ -226,29 +251,15 @@ jobs:
           artifact-ids: ${{ needs.assets.outputs.artifact_id }}
           path: release
           digest-mismatch: error
-      - name: Verify the extracted distribution
-        env:
-          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
-        run: |
-          python3 scripts/package_release.py verify --version "$VERSION" --release-dir release
-          mkdir "$RUNNER_TEMP/distribution"
-          tar -xzf "release/$BINARY_ASSET" -C "$RUNNER_TEMP/distribution"
-          scripts/sign-release.sh verify "$RUNNER_TEMP/distribution"
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
-        with:
-          version: 2026.10.3
-          sha256: 0999bd4943523ccdbd149b5ad4080281536801b3f6406ac4495699bd0310969c
-          install: false
-          cache: false
-      - name: Install through mise and exercise MCP
-        run: python3 scripts/test-mise.py release --version "$VERSION"
       - name: Check the prerelease Formula in an isolated tap
-        if: needs.prepare.outputs.prerelease == 'true'
         run: scripts/test-homebrew.sh release
 
   notes:
     name: Generate release notes
-    needs: [prepare, verify]
+    needs: [prepare, verify, check-formula]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && needs.verify.result == 'success' &&
+          (needs.prepare.outputs.prerelease == 'false' || needs.check-formula.result == 'success') }}
     runs-on: >-
       ${{ github.repository_id == '1149680581' && github.repository_owner_id == '350999201' &&
           'xcode-runnerkit-public' || 'ubuntu-24.04' }}
