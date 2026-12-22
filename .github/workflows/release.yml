@@ -117,7 +117,7 @@ jobs:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/sign-release.swift" \
-            https://raw.githubusercontent.com/lynns-lab/XcodeHomeCloud/f3a375efbc77c508be5fa99703fbc6ce383f37f6/Scripts/sign-release.swift
+            https://raw.githubusercontent.com/lynns-lab/XcodeHomeCloud/93eb2b1a303a2c54b940210d0ae06e91caf63bc0/Scripts/sign-release.swift
           echo "75a79b7955418d3e136864a0b388b62083f0502f753a59873aa3a38f8dc78641  $RUNNER_TEMP/sign-release.swift" | shasum -a 256 --check
           ditto -x -k unsigned.zip "$RUNNER_TEMP"
           scripts/sign-release.sh sign "$RUNNER_TEMP/xcode-mcpkit" "$PWD/signed.zip" "$RUNNER_TEMP/sign-release.swift"
