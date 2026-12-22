@@ -296,6 +296,9 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, assets, notes]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && needs.prepare.result == 'success' &&
+          needs.assets.result == 'success' && needs.notes.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -325,7 +328,9 @@ jobs:
   homebrew:
     name: Request Homebrew update after publication
     needs: [prepare, assets, publish]
-    if: needs.prepare.outputs.prerelease == 'false'
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && needs.prepare.result == 'success' &&
+          needs.prepare.outputs.prerelease == 'false' && needs.assets.result == 'success' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: release-publish
     steps:
