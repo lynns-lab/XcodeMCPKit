@@ -4,6 +4,7 @@ import os
 import subprocess
 from pathlib import Path
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -81,35 +82,76 @@ class TaggedPublicationTests(unittest.TestCase):
         self.github.upload.assert_not_called()
         self.github.api.assert_not_called()
 
-class SigningCleanupTests(unittest.TestCase):
-    def test_empty_search_list_is_restored_after_identity_lookup_fails(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "libexec/XcodeMCPNativeHost.app").mkdir(parents=True)
-            (root / "libexec/xcode-mcp-server").touch()
-            temporary = root / "credentials"
-            temporary.mkdir()
-            for name, script in {
-                "base64": "cat",
-                "security": """echo "$1 $#" >> "$CALLS"
-case "$1" in
-  create-keychain) touch "$4" ;;
-  find-identity) exit 17 ;;
-esac""",
-            }.items():
-                tool = root / name
-                tool.write_text("#!/bin/sh\n" + script + "\n")
-                tool.chmod(0o755)
-            env = dict(os.environ, PATH=f"{root}:/usr/bin:/bin", CALLS=str(root / "calls"),
-                       TMPDIR=str(temporary), APPLE_TEAM_ID="TEST", DEVELOPER_ID_P12_BASE64="test",
-                       DEVELOPER_ID_P12_PASSWORD="test", NOTARY_API_PRIVATE_KEY="test",
-                       NOTARY_API_KEY_ID="test", NOTARY_API_ISSUER_ID="test")
-            result = subprocess.run(["/bin/bash", Path(release.__file__).with_name("sign-release.sh"),
-                                     "sign", root, root / release.BINARY_ARCHIVE],
-                                    env=env, capture_output=True, text=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertNotIn("unbound variable", result.stderr)
-            calls = (root / "calls").read_text().splitlines()
-            self.assertIn("find-identity 5", calls)
-            self.assertEqual(calls[-2:], ["list-keychains 4", "delete-keychain 2"])
-            self.assertEqual(list(temporary.iterdir()), [])
+
+class ReleaseSigningTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.prefix = self.root / "staged product"
+        self.host = Path("libexec/XcodeMCPNativeHost.app")
+        self.code = [Path("libexec/xcode-mcp-server"), Path("libexec/xcode-mcp-runtime/libSupport.dylib"),
+                     self.host / "Contents/Frameworks/libHost.dylib",
+                     self.host / "Contents/Resources/PreviewRenderer/macosx-arm64/XcodeMCPPreviewRenderer"]
+        for path in [*self.code, self.host / "Contents/Resources/data.txt"]:
+            (self.prefix / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.prefix / path).touch()
+        (self.prefix / "bin").mkdir()
+        (self.prefix / "bin/xcode-mcp-server").symlink_to("../libexec/xcode-mcp-server")
+        self.calls = self.root / "calls"
+        self.archive = self.root / release.BINARY_ARCHIVE
+        self.env = dict(PATH=f"{self.root}:/usr/bin:/bin", APPLE_TEAM_ID="TEST", CALLS=str(self.calls))
+        self.tool("codesign", 'echo "$@" >> "$CALLS"')
+
+    def tool(self, name, script):
+        path = self.root / name
+        path.write_text("#!/bin/sh\nset -eu\n" + script + "\n")
+        path.chmod(0o755)
+
+    def signing(self, operation, *args, check=True):
+        return subprocess.run(["/bin/bash", Path(release.__file__).with_name("sign-release.sh"),
+                               operation, self.prefix, *args], env=self.env, capture_output=True, text=True, check=check)
+
+    def test_signs_staged_targets_in_one_manager_request(self):
+        self.tool("swift", 'printf "%s\\n" "$@" > "$CALLS.request"')
+        output = self.root / "signed.zip"
+        self.signing("sign", output, "client.swift")
+        request = (self.root / "calls.request").read_text().splitlines()
+        self.assertEqual(request[:4], ["client.swift", "TEST", str(self.prefix), str(output)])
+        self.assertCountEqual(request[4:], [str(self.host), *map(str, self.code)])
+        self.assertCountEqual(self.calls.read_text().splitlines(),
+                              [f"--force --sign - --identifier com.lynnswap.XcodeMCPKit.{p.name} {self.prefix / p}"
+                               for p in self.code])
+
+    def test_manager_rejection_fails_the_signing_step(self):
+        self.tool("swift", "exit 17")
+        result = self.signing("sign", self.root / "signed.zip", "client.swift", check=False)
+        self.assertEqual(result.returncode, 17)
+
+    def test_packages_the_stapled_host_and_server_link(self):
+        self.tool("xcrun", 'test "$1 $2" = "stapler staple"\ntouch "$3/ticket"')
+        self.signing("package", self.archive)
+        with tarfile.open(self.archive) as archive:
+            self.assertTrue(archive.getmember(str(self.host / "ticket")).isfile())
+            self.assertEqual(archive.getmember("bin/xcode-mcp-server").linkname, "../libexec/xcode-mcp-server")
+
+    def test_verifies_nested_code_and_rejects_a_changed_host_identifier(self):
+        self.tool("codesign", r"""
+if [ "$1" = -d ]; then
+    case "$3" in
+        *.app) identifier=$HOST_ID ;;
+        *) identifier=com.lynnswap.XcodeMCPKit.${3##*/} ;;
+    esac
+    echo "$3" >> "$CALLS"
+    echo "Identifier=$identifier"
+    echo "TeamIdentifier=TEST"
+    echo "Authority=Developer ID Application: Fixture"
+    echo "CodeDirectory v=20500 flags=0x10000(runtime)"
+    echo "Timestamp=Example"
+fi""")
+        self.tool("xcrun", 'test "$1 $2" = "stapler validate"')
+        self.tool("spctl", 'test "$1" = "--assess"')
+        self.env["HOST_ID"] = "com.lynnswap.XcodeMCPNativeHost"
+        self.signing("verify")
+        self.assertCountEqual(self.calls.read_text().splitlines(),
+                              [str(self.prefix / path) for path in [self.host, *self.code]])
+        self.env["HOST_ID"] = "org.example.bundle"
+        self.assertNotEqual(self.signing("verify", check=False).returncode, 0)
