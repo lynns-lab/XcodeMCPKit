@@ -30,7 +30,7 @@ case "$platform" in
   iphonesimulator) sdk_name=iphonesimulator; triple=arm64-apple-ios18.4-simulator ;;
   appletvsimulator) sdk_name=appletvsimulator; triple=arm64-apple-tvos18.4-simulator ;;
   xrsimulator) sdk_name=xrsimulator; triple=arm64-apple-xros2.4-simulator ;;
-  watchsimulator) sdk_name=watchsimulator; triple=arm64-apple-watchos11.4-simulator ;;
+  watchsimulator) sdk_name=watchsimulator; triple=arm64-apple-watchos27.0-simulator ;;
   macosx) sdk_name=macosx; triple=arm64-apple-macos15.4 ;;
   maccatalyst) sdk_name=macosx; triple=arm64-apple-ios18.4-macabi ;;
   *) echo "Unsupported preview platform: $platform" >&2; exit 1 ;;

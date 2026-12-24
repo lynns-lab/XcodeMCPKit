@@ -107,7 +107,8 @@ final class NativeABI {
         var failure: OpaquePointer?
         let parameters = unsafe parameters.map(Optional.some)
         let result = try unsafe require(parameters.withUnsafeBufferPointer {
-            unsafe ABICreateSwiftAsyncCallInterface(result, $0.baseAddress, $0.count, nil, false, false, &failure)
+            // The extension getter takes an explicit conformance argument and uses the ordinary Swift calling convention.
+            unsafe ABICreateSwiftAsyncCallInterface(result, $0.baseAddress, $0.count, nil, false, false, false, &failure)
         }, failure: &failure)
         unsafe asyncInterfaces.append(result)
         return unsafe result

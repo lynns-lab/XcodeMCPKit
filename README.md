@@ -137,7 +137,7 @@ restart connected clients. To uninstall that version, run
 <details>
 <summary>Build from source</summary>
 
-To build `main` locally, use a Swift 6.3+ toolchain and install it in a separate
+To build `main` locally, use a Swift 6.4+ toolchain and install it in a separate
 directory:
 
 ```bash
