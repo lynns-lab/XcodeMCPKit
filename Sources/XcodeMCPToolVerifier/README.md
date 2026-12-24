@@ -73,7 +73,7 @@ Removed options are listed in the [migration guide](../../Docs/migrations/native
 
 The `previews` commands preserve the projects and source variants used to compare
 Apple's native `RenderPreview` with the headless renderer. Run them from the
-repository root with Swift 6.3 or later. The fixtures cover arm64 execution.
+repository root with Swift 6.4 or later. The fixtures cover arm64 execution.
 
 ```sh
 swift run xcode-mcp-tool-verifier previews list

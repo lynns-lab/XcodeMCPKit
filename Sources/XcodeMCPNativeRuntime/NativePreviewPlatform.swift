@@ -34,7 +34,7 @@ enum NativePreviewPlatform: String, CaseIterable {
         switch self {
         case .iOS, .tvOS: "18.4"
         case .visionOS: "2.4"
-        case .watchOS: "11.4"
+        case .watchOS: "27.0"
         case .macOS, .catalyst: "15.4"
         }
     }
@@ -43,7 +43,7 @@ enum NativePreviewPlatform: String, CaseIterable {
         case .iOS: "arm64-apple-ios18.4-simulator"
         case .tvOS: "arm64-apple-tvos18.4-simulator"
         case .visionOS: "arm64-apple-xros2.4-simulator"
-        case .watchOS: "arm64-apple-watchos11.4-simulator"
+        case .watchOS: "arm64-apple-watchos27.0-simulator"
         case .macOS: "arm64-apple-macos15.4"
         case .catalyst: "arm64-apple-ios18.4-macabi"
         }
