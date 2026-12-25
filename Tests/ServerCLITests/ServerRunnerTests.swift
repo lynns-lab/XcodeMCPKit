@@ -2,6 +2,7 @@ import XcodeMCPCore
 import Foundation
 import Testing
 import XcodeMCPKit
+import XcodeMCPServerTestSupport
 @testable import XcodeMCPServerKit
 @testable import XcodeMCPServerRuntime
 
@@ -359,14 +360,14 @@ struct ServerRunnerTests {
     @Test(.timeLimit(.minutes(1)))
     func aTerminationSignalShutsTheServerDown() async throws {
         let server = SignalStoppedServer()
-        let handlers = LockedBox<[@Sendable () -> Void]>([])
+        let handlers = LockedRecordedValues<@Sendable () -> Void>()
         let observing = LockedBox(false)
         let launcher = XcodeMCPServer.Launcher(dependencies: .init(
             makeServer: { _ in server },
             isAddressAlreadyInUse: { _ in false },
             observeTerminationSignals: { handler in
-                handlers.withValue { $0.append(handler) }
                 observing.withValue { $0 = true }
+                handlers.append(handler)
                 return { observing.withValue { $0 = false } }
             }
         ))
@@ -375,8 +376,9 @@ struct ServerRunnerTests {
             await launcher.run(arguments: ["xcode-mcp-server", "--listen", "127.0.0.1:9003"],
                                environment: [:], stdout: { _ in }, stderr: { _ in })
         }
-        while handlers.snapshot().isEmpty { await Task.yield() }
-        handlers.snapshot().first?()
+        defer { running.cancel() }
+        let terminate = try await handlers.nextValue(at: 0)
+        terminate()
 
         #expect(await running.value == 0)
         #expect(server.shutdownCount >= 1)
@@ -388,12 +390,12 @@ struct ServerRunnerTests {
     func aTerminationSignalDuringStartupShutsTheServerDown(cleanupFails: Bool) async throws {
         let server = StartBlockingServer(cleanupFails: cleanupFails)
         let errors = CapturedLines()
-        let handlers = LockedBox<[@Sendable () -> Void]>([])
+        let handlers = LockedRecordedValues<@Sendable () -> Void>()
         let launcher = XcodeMCPServer.Launcher(dependencies: .init(
             makeServer: { _ in server },
             isAddressAlreadyInUse: { _ in false },
             observeTerminationSignals: { handler in
-                handlers.withValue { $0.append(handler) }
+                handlers.append(handler)
                 return {}
             }
         ))
@@ -402,8 +404,10 @@ struct ServerRunnerTests {
             await launcher.run(arguments: ["xcode-mcp-server", "--listen", "127.0.0.1:9004"],
                                environment: [:], stdout: { _ in }, stderr: { errors.append($0) })
         }
-        while handlers.snapshot().isEmpty || !server.isStarting { await Task.yield() }
-        handlers.snapshot().first?()
+        defer { running.cancel() }
+        let terminate = try await handlers.nextValue(at: 0)
+        try await server.waitUntilStarting()
+        terminate()
 
         #expect(await running.value == (cleanupFails ? 1 : 0))
         #expect(server.shutdownCount >= 1)
@@ -509,12 +513,12 @@ private func runServer(
 struct TerminationSignalTests {
     @Test(.timeLimit(.minutes(1)))
     func aDeliveredTerminationSignalReachesTheHandler() async throws {
-        let calls = LockedBox(0)
-        let stop = TerminationSignals.observe { calls.withValue { $0 += 1 } }
+        let calls = LockedRecordedValues<Void>()
+        let stop = TerminationSignals.observe { calls.append(()) }
         defer { stop() }
         kill(getpid(), SIGTERM)
-        while calls.snapshot() == 0 { await Task.yield() }
-        #expect(calls.snapshot() == 1)
+        _ = try await calls.nextValue(at: 0)
+        #expect(calls.count() == 1)
     }
 
     @Test func overlappingObserversKeepTheirDispositionsUntilTheLastStops() {
@@ -625,16 +629,18 @@ private final class ShutdownFailingServer: XcodeMCPServer.LaunchServer {
 /// Starts only after it is shut down, which ends the start with an error.
 private final class StartBlockingServer: XcodeMCPServer.LaunchServer {
     private let stops = AsyncStream<Void>.makeStream()
-    private let state = LockedBox((starting: false, shutdowns: 0))
+    private let starts = LockedRecordedValues<Void>()
+    private let shutdowns = LockedBox(0)
     private let cleanupFails: Bool
 
     init(cleanupFails: Bool) { self.cleanupFails = cleanupFails }
 
-    var isStarting: Bool { state.snapshot().starting }
-    var shutdownCount: Int { state.snapshot().shutdowns }
+    var shutdownCount: Int { shutdowns.snapshot() }
+
+    func waitUntilStarting() async throws { _ = try await starts.nextValue(at: 0) }
 
     func start() async throws -> XcodeMCPServer.Endpoint {
-        state.withValue { $0.starting = true }
+        starts.append(())
         for await _ in stops.stream {}
         throw XcodeMCPServer.LifecycleError.shutdownInProgress
     }
@@ -644,7 +650,7 @@ private final class StartBlockingServer: XcodeMCPServer.LaunchServer {
     }
 
     func shutdown() async throws {
-        state.withValue { $0.shutdowns += 1 }
+        shutdowns.withValue { $0 += 1 }
         stops.continuation.finish()
         if cleanupFails { throw LaunchCleanupFailure.expected }
     }
