@@ -39,13 +39,13 @@ struct NativeCodeSnippet: Decodable {
         import func Darwin.exit
         import func CoreFoundation.CFRunLoopRun
 
-        @MainActor private func \(entry)_body() async throws {
+        @_Concurrency.MainActor private func \(entry)_body() async throws {
         \(codeSnippet)
         }
 
         @c(\(entry))
         public func \(entry)_main() {
-            Task { @MainActor in
+            _Concurrency.Task { @_Concurrency.MainActor in
                 do { try await \(entry)_body() }
                 catch {
                     Swift.print(error)

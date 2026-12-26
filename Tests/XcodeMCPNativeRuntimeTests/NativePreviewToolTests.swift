@@ -13,6 +13,7 @@ struct NativePreviewToolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("App.swift")
         let original = "fileprivate let base = 40\n" + (script ? "" : """
+        struct Task {}
         @main struct App {
             static let addition = 2
             static func main() { print("app entry point") }
@@ -51,7 +52,7 @@ struct NativePreviewToolTests {
                 "-serialize-diagnostics-path", diagnostics.path, "-o", object.path, "-vfsoverlay", overlay.path])
         let addition = script ? "addition" : "App.addition"
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
-            codeSnippet: "await Task.yield()\nprint(#filePath, base + \(addition))", purpose: "Read a file-private value", timeout: nil)
+            codeSnippet: "await _Concurrency.Task.yield()\nprint(#filePath, base + \(addition))", purpose: "Read a file-private value", timeout: nil)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let process = NativePreviewProcess(installation: installation, artifacts: directory)
             let program = try await snippet.build(source: source, target: target, platform: .macOS, directory: directory, process: process)
