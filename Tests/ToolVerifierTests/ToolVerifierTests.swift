@@ -121,8 +121,8 @@ struct ToolVerifierTests {
         #expect(Set(calls.map(\.name)) == Set(tools.map(\.name)))
     }
 
-    @Test(arguments: [false, true])
-    func coverageRequiresAFixtureTestRun(canRunTests: Bool) async throws {
+    @Test(arguments: ["unavailable", "notRun", "bundle", "executed"])
+    func coverageRequiresAFixtureTestRun(scenario: String) async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.outputRoot) }
         var tools = [
@@ -130,16 +130,20 @@ struct ToolVerifierTests {
             tool("XcodeCloseWorkspace", properties: ["workspaceIdentifier"]),
             tool("GetCodeCoverage", properties: ["workspaceIdentifier"]),
         ]
-        if canRunTests { tools.append(tool("RunAllTests", properties: ["workspaceIdentifier"])) }
+        if scenario != "unavailable" { tools.append(tool("RunAllTests", properties: ["workspaceIdentifier"])) }
         let runtime = XcodeMCPTestRuntime(tools: tools)
         await runtime.setToolHandler { call in
             if call.name == "XcodeOpenWorkspace" { return result(["workspaceIdentifier": "owned-native-id"]) }
-            if call.name == "RunAllTests" { return result(["xcresultBundlePath": "/Fixture.xcresult"]) }
+            if call.name == "RunAllTests" {
+                if scenario == "bundle" { return result(["xcresultBundlePath": "/Fixture.xcresult"]) }
+                if scenario == "executed" { return result(["counts": ["passed": 1]]) }
+                return result(["counts": ["notRun": 1, "passed": 0], "xcresultBundlePath": ""])
+            }
             return result(["message": "ok"])
         }
         #expect(try await !verify(runtime: runtime, fixture: fixture))
         let calls = await runtime.recordedToolCalls()
-        #expect(calls.contains { $0.name == "GetCodeCoverage" } == canRunTests)
+        #expect(calls.contains { $0.name == "GetCodeCoverage" } == ["bundle", "executed"].contains(scenario))
     }
 
     @Test func navigatorOperationsUseNativeCreatedDirectoryPath() async throws {

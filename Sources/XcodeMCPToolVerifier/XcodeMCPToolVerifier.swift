@@ -1063,7 +1063,11 @@ private struct VerificationState {
                 testIdentifier = test.identifier
             }
         case "RunSomeTests", "RunAllTests":
-            if record.status == .passed || parseFirstString(named: "xcresultBundlePath", from: rawResult) != nil {
+            let result = previewStructuredContent(rawResult)
+            let executed = ["passed", "failed", "expectedFailures"].contains {
+                (result?["counts"]?[$0]?.integerValue ?? 0) > 0
+            }
+            if executed || result?["xcresultBundlePath"]?.stringValue?.isEmpty == false {
                 hasTestResult = true
             }
         case "XcodeListTestPlans":
