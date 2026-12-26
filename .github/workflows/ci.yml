@@ -93,8 +93,12 @@ jobs:
           cache_id="$(xcodebuild -version | tr '\n ' '--' | tr -cd '[:alnum:]._-')"
           echo "cache-id=${cache_id}" >> "$GITHUB_OUTPUT"
 
+      # In the public VM pool, archive transfers cost more than the build work they save.
       - name: Restore SwiftPM build cache
         id: cache
+        if: >-
+          runner.environment != 'self-hosted' ||
+          github.repository_id != '1149680581' || github.repository_owner_id != '350999201'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
@@ -113,9 +117,9 @@ jobs:
         timeout-minutes: 15
         run: swift build --build-tests -Xswiftc -strict-concurrency=minimal
 
-      # All test groups use the local build. Only main seeds caches for future runs.
+      # All test groups use the local build.
       - name: Save SwiftPM build cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache.outcome == 'success' && steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build
