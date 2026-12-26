@@ -26,6 +26,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		000000000000000000000208 /* RemovalProbe.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = RemovalProbe.txt; sourceTree = "<group>"; };
 		000000000000000000000201 /* ProxyToolVerifierFixtureApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProxyToolVerifierFixtureApp.swift; sourceTree = "<group>"; };
 		000000000000000000000202 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		000000000000000000000203 /* VerifierCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VerifierCore.swift; sourceTree = "<group>"; };
@@ -69,6 +70,7 @@
 				000000000000000000000201 /* ProxyToolVerifierFixtureApp.swift */,
 				000000000000000000000202 /* ContentView.swift */,
 				000000000000000000000203 /* VerifierCore.swift */,
+				000000000000000000000208 /* RemovalProbe.txt */,
 				000000000000000000000204 /* Localizable.xcstrings */,
 				ABB339CD2FF20387003D6ED1 /* ProxyToolVerifierFixture-InfoPlist.xcstrings */,
 			);
