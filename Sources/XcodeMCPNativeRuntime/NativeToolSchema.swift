@@ -18,10 +18,11 @@ package struct NativeTool: Equatable, Sendable {
     // Xcode's native ToolSchema omits annotations, so known queries need a local
     // classification to preserve reusable builds without changing advertised schemas.
     private static let knownQueries: Set<String> = [
-        "DocumentationSearch", "GetBuildLog", "GetConsoleOutput", "GetFileCompilerFlags",
+        "DocumentationSearch", "GetBuildLog", "GetCodeCoverage", "GetConsoleOutput", "GetFileCompilerFlags",
         "GetTargetBuildSettings", "GetTestList", "SyncOrganizerCrashReports", "ReadOrganizerCrashChanges", "WaitForOrganizerCrashSync",
         "GetTopFieldPerformanceIssues", "GetFieldPerformanceIssueLogs",
-        "StringCatalogContext", "StringCatalogRead", "XcodeGlob", "XcodeGrep", "XcodeLS",
+        "LocalizationStatus", "StringCatalogContext", "StringCatalogRead", "StringCatalogReadMetadata",
+        "StringCatalogTranslationContext", "XcodeGlob", "XcodeGrep", "XcodeLS",
         "XcodeRead", "XcodeListRunDestinations", "XcodeListSchemes", "XcodeListTargets",
         "XcodeListTemplates", "XcodeListTestPlans", "XcodeListWorkspaces",
     ]
