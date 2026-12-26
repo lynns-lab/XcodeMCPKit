@@ -557,27 +557,29 @@ struct NativePreviewToolTests {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
+        try Data("Tail.o\n".utf8).write(to: root.appendingPathComponent("Tail.LinkFileList"))
         var host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["swiftc", "-target", NativePreviewPlatform.macOS.triple, "-module-name", "Host", "Sample.a", "Main.o",
-                "-Xlinker", "-map", "-Xlinker", "/build/Host.map",
+                "-Xlinker", "-x", "-Xlinker", "-map", "-Xlinker", "/build/Host.map",
                 "-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl,-force_load",
                 "-Xclang-linker", "Source.a", "-Xclang-linker", "-Xlinker",
-                "-Xcc", "-DFIXTURE", "-Xclang-linker", "Nested.a", "-Xlinker", "Direct.a", "-Xlinker", "-force_load", "-o", "Host"],
+                "-Xcc", "-DFIXTURE", "-Xclang-linker", "Nested.a", "-Xlinker", "Direct.a", "-Xlinker", "-force_load", "-o", "Host",
+                "--", "-D", "DEBUG", "-Xlinker", "-filelist", "-Xlinker", "Tail.LinkFileList"],
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: true)
         try await host.resolveLinkCommand(swiftOptions: { try await SwiftLinkOptions.read(from: previewInstallation()) }) { nil }
         let inputs = try host.linkedInputs()
-        #expect(inputs.files.map(\.lastPathComponent) == ["Sample.a", "Main.o", "Direct.a", "Source.a", "Nested.a"])
+        #expect(inputs.files.map(\.lastPathComponent) == ["Sample.a", "Main.o", "Tail.o", "Direct.a", "Source.a", "Nested.a"])
         let command = try NativePreviewStaging.stagedLinkCommand(host, arguments: inputs.driverArguments,
             output: root.appendingPathComponent("Staged"), directory: root) { $0 == "Source.a" ? nil : $0 }
         let staged = try host.linkedInputs(in: command)
-        #expect(staged.files.map(\.lastPathComponent) == ["Sample.a", "Main.o", "Direct.a", "Nested.a"])
+        #expect(staged.files.map(\.lastPathComponent) == ["Sample.a", "Main.o", "Tail.o", "Direct.a", "Nested.a"])
         #expect(command.contains(root.appendingPathComponent("Host.map").path))
         #expect(!command.contains("-force_load"))
     }
 
-    @Test(arguments: ["-filelist", "-map"])
-    func swiftLinkPreservesThePositionalOperandOfAScopedOption(option: String) async throws {
+    @Test(arguments: ["-filelist", "-map", "-Xlinker", "-Wl", "-Xarch"])
+    func swiftLinkPreservesPositionalInputsAndDriverOptions(option: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let stage = root.appendingPathComponent("Stage")
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
@@ -586,25 +588,43 @@ struct NativePreviewToolTests {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let source = root.appendingPathComponent("Main.c")
         let main = root.appendingPathComponent("Main.o")
-        let library = root.appendingPathComponent("libocation.dylib")
+        let libraryDirectory = option == "-Xlinker" ? root.appendingPathComponent("Override") : root
+        let library = libraryDirectory.appendingPathComponent("libocation.dylib")
+        if option == "-Xlinker" {
+            let shadowed = root.appendingPathComponent("libocation.dylib")
+            try await compilePreviewLibrary(at: shadowed, value: 13, platform: .macOS, installName: shadowed.path)
+            try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", shadowed.path])
+        }
         try await compilePreviewLibrary(at: library, value: 42, platform: .macOS, installName: library.path)
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", library.path])
         try Data(#"int puts(const char *); int preview_fixture_value(void); int main(void) { puts("linked"); return preview_fixture_value() != 42; }"#.utf8)
             .write(to: source)
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-c", source.path, "-o", main.path])
-        let list = option == "-filelist"
+        let list = option != "-map"
         let operand = root.appendingPathComponent(list ? "Host's List.LinkFileList" : "Host \\ original.map")
         let original = Data((list ? main.path + "\n" : "existing map").utf8)
         try original.write(to: operand)
-        let inputs = list ? ["-library-level", "api", "-language-mode", "6", operand.path]
+        let inputs = list ? ["-library-level", "api", "-language-mode", "6"]
             : ["-I", root.path, operand.path, "-Xlinker", main.path]
         let runtime = list ? ["-no-link-objc-runtime", "-link-objc-runtime"] : ["-link-objc-runtime", "-no-link-objc-runtime"]
         let product = root.appendingPathComponent("Host")
         try original.write(to: product)
+        var commandLine = ["swiftc", "-sdk", sdk, "-target", NativePreviewPlatform.macOS.triple] + runtime + inputs
+        commandLine += ["-L", root.path, "-location", "-o", product.path]
+        switch option {
+        case "-Xlinker":
+            commandLine += ["--", "-L" + libraryDirectory.path, "-Xlinker", "-filelist", "-Xlinker", operand.path]
+        case "-Wl":
+            commandLine += ["-driver-filelist-threshold", "1", "--", "-Wl,-filelist," + operand.path]
+        case "-Xarch":
+            commandLine += ["--", "-Xarch_arm64", "-Wl,-filelist," + operand.path]
+        default:
+            commandLine += ["-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl," + option]
+            if list { commandLine += ["--", operand.path] }
+        }
         var host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: ["swiftc", "-sdk", sdk, "-target", NativePreviewPlatform.macOS.triple] + runtime + inputs
-                + ["-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl," + option, "-L", root.path, "-location", "-o", product.path],
+            linkCommandLine: commandLine,
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: true)
         try await host.resolveLinkCommand(swiftOptions: { try await SwiftLinkOptions.read(from: previewInstallation()) }) { nil }
         let linked = try host.linkedInputs()
@@ -612,13 +632,49 @@ struct NativePreviewToolTests {
         #expect(linked.linksObjectiveCRuntime == list)
         let output = stage.appendingPathComponent("Host")
         let command = try NativePreviewStaging.stagedLinkCommand(host, arguments: linked.driverArguments,
-            output: output, directory: stage) { $0 }
-        let plan = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + command + ["-driver-print-jobs"])
+            output: output, directory: stage, linkerArguments: ["-why_load"]) { $0 }
+        let plan = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", command[0], "-driver-print-jobs"] + command.dropFirst())
         #expect(plan.contains("-fobjc-link-runtime") == list)
+        #expect(plan.contains("-Xlinker -why_load"))
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + command)
         #expect(try Data(contentsOf: product) == original)
         #expect(try await previewBinaryOutput(output.path, []) == "linked\n")
         #expect(try Data(contentsOf: operand) == original)
+    }
+
+    @Test(arguments: ["archive", "forwarded", "object"])
+    func swiftPreviewHostCanReplaceItsOnlyInput(kind: String) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let app = root.appendingPathComponent("Staged/Preview.app")
+        let products = app.appendingPathComponent("Contents/Frameworks")
+        try FileManager.default.createDirectory(at: products, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = try await previewInstallation()
+        let process = NativePreviewProcess(installation: installation, artifacts: root)
+        let compiler = try await process.xcrun(["--find", "swiftc"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let sdk = try await process.xcrun(["--sdk", "macosx", "--show-sdk-path"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = root.appendingPathComponent("Source.c")
+        let object = root.appendingPathComponent("Source.o")
+        let archive = root.appendingPathComponent("Source.a")
+        try Data("int preview_value(void) { return 42; }".utf8).write(to: code)
+        let compile = ["clang", "-c", code.path, "-o", object.path]
+        _ = try await process.xcrun(["--sdk", "macosx"] + compile)
+        let archiveCommand = ["libtool", "-static", object.path, "-o", archive.path]
+        let input = kind == "object" ? object : archive
+        if input == archive { _ = try await process.xcrun(archiveCommand) }
+        let source = NativePreviewBuild.Target(moduleName: "Source", buildableName: input.lastPathComponent, sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: input == archive ? archiveCommand : compile, linkerWorkingDirectory: root.path,
+            objects: [(object, [code])], debugDylibEnabled: false, isRunnable: false)
+        let inputs = kind == "forwarded" ? ["--", "-Wl,-force_load," + input.path] : ["-working-directory", root.path, input.path]
+        var host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64",
+            linkCommandLine: [compiler, "-sdk", sdk, "-emit-library", "-o", root.appendingPathComponent("Host.dylib").path] + inputs,
+            linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: true, isRunnable: true)
+        try await host.resolveLinkCommand(swiftOptions: { try SwiftLinkOptions.read(from: installation) }) { nil }
+        let linked = try await NativePreviewStaging.linkStaticProduct(source, host: host, in: app, products: products, platform: .macOS,
+            process: process)
+        let symbols = try await process.xcrun(["nm", "-gUj", linked.url.path])
+        #expect(symbols.contains("_preview_value"))
     }
 
     @Test(arguments: [false, true])
@@ -826,7 +882,7 @@ struct NativePreviewToolTests {
         let ltoOutput = root.appendingPathComponent("Host_lto.o")
         let linkMap = root.appendingPathComponent("Host.map")
         try FileManager.default.copyItem(at: mergedArchive, to: root.appendingPathComponent("libSupport.a"))
-        var appCommand = [compiler, "-Xlinker", linkMap.path,
+        var appCommand = [compiler, "-D", "DEBUG", "-U", "RELEASE", "-Xlinker", linkMap.path,
             "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk, "-dynamiclib", "-fobjc-link-runtime",
             "-filelist", forceLoad ? fileList.path + "," + root.path : fileList.path,
             "-F", root.path, "-L", root.path, "-L", support.deletingLastPathComponent().path, "-Xarch_arm64", "-Wl,-search_dylibs_first,-map",

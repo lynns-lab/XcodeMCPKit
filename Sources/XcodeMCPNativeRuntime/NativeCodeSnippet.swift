@@ -492,8 +492,8 @@ struct NativeCodeSnippet: Decodable {
         let trace = directory.appendingPathComponent("Partial.log")
         try await NativePreviewStaging.withLinkFiles(in: directory) { auxiliary in
             var inserted = false
-            var command = try NativePreviewStaging.stagedLinkCommand(target, arguments: target.linkedInputs().driverArguments,
-                output: file, directory: auxiliary) { path in
+            let command = try NativePreviewStaging.stagedLinkCommand(target, arguments: target.linkedInputs().driverArguments,
+                output: file, directory: auxiliary, linkerArguments: ["-why_load"]) { path in
                 guard let replacement, let original = target.url(for: path), replacement.originals.contains(original.resolvingSymlinksInPath()) else {
                     return path
                 }
@@ -504,7 +504,6 @@ struct NativeCodeSnippet: Decodable {
             if replacement != nil, !inserted {
                 throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
             }
-            NativePreviewStaging.appendLinkerArguments(["-why_load"], to: &command)
             try await process.runCompiler(command, responseFile: auxiliary.appendingPathComponent("Partial.rsp"), sdk: sdk,
                 directory: target.linkerDirectory, errorLog: trace)
         }

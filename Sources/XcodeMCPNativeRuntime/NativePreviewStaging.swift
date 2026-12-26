@@ -611,21 +611,18 @@ enum NativePreviewStaging {
                 return owned.contains(file.resolvingSymlinksInPath())
             }
         }
-        var result = try stagedLinkCommand(host, arguments: inputs.driverArguments, output: image, directory: directory,
-            installName: installName, excludingLibrary: ownsLibrary) { owns($0) ? nil : $0 }
         let sourceFlags = try source.linkedInputs().arguments.map(\.value)
-        for path in source.searchPaths(in: sourceFlags) + source.compilerSearchPaths {
-            result += [path.argument == "-L" ? "-L" : "-F", path.url.path]
-        }
-        if mergesArchives { appendLinkerArguments(["-force_load", product.path], to: &result) }
-        else { result.append(product.path) }
-        appendLinkerArguments(["-headerpad_max_install_names"], to: &result)
+        var result = try stagedLinkCommand(host, arguments: inputs.driverArguments, output: image, directory: directory,
+            installName: installName, additionalSearchPaths: source.searchPaths(in: sourceFlags) + source.compilerSearchPaths,
+            forceLoadArchive: mergesArchives ? product : nil, linkerArguments: ["-headerpad_max_install_names"],
+            excludingLibrary: ownsLibrary) { owns($0) ? nil : $0 }
+        if !mergesArchives { result.append(product.path) }
         return result
     }
 
     // Swift places -Xlinker before -Xclang-linker. Append to the final
     // group so we cannot split an existing option from its operand.
-    static func appendLinkerArguments(_ arguments: [String], to command: inout [String]) {
+    private static func appendLinkerArguments(_ arguments: [String], to command: inout [String]) {
         let driver = URL(filePath: command[0]).lastPathComponent
         if driver == "ld" || driver == "ld-classic" {
             command += arguments
@@ -640,6 +637,8 @@ enum NativePreviewStaging {
     // file lists away from Xcode's build directory.
     static func stagedLinkCommand(_ target: NativePreviewBuild.Target, arguments original: [NativePreviewBuild.Target.LinkArgument],
                                   output: URL, directory: URL, installName: String? = nil,
+                                  additionalSearchPaths: [(argument: String, url: URL)] = [], forceLoadArchive: URL? = nil,
+                                  linkerArguments: [String] = [],
                                   excludingLibrary: (Bool, String) -> Bool = { _, _ in false },
                                   transformFile: (String) -> String?) throws -> [String] {
         guard let executable = original.first?.value else {
@@ -649,11 +648,13 @@ enum NativePreviewStaging {
         // different destination. Edit their original slots before re-encoding.
         let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver([executable]) == .swiftDriver
         var staged = original.map(Optional.some)
+        var hasPositionalInput = false
         var remaining: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
         var options: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
         for index in original.indices.dropFirst() {
-            let (value, destination) = original[index]
-            guard destination != .compiler else { continue }
+            let value = original[index].value
+            let destination = original[index].destination
+            guard destination != .compiler && destination != .clangCompiler else { continue }
             // Swift and Clang pass positional inputs to ld. Values consumed
             // by the driver itself never supply operands to linker options.
             let bare = (destination == .clang || destination == .driver) && !value.hasPrefix("-")
@@ -675,15 +676,16 @@ enum NativePreviewStaging {
                     if positional && option != "-install_name" && option != "-o" {
                         try Data().write(to: URL(filePath: path), options: .withoutOverwriting)
                     }
-                    staged[index] = (path, bare && !positional ? original[start].destination : destination)
+                    staged[index]?.value = path
+                    if bare && !positional { staged[index]?.destination = original[start].destination }
                 } else if option == "-filelist" {
                     let entries = try target.fileListEntries(value).compactMap(transformFile)
                     let copy = directory.appendingPathComponent("PreviewLinkFileList-\(start).txt")
                     try (entries.joined(separator: "\n") + "\n").write(to: copy, atomically: true, encoding: .utf8)
-                    staged[index] = (copy.path, destination)
+                    staged[index]?.value = copy.path
                 } else if NativePreviewBuild.Target.fileOptions.contains(option) {
-                    staged[index] = transformFile(value).map { ($0, destination) }
-                    if staged[index] == nil { staged[start] = nil }
+                    if let replacement = transformFile(value) { staged[index]?.value = replacement }
+                    else { staged[index] = nil; staged[start] = nil }
                 } else if excludingLibrary(NativePreviewBuild.Target.frameworkOptions.contains(option), value) {
                     staged[start] = nil
                     staged[index] = nil
@@ -697,32 +699,68 @@ enum NativePreviewStaging {
             } else {
                 let count = NativePreviewBuild.Target.nonInputOperandCount(for: value)
                 if count > 0 { remaining[layer] = count }
-                else { staged[index] = transformFile(value).map { ($0, destination) } }
+                else if let replacement = transformFile(value) { staged[index]?.value = replacement }
+                else { staged[index] = nil }
             }
+            if bare && destination == .driver && staged[index] != nil { hasPositionalInput = true }
         }
         if let index = options.values.first(where: { NativePreviewBuild.Target.linkOutputOptions.contains(original[$0].value) }) {
             throw NativeRuntimeError.unsupportedContract("Could not identify the output path for \(original[index].value) in \(target.buildableName).")
         }
         var scoped: [String] = []
+        var scopedAfterSeparator = false
+        var swiftInputs: [String] = []
+        var pendingLinkerInputs: [String] = []
+        func flushLinkerInputs() throws {
+            guard !pendingLinkerInputs.isEmpty else { return }
+            // Expanding one -Wl argument into many inputs can cause Swift
+            // to put linker options into a file list as object filenames.
+            let file = directory.appendingPathComponent("SwiftLinkInputs-\(swiftInputs.count).rsp")
+            try NativePreviewBuildInputs.writeResponseArguments(pendingLinkerInputs, to: file, syntax: .llvmGNU)
+            swiftInputs.append("-Wl,@" + file.path)
+            pendingLinkerInputs.removeAll(keepingCapacity: true)
+        }
         var result = [executable]
-        for index in original.indices.dropFirst() {
-            guard let (value, destination) = staged[index] else { continue }
-            switch destination {
-            case .driver, .compiler: result.append(value)
-            case .clang: result += ["-Xclang-linker", value]
-            case .linker: result += ["-Xlinker", value]
+        for index in staged.indices.dropFirst() {
+            guard let argument = staged[index] else { continue }
+            let value = argument.value
+            switch argument.destination {
+            case .driver, .compiler:
+                if argument.afterSwiftSeparator {
+                    try flushLinkerInputs()
+                    swiftInputs.append(value)
+                } else { result.append(value) }
+            case .linker:
+                if argument.afterSwiftSeparator { pendingLinkerInputs.append(value) }
+                else { result += ["-Xlinker", value] }
+            case .clang, .clangCompiler: result += ["-Xclang-linker", value]
             case .clangLinker: result += ["-Xclang-linker", "-Xlinker", "-Xclang-linker", value]
-            case .architectureLinker: scoped.append(value)
+            case .architectureLinker:
+                scoped.append(value)
+                if argument.afterSwiftSeparator { scopedAfterSeparator = true }
             }
         }
+        try flushLinkerInputs()
         if !scoped.isEmpty {
             // Swift puts regular -Xlinker arguments after its object inputs.
             // Keep Clang's selector and protect commas in rewritten paths.
             let response = directory.appendingPathComponent("ArchitectureLink.rsp")
             try NativePreviewBuildInputs.writeResponseArguments(scoped, to: response, syntax: .llvmGNU)
             let flags = ["-Xarch_" + target.architecture, "-Wl,@" + response.path]
-            result += swift ? flags.flatMap { ["-Xclang-linker", $0] } : flags
+            if scopedAfterSeparator { swiftInputs += flags }
+            else { result += swift ? flags.flatMap { ["-Xclang-linker", $0] } : flags }
         }
+        for path in additionalSearchPaths {
+            result += [path.argument == "-L" ? "-L" : "-F", path.url.path]
+        }
+        if let forceLoadArchive {
+            // Swift requires an input even when ld will force-load the
+            // entire archive. A working directory turns flags after -- into paths.
+            if swift && !hasPositionalInput && swiftInputs.isEmpty { result.append(forceLoadArchive.path) }
+            appendLinkerArguments(["-force_load", forceLoadArchive.path], to: &result)
+        }
+        appendLinkerArguments(linkerArguments, to: &result)
+        if !swiftInputs.isEmpty { result += ["--"] + swiftInputs }
         return result
     }
 
