@@ -642,8 +642,8 @@ struct NativePreviewToolTests {
         #expect(try Data(contentsOf: operand) == original)
     }
 
-    @Test(arguments: ["archive", "forwarded", "object"])
-    func swiftPreviewHostCanReplaceItsOnlyInput(kind: String) async throws {
+    @Test(arguments: ["archive", "forwarded", "object", "filelist", "working", "joined", "scoped", "tilde", "stdin", "ordered"])
+    func swiftPreviewHostReplacesItsStaticInputs(kind: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let app = root.appendingPathComponent("Staged/Preview.app")
         let products = app.appendingPathComponent("Contents/Frameworks")
@@ -654,25 +654,60 @@ struct NativePreviewToolTests {
         let compiler = try await process.xcrun(["--find", "swiftc"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let sdk = try await process.xcrun(["--sdk", "macosx", "--show-sdk-path"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let code = root.appendingPathComponent("Source.c")
-        let object = root.appendingPathComponent("Source.o")
+        let object = switch kind {
+        case "working", "joined": root.appendingPathComponent("Input/-Xarch_arm64.o")
+        case "tilde": root.appendingPathComponent("~/Input/~/Source.o")
+        default: root.appendingPathComponent("Source.o")
+        }
+        try FileManager.default.createDirectory(at: object.deletingLastPathComponent(), withIntermediateDirectories: true)
         let archive = root.appendingPathComponent("Source.a")
         try Data("int preview_value(void) { return 42; }".utf8).write(to: code)
         let compile = ["clang", "-c", code.path, "-o", object.path]
         _ = try await process.xcrun(["--sdk", "macosx"] + compile)
         let archiveCommand = ["libtool", "-static", object.path, "-o", archive.path]
-        let input = kind == "object" ? object : archive
+        let input = kind == "archive" || kind == "forwarded" ? archive : object
         if input == archive { _ = try await process.xcrun(archiveCommand) }
+        var sourceCommand = input == archive ? archiveCommand : compile
+        let inputs: [String]
+        switch kind {
+        case "forwarded": inputs = ["--", "-Wl,-force_load," + input.path]
+        case "working": inputs = ["-working-directory", object.deletingLastPathComponent().path, "--", object.lastPathComponent]
+        case "joined": inputs = ["-working-directory=Input", "--", object.lastPathComponent]
+        case "tilde": inputs = ["-working-directory", "~/Input", "--", "~/Source.o"]
+        case "stdin": inputs = ["-working-directory", root.path, "--", "-", object.path]
+        case "ordered":
+            let main = root.appendingPathComponent("Main.o")
+            let other = root.appendingPathComponent("Other.o")
+            _ = try await process.xcrun(["--sdk", "macosx", "clang", "-c", "-x", "c", "/dev/null", "-o", main.path])
+            try FileManager.default.copyItem(at: main, to: other)
+            inputs = ["-Xlinker", other.path, "--", main.path, object.path]
+        case "scoped":
+            let extra = root.appendingPathComponent("Extra.o")
+            let combined = root.appendingPathComponent("Combined.o")
+            _ = try await process.xcrun(["--sdk", "macosx", "clang", "-c", "-x", "c", "/dev/null", "-o", extra.path])
+            sourceCommand = ["clang", "-r", "-nostdlib", extra.path, object.path, "-o", combined.path]
+            _ = try await process.xcrun(["--sdk", "macosx"] + sourceCommand)
+            inputs = ["-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl," + extra.path, object.path]
+        case "filelist":
+            let list = root.appendingPathComponent("Host.LinkFileList")
+            try Data((object.path + "\n").utf8).write(to: list)
+            inputs = ["-driver-filelist-threshold", "1", "--", "-Wl,-filelist," + list.path]
+        default: inputs = ["-working-directory", root.path, input.path]
+        }
         let source = NativePreviewBuild.Target(moduleName: "Source", buildableName: input.lastPathComponent, sdkRoot: "macosx",
-            sdkVariant: nil, architecture: "arm64", linkCommandLine: input == archive ? archiveCommand : compile, linkerWorkingDirectory: root.path,
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: sourceCommand, linkerWorkingDirectory: root.path,
             objects: [(object, [code])], debugDylibEnabled: false, isRunnable: false)
-        let inputs = kind == "forwarded" ? ["--", "-Wl,-force_load," + input.path] : ["-working-directory", root.path, input.path]
         var host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: [compiler, "-sdk", sdk, "-emit-library", "-o", root.appendingPathComponent("Host.dylib").path] + inputs,
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: true, isRunnable: true)
         try await host.resolveLinkCommand(swiftOptions: { try SwiftLinkOptions.read(from: installation) }) { nil }
+        #expect(try host.linksProduct(at: input))
         let linked = try await NativePreviewStaging.linkStaticProduct(source, host: host, in: app, products: products, platform: .macOS,
             process: process)
+        if kind == "ordered" {
+            #expect(linked.linkInputs.map(\.lastPathComponent) == ["Main.o", "Source.o", "Other.o"])
+        }
         let symbols = try await process.xcrun(["nm", "-gUj", linked.url.path])
         #expect(symbols.contains("_preview_value"))
     }

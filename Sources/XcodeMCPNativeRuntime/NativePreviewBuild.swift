@@ -306,6 +306,12 @@ final class NativePreviewBuild {
             return LinkInputs(files: files, searchPaths: searchPaths, items: items, arguments: arguments, driverArguments: driverArguments)
         }
 
+        // Driver arguments are literal paths. URL(filePath:) expands a
+        // leading ~/ even when a different working directory was supplied.
+        private func commandURL(_ path: String, relativeTo directory: URL?, hint: URL.DirectoryHint = .inferFromPath) -> URL {
+            URL(filePath: path.hasPrefix("~/") ? "./" + path : path, directoryHint: hint, relativeTo: directory).absoluteURL
+        }
+
         func expandedCommand(_ command: [String], in directory: URL?) throws -> [String] {
             try expand(command, syntax: .driver(command), in: directory)
         }
@@ -321,7 +327,7 @@ final class NativePreviewBuild {
                     continue
                 }
                 let operand = String(argument.dropFirst())
-                let file = URL(filePath: operand, relativeTo: directory).absoluteURL
+                let file = commandURL(operand, relativeTo: directory)
                 guard FileManager.default.fileExists(atPath: file.path) else {
                     expanded.append(argument)
                     continue
@@ -369,6 +375,7 @@ final class NativePreviewBuild {
             var linker: [LinkArgument] = []
             var forwarded: [String] = []
             var scopedInputs: [LinkArgument] = []
+            var workingDirectory: URL?
             var arguments = command.dropFirst().makeIterator()
             func operand(for option: String) throws -> String {
                 guard let value = arguments.next() else {
@@ -378,12 +385,24 @@ final class NativePreviewBuild {
             }
             parse: while let argument = arguments.next() {
                 switch argument {
+                case "-working-directory":
+                    let path = try operand(for: argument)
+                    workingDirectory = commandURL(path, relativeTo: linkerDirectory, hint: .isDirectory)
+                    swift += [.init(argument, .compiler), .init(path, .compiler)]
+                case let flag where flag.hasPrefix("-working-directory="):
+                    let path = String(flag.dropFirst("-working-directory=".count))
+                    workingDirectory = commandURL(path, relativeTo: linkerDirectory, hint: .isDirectory)
+                    swift.append(.init(argument, .compiler))
                 case "--":
-                    // These are inputs to Swift, but Clang still interprets
-                    // its own flags and -Xlinker pairs within them.
-                    let tail = try clangLinkArguments(Array(arguments)[...], forwarded: false)
-                    scopedInputs = tail.scoped.map { LinkArgument($0.value, $0.destination, afterSwiftSeparator: true) }
-                    swift += tail.ordinary.map { LinkArgument($0.value, $0.destination, afterSwiftSeparator: true) }
+                    // With a working directory Swift makes every input absolute
+                    // before Clang can interpret a leading dash as an option.
+                    if workingDirectory != nil {
+                        swift += arguments.map { LinkArgument($0, .driver, afterSwiftSeparator: true) }
+                    } else {
+                        let tail = try clangLinkArguments(Array(arguments)[...], forwarded: false)
+                        scopedInputs = tail.scoped.map { LinkArgument($0.value, $0.destination, afterSwiftSeparator: true) }
+                        swift += tail.ordinary.map { LinkArgument($0.value, $0.destination, afterSwiftSeparator: true) }
+                    }
                     break parse
                 case "-Xlinker": linker.append(.init(try operand(for: argument), .linker))
                 case "-Xclang-linker": forwarded.append(try operand(for: argument))
@@ -404,6 +423,14 @@ final class NativePreviewBuild {
                         swift.append(.init(argument, .compiler))
                         let count = swiftLinkOptions.operands[argument] ?? (Self.driverOptions.contains(argument) ? 1 : 0)
                         for _ in 0..<count { swift.append(.init(try operand(for: argument), .compiler)) }
+                    }
+                }
+            }
+            if let workingDirectory {
+                for index in swift.indices where swift[index].destination == .driver {
+                    let input = swift[index]
+                    if input.value != "-", input.afterSwiftSeparator || !input.value.hasPrefix("-") {
+                        swift[index].value = commandURL(input.value, relativeTo: workingDirectory).path
                     }
                 }
             }
@@ -517,7 +544,7 @@ final class NativePreviewBuild {
                     path = command[index + 1]
                 } else { path = String(argument.dropFirst(option.count)) }
                 guard directory != nil || path.hasPrefix("/") else { continue }
-                let url = URL(filePath: path, relativeTo: directory).absoluteURL
+                let url = commandURL(path, relativeTo: directory)
                 // Clang passes -iframework paths after all regular -F paths to ld.
                 if option == "-iframework" { systemFrameworks.append(("-Fsystem", url)) }
                 else { paths.append((option, url)) }
@@ -530,7 +557,7 @@ final class NativePreviewBuild {
         func url(for path: String) -> URL? {
             if path.hasPrefix("/") { return URL(filePath: path) }
             guard let linkerDirectory else { return nil }
-            return URL(filePath: path, relativeTo: linkerDirectory).absoluteURL
+            return commandURL(path, relativeTo: linkerDirectory)
         }
     }
 

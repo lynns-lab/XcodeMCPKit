@@ -612,12 +612,10 @@ enum NativePreviewStaging {
             }
         }
         let sourceFlags = try source.linkedInputs().arguments.map(\.value)
-        var result = try stagedLinkCommand(host, arguments: inputs.driverArguments, output: image, directory: directory,
+        return try stagedLinkCommand(host, arguments: inputs.driverArguments, output: image, directory: directory,
             installName: installName, additionalSearchPaths: source.searchPaths(in: sourceFlags) + source.compilerSearchPaths,
-            forceLoadArchive: mergesArchives ? product : nil, linkerArguments: ["-headerpad_max_install_names"],
+            replacement: (product, mergesArchives), linkerArguments: ["-headerpad_max_install_names"],
             excludingLibrary: ownsLibrary) { owns($0) ? nil : $0 }
-        if !mergesArchives { result.append(product.path) }
-        return result
     }
 
     // Swift places -Xlinker before -Xclang-linker. Append to the final
@@ -637,8 +635,8 @@ enum NativePreviewStaging {
     // file lists away from Xcode's build directory.
     static func stagedLinkCommand(_ target: NativePreviewBuild.Target, arguments original: [NativePreviewBuild.Target.LinkArgument],
                                   output: URL, directory: URL, installName: String? = nil,
-                                  additionalSearchPaths: [(argument: String, url: URL)] = [], forceLoadArchive: URL? = nil,
-                                  linkerArguments: [String] = [],
+                                  additionalSearchPaths: [(argument: String, url: URL)] = [],
+                                  replacement: (file: URL, archive: Bool)? = nil, linkerArguments: [String] = [],
                                   excludingLibrary: (Bool, String) -> Bool = { _, _ in false },
                                   transformFile: (String) -> String?) throws -> [String] {
         guard let executable = original.first?.value else {
@@ -648,6 +646,7 @@ enum NativePreviewStaging {
         // different destination. Edit their original slots before re-encoding.
         let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver([executable]) == .swiftDriver
         var staged = original.map(Optional.some)
+        var pendingObject = replacement.flatMap { $0.archive ? nil : $0.file }
         var hasPositionalInput = false
         var remaining: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
         var options: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
@@ -659,6 +658,15 @@ enum NativePreviewStaging {
             // by the driver itself never supply operands to linker options.
             let bare = (destination == .clang || destination == .driver) && !value.hasPrefix("-")
                 && options[destination] == nil && remaining[destination, default: 0] == 0
+            func stagedInput(_ path: String) -> String? {
+                if let file = transformFile(path) { return file }
+                // Keep the Swift input slot and its link order. A scoped
+                // argument can refer to the same product before its files.
+                guard !swift || original[index].afterSwiftSeparator || (bare && destination == .driver),
+                      let file = pendingObject else { return nil }
+                pendingObject = nil
+                return file.path
+            }
             let layer: NativePreviewBuild.Target.LinkDestination =
                 bare || destination == .clangLinker || destination == .architectureLinker ? .linker : destination
             if let count = remaining[layer], count > 0 {
@@ -679,12 +687,12 @@ enum NativePreviewStaging {
                     staged[index]?.value = path
                     if bare && !positional { staged[index]?.destination = original[start].destination }
                 } else if option == "-filelist" {
-                    let entries = try target.fileListEntries(value).compactMap(transformFile)
+                    let entries = try target.fileListEntries(value).compactMap(stagedInput)
                     let copy = directory.appendingPathComponent("PreviewLinkFileList-\(start).txt")
                     try (entries.joined(separator: "\n") + "\n").write(to: copy, atomically: true, encoding: .utf8)
                     staged[index]?.value = copy.path
                 } else if NativePreviewBuild.Target.fileOptions.contains(option) {
-                    if let replacement = transformFile(value) { staged[index]?.value = replacement }
+                    if let replacement = stagedInput(value) { staged[index]?.value = replacement }
                     else { staged[index] = nil; staged[start] = nil }
                 } else if excludingLibrary(NativePreviewBuild.Target.frameworkOptions.contains(option), value) {
                     staged[start] = nil
@@ -699,7 +707,7 @@ enum NativePreviewStaging {
             } else {
                 let count = NativePreviewBuild.Target.nonInputOperandCount(for: value)
                 if count > 0 { remaining[layer] = count }
-                else if let replacement = transformFile(value) { staged[index]?.value = replacement }
+                else if let replacement = stagedInput(value) { staged[index]?.value = replacement }
                 else { staged[index] = nil }
             }
             if bare && destination == .driver && staged[index] != nil { hasPositionalInput = true }
@@ -753,11 +761,14 @@ enum NativePreviewStaging {
         for path in additionalSearchPaths {
             result += [path.argument == "-L" ? "-L" : "-F", path.url.path]
         }
-        if let forceLoadArchive {
-            // Swift requires an input even when ld will force-load the
-            // entire archive. A working directory turns flags after -- into paths.
-            if swift && !hasPositionalInput && swiftInputs.isEmpty { result.append(forceLoadArchive.path) }
-            appendLinkerArguments(["-force_load", forceLoadArchive.path], to: &result)
+        if let replacement, replacement.archive {
+            if swift && !hasPositionalInput && swiftInputs.isEmpty { result.append(replacement.file.path) }
+            appendLinkerArguments(["-force_load", replacement.file.path], to: &result)
+        } else if let pendingObject {
+            // With a surviving file list after --, adding a positional input
+            // can cause Swift to write forwarded flags into its own file list.
+            if swiftInputs.isEmpty { result.append(pendingObject.path) }
+            else { appendLinkerArguments([pendingObject.path], to: &result) }
         }
         appendLinkerArguments(linkerArguments, to: &result)
         if !swiftInputs.isEmpty { result += ["--"] + swiftInputs }
