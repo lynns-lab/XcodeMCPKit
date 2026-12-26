@@ -373,7 +373,7 @@ enum NativePreviewStaging {
         var merged: Set<URL> = []
         var searchPaths: [(argument: String, url: URL)] = []
         var files: [URL] = []
-        var libraries: [(framework: Bool, name: String)] = []
+        var libraries: [NativePreviewBuild.Target.LinkedLibrary] = []
     }
 
     // An archive or a relocatable object can carry autolink directives. Preserve
@@ -406,7 +406,7 @@ enum NativePreviewStaging {
                 }
             }
             for library in inputs.libraries where library.file == nil {
-                result.libraries.append((library.framework, library.name))
+                result.libraries.append(library)
             }
         }
         return result
@@ -462,7 +462,7 @@ enum NativePreviewStaging {
             arguments += ["-Xlinker", input.path]
         }
         for library in inputs.libraries {
-            arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
+            arguments += library.arguments
         }
         let command = ["/usr/bin/xcrun"] + arguments
         _ = try await process.xcrun(arguments)
@@ -578,12 +578,13 @@ enum NativePreviewStaging {
                 index += 2
             } else if argument.value == "-force_load", let next, owns(next.value) {
                 index += 2
-            } else if argument.value == "-framework", let next, ownsLibrary(framework: true, name: next.value) {
+            } else if NativePreviewBuild.Target.frameworkOptions.contains(argument.value), let next,
+                      ownsLibrary(framework: true, name: next.value) {
                 index += 2
-            } else if argument.value == "-l", let next, ownsLibrary(framework: false, name: next.value) {
-                index += 2
-            } else if argument.value.hasPrefix("-l"), ownsLibrary(framework: false, name: String(argument.value.dropFirst(2))) {
-                index += 1
+            } else if let option = NativePreviewBuild.Target.libraryOptions.first(where: { argument.value.hasPrefix($0) }),
+                      let name = argument.value == option ? next?.value : String(argument.value.dropFirst(option.count)),
+                      ownsLibrary(framework: false, name: name) {
+                index += argument.value == option ? 2 : 1
             } else {
                 if !owns(argument.value) { result += encode(argument) }
                 index += 1

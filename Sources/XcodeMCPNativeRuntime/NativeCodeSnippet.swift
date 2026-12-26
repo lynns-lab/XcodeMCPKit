@@ -45,9 +45,10 @@ struct NativeCodeSnippet: Decodable {
         let executable = try stageResources(selection: selection, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
-        let linker = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
+        let link = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
             objects: objects, executable: executable, paths: paths)
-        _ = try await process.xcrun(linker)
+        _ = try await process.xcrun(link.arguments)
+        try await NativePreviewStaging.relocateFrameworkDependencies(link.dependencies, in: executable.deletingLastPathComponent(), process: process)
         try Task.checkCancellation()
 
         var environment = ["LLVM_PROFILE_FILE": "/dev/null", "XCODE_RUNNING_FOR_PREVIEWS": "1"]
@@ -60,7 +61,6 @@ struct NativeCodeSnippet: Decodable {
         let start: Int
         let end: Int
         let module: String?
-        let access: String?
         let keyword: Int?
     }
 
@@ -86,9 +86,10 @@ struct NativeCodeSnippet: Decodable {
                                                "end": item.endPositionBeforeTrailingTrivia.utf8Offset]
                     if let decl = item.item.as(ImportDeclSyntax.self) {
                         span["kind"] = "import"
-                        span["module"] = decl.path.first?.name.text
-                        span["access"] = decl.modifiers.first?.name.text
-                        span["keyword"] = decl.importKeyword.positionAfterSkippingLeadingTrivia.utf8Offset
+                        if decl.modifiers.isEmpty {
+                            span["module"] = decl.path.first?.name.text
+                            span["keyword"] = decl.importKeyword.positionAfterSkippingLeadingTrivia.utf8Offset
+                        }
                     } else {
                         span["kind"] = item.item.is(VariableDeclSyntax.self) ? "binding" : "body"
                     }
@@ -110,30 +111,10 @@ struct NativeCodeSnippet: Decodable {
         return items
     }
 
-    // SwiftSyntax includes inactive branches. Ask the original compilation which
-    // import declarations are active before copying an explicit access level.
-    @MainActor
-    private func activeImportOffsets(_ original: [String], workingDirectory: URL?, directory: URL,
-                                     process: NativePreviewProcess) async throws -> Set<Int> {
-        var command = original
-        let unsupported = NativePipelineRequired(reason: "Xcode could not determine the active imports for \(sourceFilePath).")
-        guard let action = command.firstIndex(of: "-c"), let output = command.lastIndex(of: "-o") else { throw unsupported }
-        let ast = directory.appendingPathComponent("Imports.json")
-        command[action] = "-dump-ast"
-        command[output + 1] = ast.path
-        command += ["-dump-ast-format", "json"]
-        try await invokeCompiler(command, workingDirectory: workingDirectory, directory: directory, process: process)
-        guard let tree = try JSONSerialization.jsonObject(with: Data(contentsOf: ast)) as? [String: Any],
-              let items = tree["items"] as? [[String: Any]] else { throw unsupported }
-        return Set(try items.filter { $0["_kind"] as? String == "import_decl" }.map {
-            guard let range = $0["range"] as? [String: Int], let offset = range["start"] else { throw unsupported }
-            return offset
-        })
-    }
-
     @MainActor
     private func sourceText(original: String, entry: String, compiler: String, directory: URL,
-                            process: NativePreviewProcess, activeImports: @MainActor () async throws -> Set<Int>) async throws -> String {
+                            process: NativePreviewProcess) async throws -> (text: String, imports: [SourceItem]) {
+        var implicitImports: [SourceItem] = []
         var imports = ""
         var body = codeSnippet
         if codeSnippet.contains("import") {
@@ -152,27 +133,12 @@ struct NativeCodeSnippet: Decodable {
                         else { declarations[index] = 32 }
                     }
                 }
-                // Swift 6 diagnoses an implicit import if the file already imports
-                // the same module at a different access level, even for a single type.
-                let modules = Set(items.filter { $0.access == nil }.compactMap(\.module))
-                var existing = source.filter { item in
-                    item.start < offset && item.access != nil && item.module.map(modules.contains) == true
-                }
-                if !existing.isEmpty, original.contains("#if") {
-                    let active = try await activeImports()
-                    existing = existing.filter { $0.keyword.map(active.contains) == true }
-                }
-                for item in items.reversed() where item.access == nil {
-                    if let module = item.module, let keyword = item.keyword, (item.start..<item.end).contains(keyword),
-                       let access = existing.first(where: { $0.module == module })?.access {
-                        declarations.insert(contentsOf: (access + " ").utf8, at: keyword)
-                    }
-                }
+                implicitImports = items.filter { $0.keyword != nil }
                 imports = String(decoding: declarations[offset...], as: UTF8.self)
                 body = String(decoding: statements[offset...], as: UTF8.self)
             }
         }
-        return """
+        let text = """
         \(original)
 
         \(imports)
@@ -182,6 +148,7 @@ struct NativeCodeSnippet: Decodable {
         }
 
         """
+        return (text, implicitImports)
     }
 
     // Compile the launcher in its own module so the selected file can declare names
@@ -232,19 +199,31 @@ struct NativeCodeSnippet: Decodable {
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
                          paths: CompilerPaths, process: NativePreviewProcess) async throws -> [URL] {
         var command = target.compileCommandLine
-        // Xcode resolves explicit imports before the snippet can introduce additional ones.
+        // Preview commands can also write dependency files and other outputs for
+        // the original build. Only the selected source's object is needed here.
+        let auxiliaryOutputs: Set<String> = [
+            "-serialize-diagnostics-path", "-supplementary-output-file-map", "-index-store-path", "-index-unit-output-path",
+            "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path", "-stats-output-dir", "-scanner-output-dir",
+        ]
         for index in command.indices.reversed() {
-            if command[index] == "-disable-implicit-swift-modules" {
+            let option = command[index]
+            if command.indices.contains(index + 1),
+               auxiliaryOutputs.contains(option) || (option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir"))) {
+                command.removeSubrange(index...index + 1)
+            } else if option == "-disable-implicit-swift-modules" {
+                // The snippet can introduce imports outside Xcode's explicit module graph.
                 command.remove(at: index)
             } else if command[index] == "-Xcc", command.indices.contains(index + 1),
                       ["-fno-implicit-modules", "-fno-implicit-module-maps"].contains(command[index + 1]) {
                 command.removeSubrange(index...index + 1)
             }
         }
-        guard let primary = command.lastIndex(of: "-primary-file"), command.indices.contains(primary + 1),
+        guard !command.contains("-primary-filelist"), !command.contains("-output-filelist"),
+              let primary = command.firstIndex(of: "-primary-file"), primary == command.lastIndex(of: "-primary-file"),
+              command.indices.contains(primary + 1),
               let file = target.url(for: paths.physical(command[primary + 1])),
               file.resolvingSymlinksInPath() == source.resolvingSymlinksInPath(),
-              let output = command.lastIndex(of: "-o"), command.indices.contains(output + 1) else {
+              let output = command.firstIndex(of: "-o"), output == command.lastIndex(of: "-o"), command.indices.contains(output + 1) else {
             throw NativePipelineRequired(reason: "Xcode did not provide a per-file Swift compilation command for \(source.lastPathComponent).")
         }
 
@@ -267,29 +246,42 @@ struct NativeCodeSnippet: Decodable {
         }
         let object = directory.appendingPathComponent("Snippet.o")
         command[output + 1] = object.path
-        if let index = command.lastIndex(of: "-serialize-diagnostics-path"), command.indices.contains(index + 1) {
-            command[index + 1] = directory.appendingPathComponent("Snippet.dia").path
-        }
-        var roots = [["type": "file", "name": primaryPath, "external-contents": replacement.path]]
-        func writeMapping() throws {
-            try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": roots]).write(to: mapping)
-        }
-        try writeMapping()
         let original = try String(contentsOf: source, encoding: .utf8)
-        let text = try await sourceText(original: original, entry: entry, compiler: command[0], directory: directory, process: process) {
-            try original.write(to: replacement, atomically: true, encoding: .utf8)
-            return try await activeImportOffsets(command, workingDirectory: workingDirectory, directory: directory, process: process)
-        }
-        try text.write(to: replacement, atomically: true, encoding: .utf8)
+        let generated = try await sourceText(original: original, entry: entry, compiler: command[0],
+            directory: directory, process: process)
         if script != nil { command.remove(at: primary) }
         if !command.contains("-parse-as-library") { command.append("-parse-as-library") }
         let main = script.flatMap { _ in command.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" } }
-        var scriptInput = main == primaryPath ? replacement : script
+        var explicitImports: Set<String> = []
+        var scriptInput: URL?
+        var roots = [[String: String]]()
         while true {
+            if scriptInput == nil {
+                var text = Data(generated.text.utf8)
+                for item in generated.imports.reversed() {
+                    if let module = item.module, explicitImports.contains(module),
+                       let keyword = item.keyword, (item.start..<item.end).contains(keyword) {
+                        text.insert(contentsOf: "private ".utf8, at: keyword)
+                    }
+                }
+                try text.write(to: replacement)
+                roots = [["type": "file", "name": primaryPath, "external-contents": replacement.path]]
+                scriptInput = main == primaryPath ? replacement : script
+            }
+            try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": roots]).write(to: mapping)
             do {
                 try await invokeCompiler(command, workingDirectory: workingDirectory, directory: directory, process: process)
                 return retained + [object]
             } catch NativeRuntimeError.invocation(let diagnostic) {
+                // Only the compiler sees the active imports in every file. Scope the
+                // snippet's implicit imports when Swift requires an explicit level.
+                let ambiguous = diagnostic.matches(of: /: error: ambiguous implicit access level for import of '([^']+)'/)
+                let modules = Set(ambiguous.map { String($0.1) }).intersection(generated.imports.compactMap(\.module))
+                if !modules.isSubset(of: explicitImports) {
+                    explicitImports.formUnion(modules)
+                    scriptInput = nil
+                    continue
+                }
                 guard let input = scriptInput, let main else {
                     throw NativeRuntimeError.invocation(diagnostic)
                 }
@@ -298,7 +290,6 @@ struct NativeCodeSnippet: Decodable {
                 scriptInput = copy
                 roots.removeAll { $0["name"] == main }
                 roots.append(["type": "file", "name": main, "external-contents": copy.path])
-                try writeMapping()
             }
         }
     }
@@ -374,7 +365,8 @@ struct NativeCodeSnippet: Decodable {
 
     @MainActor
     private func linkCommand(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
-                             entry: String, driver: URL, objects: [URL], executable: URL, paths: CompilerPaths) throws -> [String] {
+                             entry: String, driver: URL, objects: [URL], executable: URL,
+                             paths: CompilerPaths) throws -> (arguments: [String], dependencies: NativePreviewStaging.FrameworkDependencies) {
         let target = selection.source
         let compiler = target.compileCommandLine
         guard let index = compiler.firstIndex(of: "-target"), compiler.indices.contains(index + 1),
@@ -404,6 +396,24 @@ struct NativeCodeSnippet: Decodable {
         func addRunPath(_ path: String) {
             if runPaths.insert(path).inserted { arguments += ["-Xlinker", "-rpath", "-Xlinker", path] }
         }
+        var staged = NativePreviewStaging.FrameworkDependencies()
+        func locate(_ file: URL) throws {
+            guard let installName = try NativePreviewBinary.dynamicLibrary(at: file)?.identifier else { return }
+            // A relative install name belongs to the original importer. Change only
+            // the temporary executable so inner libraries still load their own siblings.
+            if installName.hasPrefix("@loader_path/") || installName.hasPrefix("@executable_path/") {
+                staged.relocations.append(.init(library: executable.lastPathComponent, name: installName, replacement: file.path))
+                return
+            }
+            guard installName.hasPrefix("@rpath/") else { return }
+            let canonical = file.resolvingSymlinksInPath()
+            let suffix = installName.dropFirst("@rpath".count)
+            if let path = [file.path, canonical.path].first(where: { $0.hasSuffix(suffix) }) {
+                addRunPath(String(path.dropLast(suffix.count)))
+            } else {
+                addRunPath((NativePreviewStaging.frameworkBundle(containing: file) ?? file).deletingLastPathComponent().path)
+            }
+        }
         var files: [URL] = []
         for owner in owners {
             let inputs = try owner.linkedInputs()
@@ -412,10 +422,6 @@ struct NativeCodeSnippet: Decodable {
             for (index, flag) in flags.enumerated() {
                 if ["-ObjC", "-all_load", "-noall_load"].contains(flag) {
                     arguments += ["-Xlinker", flag]
-                } else if flag == "-weak_framework", flags.indices.contains(index + 1) {
-                    arguments += ["-Xlinker", flag, "-Xlinker", flags[index + 1]]
-                } else if flag.hasPrefix("-weak-l") {
-                    arguments += ["-Xlinker", flag]
                 } else if flag == "-rpath", flags.indices.contains(index + 1) {
                     let path = paths.physical(flags[index + 1])
                     addRunPath(path)
@@ -423,9 +429,11 @@ struct NativeCodeSnippet: Decodable {
                         let relative = path.drop(while: { $0 != "/" }).dropFirst()
                         addRunPath(output.deletingLastPathComponent().appendingPathComponent(String(relative)).standardizedFileURL.path)
                     }
-                } else if ["-force_load", "-weak_library"].contains(flag), flags.indices.contains(index + 1),
-                          let file = owner.url(for: flags[index + 1]), linked.insert(file.resolvingSymlinksInPath()).inserted {
+                } else if ["-force_load", "-weak_library", "-assert_weak_library", "-needed_library", "-reexport_library", "-upward_library"].contains(flag),
+                          flags.indices.contains(index + 1), let file = owner.url(for: flags[index + 1]),
+                          linked.insert(file.resolvingSymlinksInPath()).inserted {
                     arguments += ["-Xlinker", flag, "-Xlinker", file.path]
+                    if flag != "-force_load" { try locate(file) }
                 }
             }
             for path in owner.searchPaths(in: owner.compileCommandLine) + owner.searchPaths(in: flags) {
@@ -434,8 +442,11 @@ struct NativeCodeSnippet: Decodable {
                 addRunPath(physical)
             }
             for library in inputs.libraries {
-                if let file = library.file, !linked.insert(file.resolvingSymlinksInPath()).inserted { continue }
-                arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
+                if let file = library.file {
+                    guard linked.insert(file.resolvingSymlinksInPath()).inserted else { continue }
+                    try locate(file)
+                }
+                arguments += library.arguments
             }
         }
         for path in dependencies.searchPaths {
@@ -443,22 +454,11 @@ struct NativeCodeSnippet: Decodable {
             arguments += [path.argument, physical]
             addRunPath(physical)
         }
-        for library in dependencies.libraries {
-            arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
-        }
+        for library in dependencies.libraries { arguments += library.arguments }
         func link(_ file: URL) throws {
-            let canonical = file.resolvingSymlinksInPath()
-            guard linked.insert(canonical).inserted else { return }
+            guard linked.insert(file.resolvingSymlinksInPath()).inserted else { return }
             arguments += ["-Xlinker", file.path]
-            // Linking by absolute path still records a dynamic product's install name.
-            guard let installName = try NativePreviewBinary.dynamicLibrary(at: file)?.identifier,
-                  installName.hasPrefix("@rpath/") else { return }
-            let suffix = installName.dropFirst("@rpath".count)
-            if let path = [file.path, canonical.path].first(where: { $0.hasSuffix(suffix) }) {
-                addRunPath(String(path.dropLast(suffix.count)))
-            } else {
-                addRunPath((NativePreviewStaging.frameworkBundle(containing: file) ?? file).deletingLastPathComponent().path)
-            }
+            try locate(file)
         }
         for file in target.dependencies.compactMap(\.outputURL) + dependencies.files { try link(file) }
         for file in files {
@@ -469,6 +469,7 @@ struct NativeCodeSnippet: Decodable {
         }
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
         arguments += ["-Xlinker", "-e", "-Xlinker", "_" + entry, "-o", executable.path]
-        return arguments
+        if !staged.relocations.isEmpty { arguments += ["-Xlinker", "-headerpad_max_install_names"] }
+        return (arguments, staged)
     }
 }

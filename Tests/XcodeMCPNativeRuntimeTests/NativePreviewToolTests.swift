@@ -12,7 +12,7 @@ struct NativePreviewToolTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("App.swift")
-        let original = "fileprivate let base = 40\n" + (script ? "private import Foundation" : """
+        let original = "fileprivate let base = 40\n" + (script ? "" : """
         #if os(iOS)
         private import Foundation
         #else
@@ -32,13 +32,15 @@ struct NativePreviewToolTests {
         try original.write(to: source, atomically: true, encoding: .utf8)
         let object = root.appendingPathComponent("App.o")
         let diagnostics = root.appendingPathComponent("App.dia")
+        let dependenciesFile = root.appendingPathComponent("App.d")
+        let references = root.appendingPathComponent("App.swiftdeps")
         let overlay = root.appendingPathComponent("App.json")
         let remap = ["type": "directory-remap", "name": "/^source", "external-contents": root.path]
         let overlayData = try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [remap]])
         try overlayData.write(to: overlay)
         let product = root.appendingPathComponent("App")
         var objects = script ? [object, root.appendingPathComponent("main.o")] : [object]
-        let products = objects + [diagnostics, product]
+        let products = objects + [diagnostics, dependenciesFile, references, product]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -63,6 +65,7 @@ struct NativePreviewToolTests {
             let derived = addition
             """.write(to: main, atomically: true, encoding: .utf8)
             try """
+            private import Foundation
             @MainActor func indirect() -> Int { derived }
             func constant() -> Int { 2 }
             nonisolated func readConstant() -> Int { constant() }
@@ -95,7 +98,7 @@ struct NativePreviewToolTests {
             let marker = root.appendingPathComponent("Marker.c")
             try #"const char *marker(void) { return "42"; }"#.write(to: marker, atomically: true, encoding: .utf8)
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-dynamiclib",
-                "-install_name", "@rpath/Marker.framework/Marker", marker.path, "-o", library.path])
+                "-install_name", "@loader_path/Libraries/Marker.framework/Marker", marker.path, "-o", library.path])
             let code = root.appendingPathComponent("Registration.mm")
             let member = root.appendingPathComponent("Registration.o")
             let archive = root.appendingPathComponent("Registration.a")
@@ -115,7 +118,7 @@ struct NativePreviewToolTests {
             inputs = ["-swift-version", "6", "-parse-as-library", "-sanitize=address", "/^source/Helper.swift"]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
-            -force_load "\(archive.path)" "\(library.path)" -rpath "\(vendor.path)"
+            -force_load "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
             """.write(to: flags, atomically: true, encoding: .utf8)
             try #""-Wl,@Link Flags.rsp""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
             link.append("@Outer.rsp")
@@ -128,6 +131,7 @@ struct NativePreviewToolTests {
                 "-cache-replay-prefix-map", "/^source", root.path,
                 "-primary-file", primary, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
+                "-emit-dependencies-path", dependenciesFile.path, "-emit-reference-dependencies-path", references.path,
                 "-serialize-diagnostics-path", diagnostics.path, "-o", object.path, "-vfsoverlay", overlay.path],
             enableAddressSanitizer: !script, dependencies: dependencies)
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
