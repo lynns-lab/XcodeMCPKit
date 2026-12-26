@@ -277,11 +277,13 @@ struct NativeCodeSnippet: Decodable {
         // with autolink directives, but not with absolute paths under -all_load.
         // A partial link can also look up an individual object with -lName.o.
         @MainActor
-        func namedInputSearchFlags(aliases: Set<URL>, paths: [(framework: Bool, url: URL)], dylibsFirst: Bool) throws -> [String] {
+        func namedInputSearchFlags(aliases: Set<URL>, products: [URL] = [], paths: [(framework: Bool, url: URL)], flags: [String]) throws -> [String] {
             let root = object.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let mode = flags.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
+            let suffixes = NativePreviewBuild.Target.imageSuffixes(in: flags)
             var staged: Set<URL> = []
             var options: Set<String> = []
-            for product in aliases.union(archives.keys) {
+            for product in aliases.union(products).union(archives.keys) {
                 let original = product.resolvingSymlinksInPath()
                 guard let file = files[original] else { continue }
                 let framework = NativePreviewStaging.frameworkBundle(containing: product)
@@ -289,7 +291,7 @@ struct NativeCodeSnippet: Decodable {
                 let alias: URL
                 if let framework {
                     name = framework.deletingPathExtension().lastPathComponent
-                    alias = root.appendingPathComponent(framework.lastPathComponent).appendingPathComponent(name)
+                    alias = root.appendingPathComponent(framework.lastPathComponent).appendingPathComponent(product.lastPathComponent)
                 } else {
                     if product.pathExtension == "a", product.lastPathComponent.hasPrefix("lib") {
                         name = String(product.deletingPathExtension().lastPathComponent.dropFirst(3))
@@ -297,8 +299,11 @@ struct NativeCodeSnippet: Decodable {
                     else { continue }
                     alias = root.appendingPathComponent(product.lastPathComponent)
                 }
-                guard NativePreviewBuild.Target.libraryFile(name: name, framework: framework != nil, in: paths,
-                    dylibsFirst: dylibsFirst)?.resolvingSymlinksInPath() == original, staged.insert(alias).inserted else { continue }
+                // Explicit references were already resolved, including any
+                // suffix attached to an individual -framework argument.
+                guard aliases.contains(product) || NativePreviewBuild.Target.libraryFile(name: name, framework: framework != nil, in: paths,
+                    dylibsFirst: mode == "-search_dylibs_first", imageSuffixes: suffixes)?.resolvingSymlinksInPath() == original,
+                      staged.insert(alias).inserted else { continue }
                 try FileManager.default.createDirectory(at: alias.deletingLastPathComponent(), withIntermediateDirectories: true)
                 // Link traces use the resolved path to identify loaded archive members.
                 try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: file)
@@ -573,13 +578,11 @@ struct NativeCodeSnippet: Decodable {
             if let replacement {
                 let flags = inputs.arguments.map(\.value)
                 let paths = target.searchPaths(in: flags).map { (framework: $0.argument != "-L", url: $0.url) }
-                let mode = flags.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
                 let names = inputs.items.compactMap { item -> URL? in
                     guard case .library(let library) = item else { return nil }
                     return library.file
                 }
-                let aliases = try replacement.namedInputSearchFlags(aliases: Set(names), paths: paths,
-                    dylibsFirst: mode == "-search_dylibs_first")
+                let aliases = try replacement.namedInputSearchFlags(aliases: Set(names), paths: paths, flags: flags)
                 command.insert(contentsOf: aliases, at: 1)
                 if !inserted && !inputs.files.contains(where: { replacement.files[$0.resolvingSymlinksInPath()] != nil }) {
                     throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
@@ -840,7 +843,7 @@ struct NativeCodeSnippet: Decodable {
                         guard let input = item.file?.resolvingSymlinksInPath(), products[input] != nil,
                               try NativePreviewBinary.isStaticArchive(at: input, architecture: source.architecture) else { continue }
                         let forced = switch item {
-                        case .file(_, let option): option == "-force_load"
+                        case .file(_, let option, _): option == "-force_load"
                         case .library(let library): library.option == "-force-l"
                         }
                         if all || forced {
@@ -1063,7 +1066,8 @@ struct NativeCodeSnippet: Decodable {
             }
         }
         let substitutions = replacement.files
-        var archiveNames = Set(([target] + selection.intermediates).compactMap(\.outputURL))
+        let products = ([target] + selection.intermediates).compactMap(\.outputURL)
+        var archiveNames: Set<URL> = []
         var linkedArchive = false
         // Xcode's preview link description can omit the main executable's
         // Simulator sections, especially when the app code lives in a debug dylib.
@@ -1104,7 +1108,7 @@ struct NativeCodeSnippet: Decodable {
                 } else if flag == "-rdynamic" {
                     // Clang translates this driver option before invoking ld.
                     arguments.append("-export_dynamic")
-                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-sectalign",
+                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-image_suffix", "-sectalign",
                            "-add_empty_section", "-rename_section", "-rename_segment"].contains(flag) {
                     let end = index + NativePreviewBuild.Target.nonInputOperandCount(for: flag)
                     if flags.indices.contains(end) { arguments += flags[index...end] }
@@ -1153,8 +1157,8 @@ struct NativeCodeSnippet: Decodable {
                 if let path, let archive = replacement.archives[path] {
                     guard let file = archive.file else { continue }
                     switch item {
-                    case .file(_, let option):
-                        if let option { arguments.append(option) }
+                    case .file(_, let option, _):
+                        if let option, option != "-filelist" { arguments.append(option) }
                         arguments.append(file.path)
                     case .library(let library):
                         if let named = library.file { archiveNames.insert(named) }
@@ -1169,8 +1173,8 @@ struct NativeCodeSnippet: Decodable {
                 }
                 if let path, previouslyLinked.contains(path) { continue }
                 switch item {
-                case .file(let file, let option):
-                    if let option { arguments.append(option) }
+                case .file(let file, let option, let operand):
+                    if let option, option != "-filelist" { arguments.append(option) }
                     else {
                         var directory: ObjCBool = false
                         // An object containing only initializers can disappear
@@ -1183,7 +1187,13 @@ struct NativeCodeSnippet: Decodable {
                             || NativePreviewBinary.isStaticLibrary(at: file, architecture: target.architecture)
                             || NativePreviewBinary.isDynamicLibrary(at: file, architecture: target.architecture) else { continue }
                     }
-                    arguments.append(file.path)
+                    if option == "-filelist" {
+                        let list = driver.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+                        try Data((file.path + "\n").utf8).write(to: list)
+                        arguments += ["-filelist", list.path]
+                    } else {
+                        arguments.append((operand ?? file).path)
+                    }
                 case .library(let library):
                     arguments += library.linkerArguments
                 }
@@ -1268,9 +1278,8 @@ struct NativeCodeSnippet: Decodable {
             .invocation(([diagnostic] + traceFailures).joined(separator: "\n"))
         }
         driverArguments += ["-Xclang-linker", "-Wl,@" + response.lastPathComponent, "-o", executable.path]
-        let mode = arguments.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
         while true {
-            let prefix = try replacement.namedInputSearchFlags(aliases: archiveNames, paths: imagePaths, dylibsFirst: mode == "-search_dylibs_first")
+            let prefix = try replacement.namedInputSearchFlags(aliases: archiveNames, products: products, paths: imagePaths, flags: arguments)
             try NativePreviewBuildInputs.writeResponseArguments(prefix + arguments, to: response, syntax: .llvmGNU)
             var command = driverArguments
             if !sanitizers.isEmpty {

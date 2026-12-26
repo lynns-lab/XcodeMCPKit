@@ -360,15 +360,17 @@ enum NativePreviewStaging {
                 let matches = libraries.filter { $0.identifier == name || $0.output.path == name }
                 var dependency: Library?
                 var resolvedInNativeApp = false
-                // Existing native products keep their packaging and loader paths. Only newly reachable code is staged.
-                if nativeApp != nil {
+                // dyld can load a different image with the same install name
+                // as the one used for linking. Resolve loader paths in order.
+                if name.hasPrefix("@") || nativeApp != nil {
                     let candidates = name.hasPrefix("@rpath/")
                         ? runtimePaths.map { $0.appendingPathComponent(String(name.dropFirst("@rpath/".count))) }
                         : runtimeURLs(name, importer: current.library.output)
                     for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
-                        if try nativePath(candidate) != nil, var resolved = try library(at: candidate) {
-                            // An embedded copy keeps its loader paths, but the original
-                            // target owns the link command for the next dependency.
+                        let embedded = try nativePath(candidate) != nil
+                        if (embedded || name.hasPrefix("@")), var resolved = try library(at: candidate) {
+                            // The original target owns the link command for
+                            // dependencies of an embedded or copied image.
                             if let original = try libraries.first(where: { library in
                                 try library.identifier == resolved.identifier && library.target != nil &&
                                     NativePreviewBinary.matches(library.output, resolved.output, architecture: architecture)
@@ -376,7 +378,7 @@ enum NativePreviewStaging {
                                 resolved.target = original.target
                             }
                             dependency = resolved
-                            resolvedInNativeApp = name.hasPrefix("@")
+                            resolvedInNativeApp = embedded && name.hasPrefix("@")
                             break
                         }
                     }
@@ -392,9 +394,9 @@ enum NativePreviewStaging {
                     if name.hasPrefix("@rpath/") {
                         let relative = String(name.dropFirst("@rpath/".count))
                         let paths = searchPaths.filter { $0.framework == relative.contains(".framework/") }.map(\.url)
-                        candidates = (runtimePaths + paths).map { $0.appendingPathComponent(relative) }
+                        candidates = paths.map { $0.appendingPathComponent(relative) }
                     } else {
-                        candidates = runtimeURLs(name, importer: current.library.output)
+                        candidates = name.hasPrefix("/") ? [URL(filePath: name)] : []
                     }
                     // Prebuilt inputs have no native target record; their real load commands and linker paths locate them.
                     for candidate in candidates {
@@ -744,6 +746,7 @@ enum NativePreviewStaging {
         var lists: [(file: URL, entries: [String])] = []
         var remaining: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
         var options: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
+        let suffixes = NativePreviewBuild.Target.imageSuffixes(in: original.map(\.value))
         for index in original.indices.dropFirst() {
             let value = original[index].value
             let destination = original[index].destination
@@ -753,11 +756,16 @@ enum NativePreviewStaging {
             let bare = (destination == .clang || destination == .driver) && !value.hasPrefix("-")
                 && options[destination] == nil && remaining[destination, default: 0] == 0
             func stagedInput(_ path: String, option: Int? = nil, list: (index: Int, offset: Int)? = nil) -> String? {
-                let file = transformFile(path)
+                var input = path
+                if !suffixes.isEmpty, list == nil, let file = target.url(for: path),
+                   let variant = NativePreviewBuild.Target.imageVariant(of: file, libraryOption: option != nil, suffixes: suffixes) {
+                    input = variant.path
+                }
+                let file = transformFile(input)
                 if file == nil && replacement?.archive == false && removed[index] == nil {
                     removed[index] = ObjectSlot(input: index, option: option, list: list)
                 }
-                return file
+                return file == input ? path : file
             }
             let layer: NativePreviewBuild.Target.LinkDestination =
                 bare || destination == .clangLinker || destination == .architectureLinker ? .linker : destination

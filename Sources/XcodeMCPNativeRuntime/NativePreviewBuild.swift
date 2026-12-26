@@ -197,7 +197,7 @@ final class NativePreviewBuild {
             return switch option {
             case "-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
                  "-u", "-U", "-undefined", "-mllvm", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
-                 "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant", "-add_ast_path", "-e", "-init",
+                 "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant", "-add_ast_path", "-e", "-init", "-image_suffix",
                  "-compatibility_version", "-current_version", "-dylib_compatibility_version", "-dylib_current_version",
                  "-macos_version_min", "-ios_version_min", "-macosx_version_min", "-iphoneos_version_min",
                  "-headerpad", "-stack_size", "-stack_addr", "-image_base", "-pagezero_size", "-segalign", "-order_file",
@@ -228,12 +228,12 @@ final class NativePreviewBuild {
         // Replay explicit and named inputs in the same order. Two archives
         // can define the same symbol, and a later reference can force-load one.
         enum LinkInput {
-            case file(URL, option: String? = nil)
+            case file(URL, option: String? = nil, operand: URL? = nil)
             case library(LinkedLibrary)
 
             var file: URL? {
                 switch self {
-                case .file(let url, _): url
+                case .file(let url, _, _): url
                 case .library(let library): library.file
                 }
             }
@@ -324,15 +324,45 @@ final class NativePreviewBuild {
             return (inputs.files, inputs.searchPaths)
         }
 
+        static func imageSuffixes(in arguments: [String]) -> [String] {
+            arguments.indices.dropFirst().compactMap { arguments[$0 - 1] == "-image_suffix" ? arguments[$0] : nil }
+        }
+
+        // ld checks explicit library options and positional archives for
+        // suffixed siblings. It reads entries in a file list literally.
+        static func imageVariant(of file: URL, libraryOption: Bool, suffixes: [String]) -> URL? {
+            guard !suffixes.isEmpty, libraryOption || file.pathExtension == "a" else { return nil }
+            let ext = file.pathExtension
+            let stem = file.deletingPathExtension().lastPathComponent
+            for suffix in suffixes {
+                let name = stem + suffix + (ext.isEmpty ? "" : "." + ext)
+                let candidate = file.deletingLastPathComponent().appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            }
+            return nil
+        }
+
         static func libraryFile(name: String, framework: Bool, in searchPaths: [(framework: Bool, url: URL)],
-                                dylibsFirst: Bool) -> URL? {
+                                dylibsFirst: Bool, imageSuffixes: [String]) -> URL? {
             let paths = searchPaths.lazy.filter { $0.framework == framework }
+            // ld tries the suffixes within each directory and library kind.
+            // A plain dylib precedes a suffixed archive in the same directory.
+            var variants = imageSuffixes + [""]
             let groups: [[String]]
-            if framework { groups = [["\(name).framework/\(name).tbd", "\(name).framework/\(name)"]] }
-            else if name.hasSuffix(".o") { groups = [[name]] }
-            else {
-                let dynamic = ["lib\(name).tbd", "lib\(name).dylib"]
-                groups = dylibsFirst ? [dynamic, ["lib\(name).a"]] : [dynamic + ["lib\(name).a"]]
+            if framework {
+                var base = name
+                if let comma = name.firstIndex(of: ",") {
+                    base = String(name[..<comma])
+                    variants.insert(String(name[name.index(after: comma)...]), at: 0)
+                }
+                let stem = "\(base).framework/\(base)"
+                groups = [variants.flatMap { [stem + $0 + ".tbd", stem + $0] }]
+            } else if name.hasSuffix(".o") {
+                groups = [variants.map { String(name.dropLast(2)) + $0 + ".o" }]
+            } else {
+                let dynamic = variants.flatMap { ["lib\(name)\($0).tbd", "lib\(name)\($0).dylib"] }
+                let archives = variants.map { "lib\(name)\($0).a" }
+                groups = dylibsFirst ? [dynamic, archives] : [dynamic + archives]
             }
             let candidates = groups.lazy.flatMap { names in
                 paths.flatMap { path in names.map { path.url.appendingPathComponent($0) } }
@@ -360,6 +390,7 @@ final class NativePreviewBuild {
             var items: [LinkInput] = []
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
             let searchMode = command.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
+            let suffixes = Self.imageSuffixes(in: command)
             // Darwin Clang interprets -lstdc++ as a request for the selected
             // C++ runtime. Options sent straight to ld always name a library.
             func usesLibcXX(at index: Int) -> Bool {
@@ -375,8 +406,15 @@ final class NativePreviewBuild {
             }
             func library(_ option: String, _ name: String) -> LinkInput {
                 let file = Self.libraryFile(name: name, framework: Self.frameworkOptions.contains(option),
-                    in: searchPaths, dylibsFirst: searchMode == "-search_dylibs_first")
+                    in: searchPaths, dylibsFirst: searchMode == "-search_dylibs_first", imageSuffixes: suffixes)
                 return .library(LinkedLibrary(option: option, name: name, file: file))
+            }
+            func fileInput(_ file: URL, option: String? = nil) -> LinkInput {
+                guard let variant = Self.imageVariant(of: file, libraryOption: option != nil, suffixes: suffixes) else {
+                    return .file(file, option: option)
+                }
+                // Keep the original operand for replay so ld applies the suffix only once.
+                return .file(variant, option: option, operand: file)
             }
             var index = 1
             while index < command.count {
@@ -390,11 +428,14 @@ final class NativePreviewBuild {
                     index += operands
                 } else if argument == "-filelist", let next {
                     for entry in try fileList(next, command) {
-                        if let file = url(for: entry) { items.append(.file(file)) }
+                        if let file = url(for: entry) {
+                            let literal = Self.imageVariant(of: file, libraryOption: false, suffixes: suffixes) != nil
+                            items.append(.file(file, option: literal ? "-filelist" : nil))
+                        }
                     }
                     index += 1
                 } else if Self.fileOptions.contains(argument), let next {
-                    if let file = url(for: next) { items.append(.file(file, option: argument)) }
+                    if let file = url(for: next) { items.append(fileInput(file, option: argument)) }
                     index += 1
                 } else if Self.frameworkOptions.contains(argument), let next {
                     items.append(library(argument, next))
@@ -406,7 +447,7 @@ final class NativePreviewBuild {
                         if argument == option { index += 1 }
                     }
                 } else if !argument.hasPrefix("-"), let file = url(for: argument, swiftSource: arguments[index - 1].isSwiftSource) {
-                    items.append(.file(file))
+                    items.append(fileInput(file))
                 }
             }
             var seen: Set<URL> = []

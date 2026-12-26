@@ -195,7 +195,7 @@ struct NativePreviewToolTests {
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-fprofile-arcs", "-Xclang", "-coverage-data-file=" + counts.path,
                 "-c", code.path, "-o", member.path])
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
-            for (name, value) in [("First", 0), ("Second", 10)] {
+            for (name, value) in [("First", 0), ("First_debug", 13), ("Second", 10)] {
                 let library = vendor.appendingPathComponent("lib\(name).a")
                 let object = library.deletingPathExtension().appendingPathExtension("o")
                 try "int selectedValue(void) { return \(value); }".write(to: marker, atomically: true, encoding: .utf8)
@@ -207,9 +207,11 @@ struct NativePreviewToolTests {
                 "-enable-experimental-feature", "CheckImplementationOnly",
                 "-sanitize=address", "-F", root.path, "/^source/Helper.swift", "-primary-file", primary, "-o", object.path]
             let flags = root.appendingPathComponent("Link Flags.rsp")
+            let literal = root.appendingPathComponent("Libraries.LinkFileList")
+            try Data("\(vendor.path)/libFirst.a\n".utf8).write(to: literal)
             try """
             -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -needed_framework Marker
-            -L "\(vendor.path)" "\(vendor.path)/libFirst.a" -lSecond
+            -image_suffix _debug -L "\(vendor.path)" -filelist "\(literal.path)" -lSecond
             -alias _sourceValue _aliasedValue -dead_strip -unexported_symbol _privateEntry
             -init _registerValue -rename_section __VALUES __input __CONFIG __table -rename_segment __CONFIG __APP
             """.write(to: flags, atomically: true, encoding: .utf8)
@@ -617,6 +619,22 @@ struct NativePreviewToolTests {
         }
     }
 
+    @Test func aSuffixedArchiveCanProvideTheSelectedSource() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = root.appendingPathComponent("libCore_debug.a")
+        try Data().write(to: archive)
+        let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64",
+            linkCommandLine: ["clang", "-Wl,-image_suffix,_debug,-force_load,libCore.a"],
+            linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: true)
+        #expect(try target.linksProduct(at: archive))
+        let staged = try NativePreviewStaging.stagedLinkCommand(target, arguments: target.linkedInputs().driverArguments,
+            output: root.appendingPathComponent("Staged"), directory: root) { $0 == archive.path ? "Replacement.a" : $0 }
+        #expect(try target.linkedInputs(in: staged).files.map(\.lastPathComponent) == ["Replacement.a"])
+    }
+
     @Test func forcedArchiveInputsFollowDarwinClangLinkOrder() throws {
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.o", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
@@ -714,7 +732,7 @@ struct NativePreviewToolTests {
         let source = root.appendingPathComponent("Main.c")
         let main = root.appendingPathComponent("Main.o")
         let libraryDirectory = option == "-Xlinker" ? root.appendingPathComponent("Override") : root
-        let library = libraryDirectory.appendingPathComponent("libocation.dylib")
+        let library = libraryDirectory.appendingPathComponent(option == "-Wl" ? "libocation_debug.dylib" : "libocation.dylib")
         if option == "-Xlinker" {
             let shadowed = root.appendingPathComponent("libocation.dylib")
             try await compilePreviewLibrary(at: shadowed, value: 13, platform: .macOS, installName: shadowed.path)
@@ -740,7 +758,7 @@ struct NativePreviewToolTests {
         case "-Xlinker":
             commandLine += ["--", "-L" + libraryDirectory.path, "-Xlinker", "-filelist", "-Xlinker", operand.path]
         case "-Wl":
-            commandLine += ["-driver-filelist-threshold", "1", "--", "-Wl,-filelist," + operand.path]
+            commandLine += ["-driver-filelist-threshold", "1", "--", "-Wl,-image_suffix,_debug,-filelist," + operand.path]
         case "-Xarch":
             commandLine += ["--", "-Xarch_arm64", "-Wl,-filelist," + operand.path]
         default:
@@ -1098,6 +1116,10 @@ struct NativePreviewToolTests {
         let linkMap = root.appendingPathComponent("Host.map")
         let layout = root.appendingPathComponent("Host Layout.txt")
         let graph = root.appendingPathComponent("Host.dot")
+        let debugSymbols = root.appendingPathComponent("Debug Symbols")
+        try FileManager.default.createDirectory(at: debugSymbols, withIntermediateDirectories: true)
+        let linkSource = root.appendingPathComponent("Extra.c")
+        try Data("int extra_value(void) { return 19; }".utf8).write(to: linkSource)
         try FileManager.default.copyItem(at: mergedArchive, to: root.appendingPathComponent("libSupport.a"))
         var appCommand = [compiler, "-D", "DEBUG", "-U", "RELEASE", "-Xlinker", linkMap.path,
             "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk, "-dynamiclib", "-fobjc-link-runtime",
@@ -1130,7 +1152,8 @@ struct NativePreviewToolTests {
                 .write(to: response, atomically: true, encoding: .utf8)
             appCommand += [mergedArchive.path, "-ObjC", "@" + response.path]
         } else { appCommand += ["-framework", "FixtureKit"] }
-        appCommand += ["-Xlinker", "-force_load", "-Xlinker", forceLoad ? binary.path : mergedArchive.path]
+        appCommand += ["-Xlinker", "-force_load", "-Xlinker", forceLoad ? binary.path : mergedArchive.path, "-g", linkSource.path]
+        appCommand += forceLoad ? ["-dsym-dir", debugSymbols.path] : ["-dsym-dir" + debugSymbols.path]
         let installation = try await previewInstallation()
         let process = linkProcess(installation: installation, artifacts: root)
         _ = try await process.run(compiler, Array(appCommand.dropFirst()), directory: root)
@@ -1290,6 +1313,7 @@ struct NativePreviewToolTests {
         let products = try NativePreviewStaging.prepareApp(product: appURL, helper: helper, app: staged, platform: .macOS,
             staticProduct: true)
         let linked = try await NativePreviewStaging.linkStaticProduct(hosted.source, host: hosted.host, in: staged, products: products, platform: .macOS, process: process)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: debugSymbols.path) == [appImage.lastPathComponent + ".dSYM"])
         let dependencies = try NativePreviewStaging.frameworkDependencies(for: [hosted.source], targets: [target, app],
             platform: .macOS, in: products, linkedImages: [try #require(hosted.source.outputURL).resolvingSymlinksInPath(): linked])
         try NativePreviewStaging.copyFrameworkDependencies(dependencies, into: products)
@@ -2407,8 +2431,6 @@ struct NativePreviewToolTests {
         try Data("dependency resource".utf8).write(to: marker)
         try Data("unrelated dependency resource".utf8)
             .write(to: otherDependency.deletingLastPathComponent().appendingPathComponent("Resources/Marker.txt"))
-        try await compilePreviewLibrary(at: otherDependency, value: 1, platform: .macOS,
-            installName: "@rpath/Dependency.framework/Dependency")
         let libraryIdentifier = kind != .prebuilt
             ? root.appendingPathComponent("Install/libSupport.dylib").path : "@loader_path/../../../Support/libSupport.dylib"
         if prebuilt {
@@ -2419,6 +2441,10 @@ struct NativePreviewToolTests {
             libraries: prebuilt ? [absoluteSupport] : [])
         try await compilePreviewLibrary(at: unrelated, platform: .macOS, installName: "@rpath/libUnrelated.dylib")
         let sourceCode = root.appendingPathComponent("Feature.c")
+        try Data("int dependency_value(void) { return 13; }\n".utf8).write(to: sourceCode)
+        try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-dynamiclib", "-target",
+            NativePreviewPlatform.macOS.triple, sourceCode.path, "-install_name", "@rpath/Dependency.framework/Dependency",
+            "-o", otherDependency.path])
         try Data("int dependency_value(void) { return 0; }\n".utf8).write(to: sourceCode)
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2446,6 +2472,9 @@ struct NativePreviewToolTests {
         int feature_value(void) { return dependency_value() + preview_fixture_value(); }
         """.utf8).write(to: sourceCode)
         let lookup = prebuilt ? ["-Wl,-U,_preview_fixture_value"] : ["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]
+        // The two frameworks share an install name. The run path selects
+        // the implementation and resources, even when -F selected the other.
+        let linkDirectory = kind == .built ? root.appendingPathComponent("OtherProducts") : products
         // Reserve room for changing the staged copy's dependency references.
         let sourceLinkArguments = ["-dynamiclib", "-target", NativePreviewPlatform.macOS.triple,
             sourceCode.path, "-isysroot", sdkAlias.path, "-install_name", "@rpath/Feature.framework/Feature", "-o", source.path,
@@ -2453,7 +2482,7 @@ struct NativePreviewToolTests {
             + lookup
             + ["-Xlinker", "-unexported_symbols_list", "-Xlinker", unexportedSymbols.path]
             + (prebuilt ? ["-Wl,-rpath,@loader_path/..", "-Wl,-rpath,@loader_path/../Vendor", dependencyAlias.path]
-                : ["-F", products.path, "-framework", "Dependency"])
+                : ["-F", linkDirectory.path, "-framework", "Dependency"])
             + (kind == .built ? ["-Wl,-rpath," + products.path] : [])
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang"] + sourceLinkArguments)
         let originalBinaries = [source, dependency, library] + (prebuilt ? [absoluteSupport, leaf] : [])

@@ -1,4 +1,5 @@
 import Foundation
+import MachO.dyld.utils
 import MachOArchiveKit
 import MachOKit
 
@@ -147,9 +148,14 @@ enum NativePreviewBinary {
             return (bytes, 0, cpu, nil)
         }
         guard case .fat(let universal) = try MachOKit.loadFromFile(url: url) else { return nil }
-        let slices = universal.arches
-        let subtype: CPUSubType = cpu == .x86_64 ? .x86(.x86_64_all) : .arm64(.arm64_all)
-        guard let slice = slices.first(where: { $0.cpuSubType == subtype }) ?? slices.first(where: { $0.cpuType == cpu }),
+        let slices = universal.arches.filter { $0.cpuType == cpu }
+        let generic: CPUSubType = cpu == .x86_64 ? .x86(.x86_64_all) : .arm64(.arm64_all)
+        var type = cpu_type_t()
+        var subtype = cpu_subtype_t()
+        let known = unsafe macho_cpu_type_for_arch_name(architecture, &type, &subtype)
+        let requested = known ? CPU(typeRawValue: type, subtypeRawValue: subtype).subtype : nil
+        let exact = requested.flatMap { requested in slices.first { $0.cpuSubType == requested } }
+        guard let slice = exact ?? slices.first(where: { $0.cpuSubType == generic }) ?? slices.first,
               let offset = Int(exactly: slice.offset), let size = Int(exactly: slice.size), size >= 8 else { return nil }
         try handle.seek(toOffset: slice.offset)
         guard let data = try handle.read(upToCount: 8), data.count == 8 else { return nil }
