@@ -553,10 +553,16 @@ struct NativeCodeSnippet: Decodable {
             }
             for (index, flag) in flags.enumerated() {
                 if ["-ObjC", "-all_load", "-noall_load", "-dead_strip", "-dead_strip_dylibs",
-                    "-search_dylibs_first", "-search_paths_first"].contains(flag) {
+                    "-search_dylibs_first", "-search_paths_first", "-export_dynamic", "-no_exported_symbols"].contains(flag) {
                     arguments += [flag]
-                } else if flag == "-u", flags.indices.contains(index + 1) {
+                } else if flag == "-rdynamic" {
+                    // Clang translates this driver option before invoking ld.
+                    arguments.append("-export_dynamic")
+                } else if ["-u", "-exported_symbol", "-unexported_symbol"].contains(flag), flags.indices.contains(index + 1) {
                     arguments += [flag, flags[index + 1]]
+                } else if ["-exported_symbols_list", "-unexported_symbols_list"].contains(flag),
+                          flags.indices.contains(index + 1), let list = owner.url(for: flags[index + 1]) {
+                    arguments += [flag, paths.physical(list.path)]
                 } else if flag == "-sectcreate", flags.indices.contains(index + 3),
                           let file = owner.url(for: flags[index + 3]) {
                     if flags[index + 1] == "__TEXT" { simulatorSections[flags[index + 2]] = nil }

@@ -64,7 +64,7 @@ struct NativePreviewToolTests {
         let clang = ["--sdk", "macosx", "clang", "-target", NativePreviewPlatform.macOS.triple]
         let primary = "/^source/App.swift"
         var inputs: [String]
-        var link = ["clang", object.path, "-o", product.path]
+        var link = ["clang", object.path, "-rdynamic"]
         var dependencies: [NativePreviewBuild.Target] = []
         let expression: String
         let support = root.appendingPathComponent("Private/libSupport.dylib")
@@ -142,6 +142,8 @@ struct NativePreviewToolTests {
             extern "C" const char *marker(void);
             extern "C" int preview_fixture_value(void);
             extern "C" void unavailable(void);
+            extern "C" int pluginEntry(void) { return 42; }
+            extern "C" int privateEntry(void) { return 11; }
             __attribute__((visibility("hidden"))) void unused() { unavailable(); }
             @interface SnippetRegistration : NSObject @end
             @implementation SnippetRegistration
@@ -164,9 +166,9 @@ struct NativePreviewToolTests {
             try """
             -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
             -L "\(vendor.path)" "\(vendor.path)/libFirst.a" -lSecond
-            -alias _sourceValue _aliasedValue -dead_strip
+            -alias _sourceValue _aliasedValue -dead_strip -unexported_symbol _privateEntry
             """.write(to: flags, atomically: true, encoding: .utf8)
-            try #""-Wl,@Link Flags.rsp""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
+            try #""-Wl,@Link Flags.rsp" -o "\#(product.path)""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
             link.append("@Outer.rsp")
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue())"#
         }
@@ -174,7 +176,7 @@ struct NativePreviewToolTests {
         try """
         -emit-dependencies-path "\(dependenciesFile.path)" -serialize-diagnostics-path "\(diagnostics.path)"
         """.write(to: root.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
-        let target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
+        var target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
             linkerWorkingDirectory: root.path, objects: objects,
             debugDylibEnabled: false, isRunnable: true, compileCommandLine: [compiler, "-frontend", "-c"] + inputs + [
@@ -186,6 +188,7 @@ struct NativePreviewToolTests {
                 "-emit-localized-strings", "-emit-localized-strings-path", root.path,
                 "-vfsoverlay", overlay.path],
             enableAddressSanitizer: !script, dependencies: dependencies)
+        try await target.resolveLinkCommand { nil }
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
             codeSnippet: """
             #if os(macOS)
@@ -203,6 +206,11 @@ struct NativePreviewToolTests {
             let process = NativePreviewProcess(installation: installation, artifacts: directory)
             let program = try await snippet.build(source: source, selection: .init(source: target, host: target),
                 platform: .macOS, directory: directory, process: process)
+            if !script {
+                let symbols = try await process.xcrun(["nm", "-gUj", program.executable.path]).split(whereSeparator: \.isNewline)
+                #expect(symbols.contains("_pluginEntry"))
+                #expect(!symbols.contains("_privateEntry"))
+            }
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
         #expect(output == "\(primary) 42 URL import NotAModule dev.lynnswap.App\n")

@@ -38,7 +38,7 @@ final class NativePreviewBuild {
         let sdkRoot: String
         let sdkVariant: String?
         let architecture: String
-        let linkCommandLine: [String]
+        var linkCommandLine: [String]
         let linkerWorkingDirectory: String?
         let objects: [(file: URL, sources: Set<URL>)]
         let debugDylibEnabled: Bool
@@ -56,14 +56,29 @@ final class NativePreviewBuild {
         var objectFiles: [URL] { objects.map(\.file) }
         var sourceFiles: Set<URL> { Set(objects.flatMap(\.sources)) }
 
+        private var outputIndex: Int? {
+            guard let index = linkCommandLine.lastIndex(of: "-o"), linkCommandLine.indices.contains(index + 1) else { return nil }
+            return index + 1
+        }
+
         var outputURL: URL? {
-            guard let index = linkCommandLine.lastIndex(of: "-o"),
-                  linkCommandLine.indices.contains(index + 1) else { return nil }
-            let path = linkCommandLine[index + 1]
-            if path.hasPrefix("/") { return URL(filePath: path) }
-            guard let linkerWorkingDirectory else { return nil }
-            return URL(filePath: path, relativeTo: URL(filePath: linkerWorkingDirectory, directoryHint: .isDirectory))
-                .absoluteURL
+            guard let outputIndex else { return nil }
+            return url(for: linkCommandLine[outputIndex])
+        }
+
+        @MainActor
+        mutating func resolveLinkCommand(productDirectory: () async throws -> URL?) async throws {
+            // Resolve the output before target selection and bundle staging, even
+            // when the compiler driver receives its arguments in a response file.
+            linkCommandLine = try expandedCommand(linkCommandLine)
+            guard let outputIndex, let output = outputURL else { return }
+            // Universal links write each slice into <arch>/Binary before lipo
+            // installs the product. Resolve it where the consuming target links it.
+            let directory = output.deletingLastPathComponent()
+            if directory.lastPathComponent == "Binary", directory.deletingLastPathComponent().lastPathComponent == architecture,
+               let product = try await productDirectory() {
+                linkCommandLine[outputIndex] = product.appendingPathComponent(output.lastPathComponent).path
+            }
         }
 
         func linksProduct(at product: URL) throws -> Bool {
@@ -158,7 +173,8 @@ final class NativePreviewBuild {
                 let argument = command[index]
                 let next = command.indices.contains(index + 1) ? command[index + 1] : nil
                 index += 1
-                if Self.linkOutputOptions.contains(argument) || ["-lto_library", "-L", "-F", "-Fsystem", "-rpath", "-alias_list"].contains(argument) {
+                if Self.linkOutputOptions.contains(argument) || ["-lto_library", "-L", "-F", "-Fsystem", "-rpath", "-alias_list",
+                    "-u", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list"].contains(argument) {
                     index += 1
                 } else if argument == "-alias" {
                     index += 2
@@ -613,30 +629,21 @@ final class NativePreviewBuild {
                     return try values.map { try unsafe (path.unsafeInvoke(on: $0).value, sources.unsafeInvoke(on: $0).value) }
                 }
                 let arch = try unsafe architecture.unsafeInvoke(on: record)
-                var link = try unsafe command.unsafeInvoke(on: record)
-                // Universal links write each slice into <arch>/Binary before lipo
-                // installs the product. Resolve it where the consuming target links it.
-                if let index = link.lastIndex(of: "-o"), link.indices.contains(index + 1) {
-                    let output = URL(filePath: link[index + 1])
-                    let directory = output.deletingLastPathComponent()
-                    if directory.lastPathComponent == "Binary", directory.deletingLastPathComponent().lastPathComponent == arch {
-                        if productDirectory == nil {
-                            productDirectory = try await executableDirectory(for: buildable, workspace: workspace, priorBuild: priorBuild)
-                        }
-                        if let productDirectory {
-                            link[index + 1] = productDirectory.appendingPathComponent(output.lastPathComponent).path
-                        }
-                    }
-                }
-                let target = try unsafe Target(moduleName: module.unsafeInvoke(on: record),
+                var target = try unsafe Target(moduleName: module.unsafeInvoke(on: record),
                     buildableName: name.unsafeInvoke(on: record), sdkRoot: sdk.unsafeInvoke(on: record),
                     sdkVariant: variant.unsafeInvoke(on: record), architecture: arch,
-                    linkCommandLine: link, linkerWorkingDirectory: directory.unsafeInvoke(on: record),
+                    linkCommandLine: command.unsafeInvoke(on: record), linkerWorkingDirectory: directory.unsafeInvoke(on: record),
                     objects: objectFiles,
                     debugDylibEnabled: dylib.unsafeInvoke(on: record), isRunnable: isRunnable,
                     enableAddressSanitizer: address.unsafeInvoke(on: record), enableThreadSanitizer: thread.unsafeInvoke(on: record),
                     enableUndefinedBehaviorSanitizer: undefined.unsafeInvoke(on: record),
                     isDynamicPackageProduct: isDynamicPackageProduct)
+                try await target.resolveLinkCommand {
+                    if productDirectory == nil {
+                        productDirectory = try await executableDirectory(for: buildable, workspace: workspace, priorBuild: priorBuild)
+                    }
+                    return productDirectory
+                }
                 result.append((buildable, record, target))
             }
         }
