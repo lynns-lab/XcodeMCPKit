@@ -107,6 +107,7 @@ final class NativePreviewDestinations {
         let identifier: String
         let platformIdentifier: String?
         let platform: NativePreviewPlatform?
+        let systemVersion: String?
     }
 
     func activeRunDestination(workspace: AnyObject) throws -> RunDestination {
@@ -132,8 +133,10 @@ final class NativePreviewDestinations {
             let getter = try runtime.object(destination).resolveAndWait(.objc(.method("isMacCatalyst", as: (() -> Bool).self)))
             isMacCatalyst = try unsafe getter.unsafeInvoke()
         } else { isMacCatalyst = false }
-        return RunDestination(value: destination, identifier: identifier, platformIdentifier: platformIdentifier,
-            platform: NativePreviewPlatform(platformIdentifier: platformIdentifier, isMacCatalyst: isMacCatalyst))
+        let previewPlatform = NativePreviewPlatform(platformIdentifier: platformIdentifier, isMacCatalyst: isMacCatalyst)
+        return try RunDestination(value: destination, identifier: identifier, platformIdentifier: platformIdentifier,
+            platform: previewPlatform, systemVersion: previewPlatform?.isSimulator == true
+                ? NativeObjCGetters.optionalString(device, selector: "operatingSystemVersion") : nil)
     }
 
     private func destinationInfo(_ destination: AnyObject, recipe: NativeSwiftValue, prepared: DestinationPreparation) throws -> Destination {

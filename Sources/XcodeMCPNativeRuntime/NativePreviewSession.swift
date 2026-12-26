@@ -25,9 +25,9 @@ final class NativePreviewSession {
         let identifier: String
         let systemVersion: String?
 
-        init(identifier: String, systemVersion: String?) {
-            self.identifier = identifier
-            self.systemVersion = systemVersion
+        init(_ destination: NativePreviewDestinations.RunDestination) {
+            identifier = destination.identifier
+            systemVersion = destination.systemVersion
         }
 
         init(_ build: NativePreviewBuild.Result) {
@@ -82,8 +82,10 @@ final class NativePreviewSession {
 
     struct Simulator {
         let identifier: String
-        let destination: [String: JSONValue]
+        let destination: SimulatorDestination
         let deviceType: URL
+        let deviceName: String
+        let runtimeIdentifier: String
     }
 
     let directory: URL
@@ -93,7 +95,6 @@ final class NativePreviewSession {
     var additionalProducts: [URL] = []
     var stages: [String: RendererStage] = [:]
     var simulator: Simulator?
-    var simulatorDestination: SimulatorDestination?
     var installedApplications: Set<String> = []
     var metadata: [MetadataKey: MetadataEntry] = [:]
     var activeUIStage: RendererStage?
@@ -231,20 +232,19 @@ final class NativePreviewSession {
             self.signature = try await NativePreviewProductSignature.make(build: build, source: source, helper: helper,
                 digestCache: self.productDigests)
         } else { self.signature = signature }
-        if let simulator = self.simulator, self.simulatorDestination != SimulatorDestination(build) {
-            _ = try await process.xcrun(self.simctlArguments + ["delete", simulator.identifier])
-            self.simulator = nil
-            self.simulatorDestination = nil
-            self.installedApplications.removeAll()
-        }
+        try await discardSimulatorIfNeeded(for: SimulatorDestination(build), process: process)
     }
 
-    func runSnippet(_ program: NativeCodeSnippet.Program, destination: String, process: NativePreviewProcess) async throws -> String {
-        if simulatorDestination?.identifier != destination || simulator == nil {
-            if simulator != nil { try await resetStages(process: process) }
-            try await prepareSimulator(destination: .init(identifier: destination, systemVersion: nil),
-                platformName: nil, deviceModelName: nil, process: process)
-        }
+    private func discardSimulatorIfNeeded(for destination: SimulatorDestination, process: NativePreviewProcess) async throws {
+        guard let simulator, simulator.destination != destination else { return }
+        try await resetStages(process: process)
+        _ = try await process.xcrun(simctlArguments + ["delete", simulator.identifier])
+        self.simulator = nil
+    }
+
+    func runSnippet(_ program: NativeCodeSnippet.Program, destination: NativePreviewDestinations.RunDestination,
+                    process: NativePreviewProcess) async throws -> String {
+        try await prepareSimulator(destination: SimulatorDestination(destination), process: process)
         guard let simulator else { throw NativeRuntimeError.unavailable("No Simulator is running for the snippet") }
         let child = Dictionary(uniqueKeysWithValues: program.environment.map { ("SIMCTL_CHILD_" + $0.key, $0.value) })
         return try await process.xcrun(simctlArguments + ["spawn", simulator.identifier, program.executable.path], environment: child)
@@ -253,32 +253,23 @@ final class NativePreviewSession {
     func prepareSimulator(destination: NativePreviewDestinations.Destination,
                                   process: NativePreviewProcess) async throws {
         guard destination.previewPlatform?.isSimulator == true else { return }
-        try await prepareSimulator(destination: SimulatorDestination(destination),
-            platformName: destination.platformName, deviceModelName: destination.deviceModelName, process: process)
+        try await prepareSimulator(destination: SimulatorDestination(destination), process: process)
     }
 
-    func prepareSimulator(destination: SimulatorDestination,
-                                  platformName: String?, deviceModelName: String?, process: NativePreviewProcess) async throws {
-        if let simulator = self.simulator, self.simulatorDestination != destination {
-            _ = try await process.xcrun(self.simctlArguments + ["delete", simulator.identifier])
-            self.simulator = nil
-            self.simulatorDestination = nil
-            self.installedApplications.removeAll()
-        }
+    func prepareSimulator(destination: SimulatorDestination, process: NativePreviewProcess) async throws {
+        try await discardSimulatorIfNeeded(for: destination, process: process)
         guard self.simulator == nil else { return }
         // Finish allocation before cancellation cleanup so the session owns every created device.
         let allocation = Task { @MainActor in
-            try await self.createSimulator(destination: destination, platformName: platformName,
-                deviceModelName: deviceModelName, deviceSet: self.simulatorDeviceSet, process: process)
+            try await self.createSimulator(destination: destination, deviceSet: self.simulatorDeviceSet, process: process)
         }
         let simulator = try await allocation.value
         self.simulator = simulator
-        self.simulatorDestination = destination
         _ = try await process.xcrun(self.simctlArguments + ["boot", simulator.identifier])
         _ = try await process.xcrun(self.simctlArguments + ["bootstatus", simulator.identifier, "-b"])
     }
 
-    private func createSimulator(destination: SimulatorDestination, platformName: String?, deviceModelName: String?, deviceSet: URL,
+    private func createSimulator(destination: SimulatorDestination, deviceSet: URL,
                                  process: NativePreviewProcess) async throws -> Simulator {
         let inventoryData = Data(try await process.xcrun(["simctl", "list", "--json"]).utf8)
         guard let inventory = try JSONSerialization.jsonObject(with: inventoryData) as? [String: Any] else {
@@ -298,10 +289,7 @@ final class NativePreviewSession {
         let identifier = try await process.xcrun(["simctl", "--set", deviceSet.path, "create",
             "XcodeMCPPreview-\(UUID().uuidString)", deviceID, runtimeID])
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return Simulator(identifier: identifier,
-            destination: ["identifier": .string(destination.identifier),
-                "platformName": .string(platformName ?? "iOS"),
-                "deviceModelName": .string(deviceModelName ?? selected.1["name"] as? String ?? deviceID),
-                "systemVersion": .string(destination.systemVersion ?? runtimeID)], deviceType: deviceType)
+        return Simulator(identifier: identifier, destination: destination, deviceType: deviceType,
+            deviceName: selected.1["name"] as? String ?? deviceID, runtimeIdentifier: runtimeID)
     }
 }

@@ -170,7 +170,7 @@ final class NativePreviewTool {
             }
             return try await self.withSession(workspace: snippet.workspaceIdentifier, artifacts: context.artifactsDirectory,
                 artifactsRoot: context.artifactsRoot) { session in
-                let output = try await session.runSnippet(program, destination: destination.identifier, process: process)
+                let output = try await session.runSnippet(program, destination: destination, process: process)
                 return .object(["executionResults": .string(output)])
             }
         }
@@ -1037,8 +1037,7 @@ final class NativePreviewTool {
             throw NativeRuntimeError.unsupportedContract("The preview product has no bundle identifier")
         }
         let simctl = session.simctlArguments
-        try await session.prepareSimulator(destination: NativePreviewSession.SimulatorDestination(build),
-            platformName: build.platformName, deviceModelName: build.deviceModelName, process: process)
+        try await session.prepareSimulator(destination: NativePreviewSession.SimulatorDestination(build), process: process)
         guard let simulator = session.simulator else { throw NativeRuntimeError.invocation("The preview Simulator was not created") }
         if !stage.installed {
             if stage.processIdentifier != nil { try await session.stop(stage, process: process) }
@@ -1129,7 +1128,13 @@ final class NativePreviewTool {
             }
             rendered = try await rendererCommand(stage)
         }
-        return (rendered.response, rendered.snapshot, simulator.destination, simulator.deviceType, rendered.exclusion)
+        let destination: [String: JSONValue] = [
+            "identifier": .string(build.destinationIdentifier),
+            "platformName": .string(build.platformName ?? "iOS"),
+            "deviceModelName": .string(build.deviceModelName ?? simulator.deviceName),
+            "systemVersion": .string(build.systemVersion ?? simulator.runtimeIdentifier),
+        ]
+        return (rendered.response, rendered.snapshot, destination, simulator.deviceType, rendered.exclusion)
     }
 
     private func supportedLocalizations(in workspace: AnyObject) async throws -> [String] {
