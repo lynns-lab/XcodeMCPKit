@@ -233,6 +233,8 @@ jobs:
           install: false
           cache: false
       - name: Install through mise and exercise MCP
+        env:
+          MISE_USE_VERSIONS_HOST: 'false'
         run: python3 scripts/test-mise.py release --version "$VERSION"
 
   check-formula:
