@@ -160,6 +160,8 @@ final class NativePreviewBuild {
                     index += 1
                 } else if argument == "-alias" {
                     index += 2
+                } else if argument == "-sectcreate" || argument == "-sectalign" {
+                    index += 3
                 } else if argument == "-filelist", let next {
                     for entry in try fileListEntries(next) {
                         if let file = url(for: entry) { items.append(.file(file)) }
@@ -185,30 +187,38 @@ final class NativePreviewBuild {
             return (files, searchPaths, items, arguments)
         }
 
-        private func linkArguments(in raw: [String]) throws -> [(value: String, forwarded: Bool)] {
-            let syntax = raw.first.map(NativePreviewBuildInputs.ResponseFileSyntax.driver) ?? .llvmGNU
-            func expand(_ arguments: [String], syntax: NativePreviewBuildInputs.ResponseFileSyntax,
-                        visiting: Set<URL> = []) throws -> [String] {
-                var expanded: [String] = []
-                for argument in arguments {
-                    // Install names such as @rpath/Foo are literal linker operands.
-                    guard argument.hasPrefix("@"), !argument.hasPrefix("@rpath/"),
-                          !argument.hasPrefix("@loader_path/"), !argument.hasPrefix("@executable_path/"),
-                          let file = url(for: String(argument.dropFirst())),
-                          FileManager.default.fileExists(atPath: file.path) else {
-                        expanded.append(argument)
-                        continue
-                    }
-                    let path = file.resolvingSymlinksInPath()
-                    guard !visiting.contains(path) else {
-                        throw NativeRuntimeError.invocation("Recursive linker response file: \(file.path)")
-                    }
-                    let nested = try NativePreviewBuildInputs.responseArguments(Data(contentsOf: file), syntax: syntax)
-                    expanded += try expand(nested, syntax: syntax, visiting: visiting.union([path]))
+        func expandedCommand(_ command: [String]) throws -> [String] {
+            try expand(command, syntax: .driver(command))
+        }
+
+        private func expand(_ arguments: [String], syntax: NativePreviewBuildInputs.ResponseFileSyntax,
+                            visiting: Set<URL> = []) throws -> [String] {
+            var expanded: [String] = []
+            for argument in arguments {
+                // Install names such as @rpath/Foo are literal linker operands.
+                guard argument.hasPrefix("@"), !argument.hasPrefix("@rpath/"),
+                      !argument.hasPrefix("@loader_path/"), !argument.hasPrefix("@executable_path/") else {
+                    expanded.append(argument)
+                    continue
                 }
-                return expanded
+                let operand = String(argument.dropFirst())
+                let file = url(for: operand) ?? URL(filePath: operand)
+                guard FileManager.default.fileExists(atPath: file.path) else {
+                    expanded.append(argument)
+                    continue
+                }
+                let path = file.resolvingSymlinksInPath()
+                guard !visiting.contains(path) else {
+                    throw NativeRuntimeError.invocation("Recursive response file: \(file.path)")
+                }
+                let nested = try NativePreviewBuildInputs.responseArguments(Data(contentsOf: file), syntax: syntax)
+                expanded += try expand(nested, syntax: syntax, visiting: visiting.union([path]))
             }
-            let command = try expand(raw, syntax: syntax)
+            return expanded
+        }
+
+        private func linkArguments(in raw: [String]) throws -> [(value: String, forwarded: Bool)] {
+            let command = try expandedCommand(raw)
             var result: [(value: String, forwarded: Bool)] = []
             var index = 0
             while index < command.count {

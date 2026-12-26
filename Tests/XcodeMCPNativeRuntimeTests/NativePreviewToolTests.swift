@@ -45,17 +45,18 @@ struct NativePreviewToolTests {
         let overlayData = try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [remap]])
         try overlayData.write(to: overlay)
         let app = root.appendingPathComponent("App.app")
-        let product = app.appendingPathComponent("Contents/MacOS/App")
+        let product = script ? root.appendingPathComponent("Tool") : app.appendingPathComponent("Contents/MacOS/App")
         try FileManager.default.createDirectory(at: product.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let info = root.appendingPathComponent(script ? "Tool Info.plist" : "App.app/Contents/Info.plist")
         try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "dev.lynnswap.App",
-            "CFBundleExecutable": "App", "CFBundlePackageType": "APPL"], format: .binary, options: 0)
-            .write(to: app.appendingPathComponent("Contents/Info.plist"))
+            "CFBundleExecutable": product.lastPathComponent, "CFBundlePackageType": "APPL"], format: .xml, options: 0)
+            .write(to: info)
         var objects = script ? [object, root.appendingPathComponent("main.o")] : [object]
         let products = objects + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let compiler = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
+        let compiler = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", script ? "swift-frontend" : "swiftc"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let developer = try await previewBinaryOutput("/usr/bin/xcode-select", ["-p"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let installation = try NativeXcodeInstallation(developerDirectory: URL(filePath: developer))
@@ -70,7 +71,8 @@ struct NativePreviewToolTests {
             installName: script ? "@rpath/libSupport.dylib" : "@loader_path/Private/libSupport.dylib")
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", support.path])
         if script {
-            link = ["swiftc", object.path, "-link-objc-runtime", "-o", product.path]
+            link = ["swiftc", object.path, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+                "-Xlinker", "__info_plist", "-Xlinker", info.lastPathComponent, "-o", product.path]
             try """
             #!/usr/bin/swift
             @MainActor func makeValue() -> Int { 2 }
@@ -161,6 +163,10 @@ struct NativePreviewToolTests {
             link.append("@Outer.rsp")
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue())"#
         }
+        try #""@Output Flags.rsp""#.write(to: root.appendingPathComponent("Compile.rsp"), atomically: true, encoding: .utf8)
+        try """
+        -emit-dependencies-path "\(dependenciesFile.path)" -serialize-diagnostics-path "\(diagnostics.path)"
+        """.write(to: root.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
         let target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
             linkerWorkingDirectory: root.path, objectFiles: objects, sourceFiles: script ? [source, main, helper] : [source, helper],
@@ -168,10 +174,10 @@ struct NativePreviewToolTests {
                 "-cache-replay-prefix-map", "/^source", root.path,
                 "-primary-file", primary, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
-                "-emit-dependencies-path", dependenciesFile.path, "-emit-reference-dependencies-path", references.path,
+                "@Compile.rsp", "-emit-reference-dependencies-path", references.path,
                 "-save-optimization-record-path", optimizationRecord.path,
                 "-emit-localized-strings", "-emit-localized-strings-path", root.path,
-                "-serialize-diagnostics-path", diagnostics.path, "-o", object.path, "-vfsoverlay", overlay.path],
+                "-o", object.path, "-vfsoverlay", overlay.path],
             enableAddressSanitizer: !script, dependencies: dependencies)
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
             codeSnippet: """
@@ -184,7 +190,7 @@ struct NativePreviewToolTests {
             #else
             import UIKit
             #endif
-            print(#filePath, base + (\(expression)), URL.self, "import NotAModule")
+            print(#filePath, base + (\(expression)), URL.self, "import NotAModule", Bundle.main.bundleIdentifier ?? "missing")
             """, purpose: "Read a file-private value", timeout: nil)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let process = NativePreviewProcess(installation: installation, artifacts: directory)
@@ -192,11 +198,11 @@ struct NativePreviewToolTests {
                 platform: .macOS, directory: directory, process: process)
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
-        #expect(output == "\(primary) 42 URL import NotAModule\n")
+        #expect(output == "\(primary) 42 URL import NotAModule dev.lynnswap.App\n")
         #expect(try String(contentsOf: source, encoding: .utf8) == original)
         #expect(try Data(contentsOf: overlay) == overlayData)
         for file in products {
-            #expect(try String(contentsOf: file, encoding: .utf8) == "original", "\(file.lastPathComponent)")
+            #expect(try Data(contentsOf: file) == Data("original".utf8), "\(file.lastPathComponent)")
         }
     }
 

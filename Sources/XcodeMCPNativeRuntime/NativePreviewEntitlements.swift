@@ -13,7 +13,7 @@ struct NativePreviewEntitlements {
             throw NativeRuntimeError.unsupportedContract("The preview product has no main executable: \(bundle.path)")
         }
         return try Self(signed: signedEntitlements(in: bundle),
-                        simulator: simulatorEntitlements(in: executable))
+                        simulator: simulatorSections(in: executable)["__entitlements"])
     }
 
     private static func signedEntitlements(in bundle: URL) throws -> Data? {
@@ -42,21 +42,25 @@ struct NativePreviewEntitlements {
         return try PropertyListSerialization.data(fromPropertyList: entitlements, format: .xml, options: 0)
     }
 
-    private static func simulatorEntitlements(in executable: URL) throws -> Data? {
+    static func simulatorSections(in executable: URL) throws -> [String: Data] {
         guard let file = try NativePreviewBinary.file(at: executable) else {
             throw NativeRuntimeError.unsupportedContract("The preview product has no arm64 executable: \(executable.path)")
         }
-        guard let section = file.sections64.first(where: {
-            $0.segmentName == "__TEXT" && $0.sectionName == "__entitlements"
-        }) else { return nil }
-        // Xcode stores Simulator capabilities here separately from the code signature.
-        // Preserve the original bytes for the linker's -sectcreate input.
-        let data = try Data(contentsOf: executable, options: .mappedIfSafe)
-        let (start, overflowed) = file.headerStartOffset.addingReportingOverflow(section.offset)
-        guard !overflowed, start >= 0, section.size >= 0, start <= data.count, section.size <= data.count - start else {
-            throw NativeRuntimeError.unsupportedContract("The preview product's Simulator entitlement section is truncated: \(executable.path)")
+        // Both encodings describe Simulator capabilities separately from the code signature.
+        let sections = file.sections64.filter {
+            $0.segmentName == "__TEXT" && ($0.sectionName == "__entitlements" || $0.sectionName == "__ents_der")
         }
-        return data.subdata(in: start..<(start + section.size))
+        guard !sections.isEmpty else { return [:] }
+        let data = try Data(contentsOf: executable, options: .mappedIfSafe)
+        var result: [String: Data] = [:]
+        for section in sections {
+            let (start, overflowed) = file.headerStartOffset.addingReportingOverflow(section.offset)
+            guard !overflowed, start >= 0, section.size >= 0, start <= data.count, section.size <= data.count - start else {
+                throw NativeRuntimeError.unsupportedContract("The preview product's Simulator entitlement section is truncated: \(executable.path)")
+            }
+            result[section.sectionName] = data.subdata(in: start..<(start + section.size))
+        }
+        return result
     }
 
     private static func check(_ status: OSStatus, operation: String, bundle: URL) throws {

@@ -38,6 +38,30 @@ struct NativePreviewEntitlementsTests {
         let entitlements = try NativePreviewEntitlements.read(from: product.bundle)
         #expect(entitlements.signed == nil)
         #expect(entitlements.simulator == simulator)
+
+        let source = product.root.appendingPathComponent("Value.swift")
+        try Data("let value = 42".utf8).write(to: source)
+        let object = product.root.appendingPathComponent("Value.o")
+        let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "iphonesimulator", "--show-sdk-path"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let frontend = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = NativePreviewBuild.Target(moduleName: "Fixture", buildableName: "Fixture.app", sdkRoot: "iphonesimulator",
+            sdkVariant: nil, architecture: "arm64",
+            linkCommandLine: ["clang", object.path, "-o", product.bundle.appendingPathComponent("Original").path],
+            linkerWorkingDirectory: product.root.path, objectFiles: [object], sourceFiles: [source], debugDylibEnabled: false, isRunnable: true,
+            compileCommandLine: [frontend, "-frontend", "-c", "-parse-as-library", "-module-name", "Fixture",
+                "-primary-file", source.path, "-sdk", sdk, "-target", NativePreviewPlatform.iOS.triple, "-o", object.path])
+        let snippet = NativeCodeSnippet(workspaceIdentifier: "fixture", sourceFilePath: source.lastPathComponent,
+            codeSnippet: "print(value)", purpose: "Check Simulator capabilities", timeout: nil)
+        let developer = try await previewBinaryOutput("/usr/bin/xcode-select", ["-p"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let installation = try NativeXcodeInstallation(developerDirectory: URL(filePath: developer))
+        try await NativePreviewTool.withStagedDirectory(in: product.root) { directory in
+            let program = try await snippet.build(source: source, selection: .init(source: target, host: target), platform: .iOS,
+                directory: directory, process: NativePreviewProcess(installation: installation, artifacts: directory))
+            let copy = try NativePreviewEntitlements.read(from: program.executable.deletingLastPathComponent())
+            #expect(copy.simulator == simulator)
+        }
     }
 
     private func plist(_ value: [String: Any]) throws -> Data {

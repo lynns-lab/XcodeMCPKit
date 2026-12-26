@@ -48,7 +48,8 @@ struct NativePreviewBuildInputs {
     enum ResponseFileSyntax: Equatable {
         case llvmGNU, swiftDriver
 
-        static func driver(_ path: String) -> Self {
+        static func driver(_ command: [String]) -> Self {
+            guard let path = command.first, command.dropFirst().first != "-frontend" else { return .llvmGNU }
             let tool = URL(filePath: path).lastPathComponent
             return tool == "swiftc" || tool == "swift" ? .swiftDriver : .llvmGNU
         }

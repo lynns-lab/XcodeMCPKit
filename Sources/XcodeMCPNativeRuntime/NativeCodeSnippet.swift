@@ -38,7 +38,11 @@ struct NativeCodeSnippet: Decodable {
     @MainActor
     func build(source: URL, selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
                directory: URL, process: NativePreviewProcess) async throws -> Program {
-        let target = selection.source
+        var target = selection.source
+        // Nested response files can name the original build's diagnostics and
+        // dependency outputs. Filter the expanded command before compiling.
+        target.compileCommandLine = try target.expandedCommand(target.compileCommandLine)
+        let selection = NativePreviewStaging.Selection(source: target, host: selection.host)
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let paths = CompilerPaths(target.compileCommandLine)
         let objects = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
@@ -468,6 +472,13 @@ struct NativeCodeSnippet: Decodable {
             }
             return true
         }
+        // Xcode's preview link description can omit the main executable's
+        // Simulator sections, especially when the app code lives in a debug dylib.
+        var simulatorSections: [String: Data] = [:]
+        if platform.isSimulator, let output = selection.host.outputURL,
+           let product = NativePreviewStaging.productBundle(containing: output), let original = Bundle(url: product)?.executableURL {
+            simulatorSections = try NativePreviewEntitlements.simulatorSections(in: original)
+        }
         for owner in owners {
             let inputs = try owner.linkedInputs()
             let flags = inputs.arguments.map(\.value)
@@ -480,6 +491,12 @@ struct NativeCodeSnippet: Decodable {
                     arguments += [flag]
                 } else if flag == "-u", flags.indices.contains(index + 1) {
                     arguments += [flag, flags[index + 1]]
+                } else if flag == "-sectcreate", flags.indices.contains(index + 3),
+                          let file = owner.url(for: flags[index + 3]) {
+                    if flags[index + 1] == "__TEXT" { simulatorSections[flags[index + 2]] = nil }
+                    arguments += [flag, flags[index + 1], flags[index + 2], paths.physical(file.path)]
+                } else if flag == "-sectalign", flags.indices.contains(index + 3) {
+                    arguments += flags[index...index + 3]
                 } else if flag == "-alias", flags.indices.contains(index + 2) {
                     // Xcode's debug dylib entry point belongs to the app launcher.
                     if flags[index + 2] != "___debug_main_executable_dylib_entry_point" {
@@ -527,6 +544,11 @@ struct NativeCodeSnippet: Decodable {
                 }
                 arguments += operands
             }
+        }
+        for (name, data) in simulatorSections.sorted(by: { $0.key < $1.key }) {
+            let section = driver.deletingLastPathComponent().appendingPathComponent(name)
+            try data.write(to: section)
+            arguments += ["-sectcreate", "__TEXT", name, section.path]
         }
         for owner in owners {
             for path in owner.searchPaths(in: owner.compileCommandLine) { addSearchPath(path) }
