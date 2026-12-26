@@ -108,7 +108,7 @@ struct NativePreviewToolTests {
             """.write(to: generated, atomically: true, encoding: .utf8)
             try "func extraValue() -> Int32 { bridgeValue() }".write(to: extra, atomically: true, encoding: .utf8)
             link = ["swiftc", object.path, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-parse-as-library",
-                "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path,
+                "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path, "-l", "stdc++",
                 "-Xclang-linker", "-flto=thin", "-Xclang-linker", "-fthin-link-bitcode=" + thinLink.path,
                 "-Xcc", "-Xclang=-header-include-file", "-Xcc", "-Xclang=" + strings.path,
                 "-D", "LINK_SETTING", generated.path, extra.lastPathComponent, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
@@ -215,7 +215,7 @@ struct NativePreviewToolTests {
             link += ["-iframework", vendor.path, "-DLINK_SETTING=7", "-MMD", "-MF", dependenciesFile.path,
                      "-MJ", references.path, "--serialize-diagnostics", diagnostics.path, "-ftime-trace=" + optimizationRecord.path,
                      "-Xclang", "-header-include-file", "-Xclang", strings.path,
-                     "-fno-integrated-as", generated.path, "@Outer.rsp"]
+                     "-fno-integrated-as", generated.path, "-lstdc++", "@Outer.rsp"]
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue() + linkedValue() - 7)"#
         }
         try #""@Output Flags.rsp""#.write(to: compilerDirectory.appendingPathComponent("Compile.rsp"), atomically: true, encoding: .utf8)
@@ -583,6 +583,21 @@ struct NativePreviewToolTests {
         let inputs = try target.linkedInputs()
         #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a"])
         #expect(inputs.searchPaths.map(\.url.lastPathComponent) == ["Forwarded", "Driver"])
+    }
+
+    @Test func clangOnlyTranslatesStandardLibraryRequestsInTheDriver() throws {
+        let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", "Main.o", "-lstdc++", "-Wl,-lstdc++"],
+            linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: true)
+        func libraries(_ flags: [String]) throws -> [String] {
+            try target.linkedInputs(in: target.linkCommandLine + flags).items.compactMap {
+                guard case .library(let library) = $0 else { return nil }
+                return library.name
+            }
+        }
+        #expect(try libraries([]) == ["c++", "stdc++"])
+        #expect(try libraries(["-nostdlib++"]) == ["stdc++", "stdc++"])
+        #expect(try libraries(["-stdlib=libstdc++"]) == ["stdc++", "stdc++"])
     }
 
     @Test(arguments: ["/usr/bin/false", "/usr/bin/true"])
@@ -1839,15 +1854,19 @@ struct NativePreviewToolTests {
             let existingDatabase = root.appendingPathComponent("Existing.json")
             let existingDependencies = root.appendingPathComponent("Existing.d")
             let existingOptimizations = root.appendingPathComponent("Existing.opt.yaml")
-            let generated = root.appendingPathComponent("Generated.c")
-            try Data("int generated(void) { return 1; }".utf8).write(to: generated)
+            let generated = root.appendingPathComponent("Generated.cppm")
+            let existingModule = root.appendingPathComponent("Existing.pcm")
+            let existingCoverage = root.appendingPathComponent("Existing-Generated.gcno")
+            try Data("export module Generated;\nexport int generated() { return 1; }".utf8).write(to: generated)
             let statistics = root.appendingPathComponent("Statistics.txt")
             try Data("prior map".utf8).write(to: existingMap)
             let existingCommand = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-r", "-nostdlib",
                 "-Xarch_x86_64", "-all_load", wrapper.path, "-Xlinker", "-rpath", root.path, "-Xlinker", "-map",
                 "-Xarch_arm64", "-Wl,-u,_linked_value", "-L", root.path, existingMap.path, "-fproc-stat-report=" + statistics.path,
                 "-serialize-diagnostics", existingDiagnostics.path, "-Xarch_arm64", "-MJ" + existingDatabase.path,
-                generated.path, "-MMD", "-MF", existingDependencies.path, "-fsave-optimization-record",
+                generated.path, "-std=c++20", "-fcxx-modules", "-fmodule-output=" + existingModule.path,
+                "-ftest-coverage", "-dumpdir", root.appendingPathComponent("Existing-").path,
+                "-MMD", "-MF", existingDependencies.path, "-fsave-optimization-record",
                 "-foptimization-record-file=" + existingOptimizations.path,
                 "-o", existing.path]
             _ = try await process.run(compiler, Array(existingCommand.dropFirst()))
@@ -1855,6 +1874,8 @@ struct NativePreviewToolTests {
             try Data("prior database".utf8).write(to: existingDatabase)
             try Data("prior dependencies".utf8).write(to: existingDependencies)
             try Data("prior optimizations".utf8).write(to: existingOptimizations)
+            try Data("prior module".utf8).write(to: existingModule)
+            try Data("prior coverage".utf8).write(to: existingCoverage)
             let prelinked = NativePreviewBuild.Target(moduleName: "Existing", buildableName: "Existing.o", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: existingCommand, linkerWorkingDirectory: root.path,
                 objects: [], debugDylibEnabled: false, isRunnable: false)
@@ -1887,7 +1908,8 @@ struct NativePreviewToolTests {
             var usingJoined = host
             usingJoined.linkCommandLine = command.filter { $0 != linked.path }.map { $0 == sourceOutput.path ? joined.path : $0 }
             let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, dependencyInfo, hostOutput, existing, existingMap,
-                                  existingDiagnostics, existingDatabase, existingDependencies, existingOptimizations, statistics, retained]
+                                  existingDiagnostics, existingDatabase, existingDependencies, existingOptimizations,
+                                  existingModule, existingCoverage, statistics, retained]
             let originals = try protectedFiles.map { try Data(contentsOf: $0) }
             for (context, code, expected) in [
                 (selection, "import Extra\nprint(readSource(), additional_value(), linked_value())", "11 19 6"),

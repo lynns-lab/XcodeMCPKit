@@ -186,6 +186,7 @@ final class NativePreviewBuild {
             "-B", "-x", "-mllvm", "-mmlir", "-Xanalyzer", "-Xassembler", "-Xclangas", "-Xpreprocessor",
         ]
         private static let linkTools: Set<String> = ["ld", "ld-classic", "libtool"]
+        private static let noStandardLibraries: Set<String> = ["-nostdlib", "-nostdlib++", "-nodefaultlibs"]
 
         static func nonInputOperandCount(for option: String) -> Int {
             if driverOptions.contains(option) { return 1 }
@@ -209,7 +210,7 @@ final class NativePreviewBuild {
             var linkerArguments: [String] { framework ? [option, name] : [option + name] }
 
             var arguments: [String] {
-                if option == "-framework" || option == "-l" { return linkerArguments }
+                if option == "-framework" || (option == "-l" && name != "stdc++") { return linkerArguments }
                 return linkerArguments.flatMap { ["-Xlinker", $0] }
             }
         }
@@ -298,6 +299,19 @@ final class NativePreviewBuild {
             var items: [LinkInput] = []
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
             let searchMode = command.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
+            // Darwin Clang interprets -lstdc++ as a request for the selected
+            // C++ runtime. Options sent straight to ld always name a library.
+            func usesLibcXX(at index: Int) -> Bool {
+                let destination = arguments[index].destination
+                guard destination == .driver || destination == .clang,
+                      !Self.linkTools.contains(URL(filePath: command[0]).lastPathComponent) else { return false }
+                var libcXX = true
+                for option in arguments.dropFirst() where option.destination == .driver || option.destination == .clang {
+                    if Self.noStandardLibraries.contains(option.value) { return false }
+                    if option.value.hasPrefix("-stdlib=") { libcXX = option.value != "-stdlib=libstdc++" }
+                }
+                return libcXX
+            }
             func library(_ option: String, _ name: String) -> LinkInput {
                 let file = Self.libraryFile(name: name, framework: Self.frameworkOptions.contains(option),
                     in: searchPaths, dylibsFirst: searchMode == "-search_dylibs_first")
@@ -326,7 +340,8 @@ final class NativePreviewBuild {
                     index += 1
                 } else if let option = Self.libraryOption(for: argument) {
                     if let name = argument == option ? next : String(argument.dropFirst(option.count)) {
-                        items.append(library(option, name))
+                        let translate = option == "-l" && name == "stdc++" && usesLibcXX(at: index - 1)
+                        items.append(library(option, translate ? "c++" : name))
                         if argument == option { index += 1 }
                     }
                 } else if !argument.hasPrefix("-"), let file = url(for: argument, swiftSource: arguments[index - 1].isSwiftSource) {
@@ -525,6 +540,12 @@ final class NativePreviewBuild {
                     // Clang ignores a bare scoped input. For joined library
                     // options it forwards the value itself as a linker input.
                     guard operand.hasPrefix("-") else { continue }
+                    // Clang translates -lstdc++ before expanding these selectors.
+                    if Self.noStandardLibraries.contains(operand) {
+                        let destination: LinkDestination = forwarded ? .clangCompiler : .compiler
+                        result += [.init(argument, destination), .init(operand, destination)]
+                        continue
+                    }
                     if let option = Self.libraryOption(for: operand), ["-l", "-weak-l", "-reexport-l"].contains(option) {
                         priority.append(.init(String(operand.dropFirst(option.count)), .architectureLinker))
                         continue

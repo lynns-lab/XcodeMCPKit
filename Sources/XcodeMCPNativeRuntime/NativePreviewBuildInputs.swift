@@ -70,16 +70,16 @@ struct NativePreviewBuildInputs {
         switch option {
         case "-dependency-file", "-dependency-dot", "-serialize-diagnostic-file", "-index-store-path",
              "-coverage-notes-file", "-coverage-data-file", "-opt-record-file", "-stats-file",
-             "-diagnostic-log-file", "-header-include-file", "-stack-usage-file",
+             "-diagnostic-log-file", "-header-include-file", "-stack-usage-file", "-dumpdir",
              "-MJ", "-MF", "-MT", "-MQ", "-serialize-diagnostics", "--serialize-diagnostics":
             return 1
         case "-MMD", "-MD", "-MP", "-MV", "-save-temps", "--save-temps", "-fsave-optimization-record",
-             "-ftime-trace", "-save-stats":
+             "-ftime-trace", "-save-stats", "-fmodule-output":
             return 0
         default:
             if ["-MJ", "-MF", "-MT", "-MQ", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
                 "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-",
-                "-fdiagnostics-add-output=", "-fthin-link-bitcode="].contains(where: option.hasPrefix) {
+                "-fdiagnostics-add-output=", "-fthin-link-bitcode=", "-fmodule-output="].contains(where: option.hasPrefix) {
                 return 0
             }
             return nil
