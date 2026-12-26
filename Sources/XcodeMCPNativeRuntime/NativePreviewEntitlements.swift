@@ -16,13 +16,24 @@ struct NativePreviewEntitlements {
                         simulator: simulatorSections(in: executable)["__entitlements"])
     }
 
-    private static func signedEntitlements(in bundle: URL) throws -> Data? {
+    private static func staticCode(at bundle: URL) throws -> SecStaticCode {
         var code: SecStaticCode?
         let createStatus = unsafe SecStaticCodeCreateWithPath(bundle as CFURL, [], &code)
         try check(createStatus, operation: "SecStaticCodeCreateWithPath", bundle: bundle)
         guard let code else {
             throw NativeRuntimeError.unsupportedContract("Security returned no code object for \(bundle.path)")
         }
+        return code
+    }
+
+    static func isUnsigned(_ file: URL) throws -> Bool {
+        // The linker can sign the arm64 slice while leaving Intel code unsigned.
+        let flags = SecCSFlags(rawValue: kSecCSBasicValidateOnly | kSecCSCheckAllArchitectures)
+        return try SecStaticCodeCheckValidity(staticCode(at: file), flags, nil) == errSecCSUnsigned
+    }
+
+    private static func signedEntitlements(in bundle: URL) throws -> Data? {
+        let code = try staticCode(at: bundle)
         var information: CFDictionary?
         let informationStatus = unsafe SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &information)
         try check(informationStatus, operation: "SecCodeCopySigningInformation", bundle: bundle)

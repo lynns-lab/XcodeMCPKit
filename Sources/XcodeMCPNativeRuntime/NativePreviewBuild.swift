@@ -402,20 +402,22 @@ final class NativePreviewBuild {
         var target = record.target
         target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: build.operation,
             workspace: workspace, source: source, image: image)
+        var dependencyTargets = targets
         // Apps carry their package resources inside the bundle. Executables and
         // libraries can instead have resource products alongside the linked image.
         if let output = target.outputURL, NativePreviewStaging.productBundle(containing: output) == nil {
             let graph = try await dependencies(for: record, records: records, buildables: build.buildables, image: image,
                 priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination, forSnippet: true)
             target.resourceURLs = graph.resources
+            dependencyTargets = graph.targets
             if try NativePreviewBinary.isStaticLibrary(at: output, architecture: target.architecture) {
                 target.dependencies = graph.linkDependencies
                 let selection = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform,
                     architecture: target.architecture)
-                return .init(source: target, host: selection.host)
+                return .init(source: target, host: selection.host, dependencyTargets: dependencyTargets)
             }
         }
-        return .init(source: target, host: target)
+        return .init(source: target, host: target, dependencyTargets: dependencyTargets)
     }
 
     func build(workspace: AnyObject, destination selection: NativePreviewDestinations.Selection, source: URL) async throws -> Result {

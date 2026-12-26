@@ -10,6 +10,19 @@ struct NativeCodeSnippet: Decodable {
     let purpose: String
     let timeout: Int?
 
+    // The native playground action can leave the summary empty and record
+    // the interruption only in this request's diagnostic file.
+    static func nativeError(_ fields: [String: JSONValue], in directory: URL) -> JSONValue {
+        guard fields["summary"] == .string(""), case .string(let path) = fields["detailsPath"] else { return .object(fields) }
+        let file = URL(filePath: path).resolvingSymlinksInPath()
+        guard file.deletingLastPathComponent().path == directory.resolvingSymlinksInPath().path,
+              let details = try? Data(contentsOf: file, options: .mappedIfSafe),
+              details.range(of: Data("PreviewsServices.XPCError.Kind.connectionInterrupted".utf8)) != nil else { return .object(fields) }
+        var fields = fields
+        fields["summary"] = .string("The connection to Xcode’s preview service was interrupted while running the snippet.")
+        return .object(fields)
+    }
+
     func failure(_ cause: any Error, in directory: URL) -> JSONValue {
         let details = String(describing: cause)
         var fields: [String: JSONValue] = [
@@ -42,7 +55,7 @@ struct NativeCodeSnippet: Decodable {
         // Nested response files can name the original build's diagnostics and
         // dependency outputs. Filter the expanded command before compiling.
         target.compileCommandLine = try target.expandedCommand(target.compileCommandLine)
-        let selection = NativePreviewStaging.Selection(source: target, host: selection.host)
+        let selection = NativePreviewStaging.Selection(source: target, host: selection.host, dependencyTargets: selection.dependencyTargets)
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let paths = CompilerPaths(target.compileCommandLine)
         let replacement = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
@@ -53,7 +66,16 @@ struct NativeCodeSnippet: Decodable {
         let link = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
             replacement: replacement, archive: archive, executable: executable, paths: paths)
         _ = try await process.run("/usr/bin/xcrun", link.arguments, directory: directory)
-        try await NativePreviewStaging.relocateFrameworkDependencies(link.dependencies, in: executable.deletingLastPathComponent(), process: process)
+        if let output = target.outputURL {
+            // Resolve the load commands of the finished executable. Its direct
+            // inputs can load more libraries from other targets' build directories.
+            let app = NativePreviewStaging.productBundle(containing: executable) ?? directory
+            let dependencies = try NativePreviewStaging.frameworkDependencies(for: [target],
+                targets: selection.dependencyTargets, platform: platform, in: app,
+                linkedImages: [output.resolvingSymlinksInPath(): link.image], nativeApp: app)
+            try NativePreviewStaging.copyFrameworkDependencies(dependencies, into: app)
+            try await NativePreviewStaging.relocateFrameworkDependencies(dependencies, in: app, executable: executable, process: process)
+        }
         try Task.checkCancellation()
 
         var environment = ["LLVM_PROFILE_FILE": "/dev/null", "XCODE_RUNNING_FOR_PREVIEWS": "1"]
@@ -479,7 +501,7 @@ struct NativeCodeSnippet: Decodable {
     @MainActor
     private func linkCommand(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
                              entry: String, driver: URL, replacement: Replacement, archive: Archive?, executable: URL,
-                             paths: CompilerPaths) throws -> (arguments: [String], dependencies: NativePreviewStaging.FrameworkDependencies) {
+                             paths: CompilerPaths) throws -> (arguments: [String], image: NativePreviewStaging.LinkedPreviewImage) {
         let target = selection.source
         let compiler = target.compileCommandLine
         guard let index = compiler.firstIndex(of: "-target"), compiler.indices.contains(index + 1),
@@ -508,32 +530,20 @@ struct NativeCodeSnippet: Decodable {
             if runPaths.insert(path).inserted { arguments += ["-rpath", path] }
         }
         var searchPaths: Set<String> = []
+        var imagePaths: [(framework: Bool, url: URL)] = []
         func addSearchPath(_ path: (argument: String, url: URL)) {
             let physical = paths.physical(path.url.path)
             let option = path.argument == "-L" ? "-L" : "-F"
-            if searchPaths.insert(option + physical).inserted { arguments += [option, physical] }
+            if searchPaths.insert(option + physical).inserted {
+                arguments += [option, physical]
+                imagePaths.append((option == "-F", URL(filePath: physical)))
+            }
             addRunPath(physical)
         }
-        var staged = NativePreviewStaging.FrameworkDependencies()
+        var libraries: [URL] = []
         func locate(_ file: URL) throws {
-            guard let installName = try NativePreviewBinary.dynamicLibrary(at: file, architecture: target.architecture)?.identifier else { return }
-            // Prefer the embedded copy so @loader_path in that library still sees
-            // its siblings. Redirect unembedded dependencies on the temporary executable.
-            if installName.hasPrefix("@loader_path/") || installName.hasPrefix("@executable_path/") {
-                let relative = installName.drop(while: { $0 != "/" }).dropFirst()
-                let embedded = executable.deletingLastPathComponent().appendingPathComponent(String(relative)).resolvingSymlinksInPath()
-                if embedded.path.hasPrefix(driver.deletingLastPathComponent().resolvingSymlinksInPath().path + "/"),
-                   FileManager.default.fileExists(atPath: embedded.path) { return }
-                staged.relocations.append(.init(library: executable.lastPathComponent, name: installName, replacement: file.path))
-                return
-            }
-            guard installName.hasPrefix("@rpath/") else { return }
-            let canonical = file.resolvingSymlinksInPath()
-            let suffix = installName.dropFirst("@rpath".count)
-            if let path = [file.path, canonical.path].first(where: { $0.hasSuffix(suffix) }) {
-                addRunPath(String(path.dropLast(suffix.count)))
-            } else {
-                addRunPath((NativePreviewStaging.frameworkBundle(containing: file) ?? file).deletingLastPathComponent().path)
+            if try NativePreviewBinary.isDynamicLibrary(at: file, architecture: target.architecture) {
+                libraries.append(file)
             }
         }
         if let archive { addSearchPath(archive.searchPath) }
@@ -649,13 +659,12 @@ struct NativeCodeSnippet: Decodable {
         }
         for file in target.dependencies.compactMap(\.outputURL) + dependencies.files { try link(file) }
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
-        arguments += ["-e", "_" + entry]
-        if !staged.relocations.isEmpty { arguments.append("-headerpad_max_install_names") }
+        arguments += ["-e", "_" + entry, "-headerpad_max_install_names"]
         // Swift expands its response files before starting Clang. Pass the file
         // through both drivers so only ld expands the full list of inputs.
         let response = driver.deletingLastPathComponent().appendingPathComponent("Link.rsp")
         try NativePreviewBuildInputs.writeResponseArguments(arguments, to: response, syntax: .llvmGNU)
         driverArguments += ["-Xclang-linker", "-Wl,@" + response.lastPathComponent, "-o", executable.path]
-        return (driverArguments, staged)
+        return (driverArguments, .init(url: executable, searchPaths: imagePaths, linkInputs: libraries))
     }
 }

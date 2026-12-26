@@ -1804,6 +1804,26 @@ struct NativePreviewToolTests {
             in: NativePreviewPlatform.macOS.frameworksDirectory(in: app), process: process)
         try await previewBinaryOutput(app.appendingPathComponent("Contents/MacOS/XcodeMCPPreviewRenderer").path,
             [frameworks.appendingPathComponent("Feature.framework/Feature").path])
+        let swift = root.appendingPathComponent("Value.swift")
+        let object = root.appendingPathComponent("Value.o")
+        try Data(#"@_silgen_name("preview_fixture_value") func value() -> Int32"#.utf8).write(to: swift)
+        let frontend = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let snippetTarget = NativePreviewBuild.Target(moduleName: "Feature", buildableName: "Feature.framework",
+            sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64",
+            linkCommandLine: ["clang"] + sourceLinkArguments + [object.path] + (kind == .absoluteBuilt ? [library.path] : []),
+            linkerWorkingDirectory: root.path, objects: [(object, [swift])], debugDylibEnabled: false, isRunnable: false,
+            compileCommandLine: [frontend, "-frontend", "-c", "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk,
+                "-parse-as-library", "-module-name", "Feature", "-primary-file", swift.path, "-o", object.path])
+        let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: swift.lastPathComponent,
+            codeSnippet: "print(value())", purpose: "Load the framework's dependencies", timeout: nil)
+        let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+            let program = try await snippet.build(source: swift,
+                selection: .init(source: snippetTarget, host: snippetTarget, dependencyTargets: targets),
+                platform: .macOS, directory: directory, process: process)
+            return try await process.run(program.executable.path, [], directory: directory)
+        }
+        #expect(output == "0\n")
         #expect(try originalBinaries.map { try Data(contentsOf: $0) } == original)
     }
 
@@ -2097,6 +2117,28 @@ struct NativePreviewToolTests {
             #expect(description.contains("cleanup failed"))
             #expect(description.contains(identifier))
         }
+    }
+
+    @Test(arguments: [1, 2])
+    func snippetPreservesNativePlaygroundResults(resultType: Int) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let app = root.appendingPathComponent("Xcode.app")
+        try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/Frameworks/IDEFoundation.framework"),
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tool = NativePreviewTool(installation: try NativeXcodeInstallation(developerDirectory: app), snippetResultType: resultType)
+        let input = Data(#"{"workspaceIdentifier":"workspace","sourceFilePath":"File.swift","purpose":"Compute","codeSnippet":"1 + 2"}"#.utf8)
+        let native = Data(#"{"type":"completed","data":{"executionResults":"3"}}"#.utf8)
+        let context = NativeToolContext(artifactsDirectory: root, artifactsRoot: root, conversationID: "snippet")
+        let stream = try await tool.runCodeSnippet(input: input, context: context) {
+            AsyncStream { continuation in
+                continuation.yield(native)
+                continuation.finish()
+            }
+        }
+        var events: [Data] = []
+        for await event in stream { events.append(event) }
+        #expect(events == [native])
     }
 
     @Test func unavailableInputContractPreservesNativeEvents() async throws {

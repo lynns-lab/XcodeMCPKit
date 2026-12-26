@@ -263,9 +263,10 @@ package actor NativeMCPSession {
                 guard let result = fields["data"] else {
                     throw NativeRuntimeError.unsupportedContract("Native completion has no output")
                 }
-                if name == "RunCodeSnippet", case .object(let fields) = result, case .object? = fields["error"] {
+                if name == "RunCodeSnippet", case .object(var fields) = result, case .object(let error)? = fields["error"] {
                     output = nil
-                    completed = try toolResult(result, isError: true)
+                    fields["error"] = NativeCodeSnippet.nativeError(error, in: context.artifactsDirectory)
+                    completed = try toolResult(.object(fields), isError: true)
                 } else {
                     output = result
                     completed = try toolResult(result, isError: false)

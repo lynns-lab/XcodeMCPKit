@@ -13,6 +13,7 @@ enum NativePreviewStaging {
     struct Selection {
         let source: NativePreviewBuild.Target
         let host: NativePreviewBuild.Target
+        var dependencyTargets: [NativePreviewBuild.Target] = []
     }
 
     static func selectTarget(_ targets: [NativePreviewBuild.Target], source: URL, platform: NativePreviewPlatform,
@@ -146,18 +147,23 @@ enum NativePreviewStaging {
                                       environment: [String: String] = [:], nativeApp: URL? = nil) throws -> FrameworkDependencies {
         typealias SearchPath = (framework: Bool, url: URL)
         typealias Library = (output: URL, product: URL, identifier: String, dependencies: [String], rpaths: [String], target: NativePreviewBuild.Target?)
+        let architecture = roots.first?.architecture ?? "arm64"
         let rootOutputs = Set(roots.compactMap { $0.outputURL?.resolvingSymlinksInPath() })
         func linkedImage(at output: URL) -> LinkedPreviewImage? {
             linkedImages.values.first { $0.url.resolvingSymlinksInPath() == output.resolvingSymlinksInPath() }
         }
         let nativeImage = roots.compactMap { root in
             root.outputURL.flatMap { linkedImages[$0.resolvingSymlinksInPath()]?.url }
-        }.first
+        }.first?.resolvingSymlinksInPath()
         func library(at output: URL, target: NativePreviewBuild.Target? = nil) throws -> Library? {
             let output = output.resolvingSymlinksInPath()
             var isDirectory: ObjCBool = false
-            guard unsafe FileManager.default.fileExists(atPath: output.path, isDirectory: &isDirectory), !isDirectory.boolValue,
-                  let image = try NativePreviewBinary.dynamicLibrary(at: output) else { return nil }
+            guard unsafe FileManager.default.fileExists(atPath: output.path, isDirectory: &isDirectory), !isDirectory.boolValue else { return nil }
+            if output == nativeImage, let image = try NativePreviewBinary.file(at: output, architecture: architecture),
+               image.header.fileType == .execute {
+                return (output, output, image.imagePath, image.dependencies.map(\.dylib.name), image.rpaths, target)
+            }
+            guard let image = try NativePreviewBinary.dynamicLibrary(at: output, architecture: architecture) else { return nil }
             let packageImage = nativeApp == nil && agentApp != nil && target?.isDynamicPackageProduct == true
                 && rootOutputs.contains(output)
             let product = packageImage ? output : frameworkBundle(containing: output) ?? output
@@ -174,8 +180,9 @@ enum NativePreviewStaging {
             if path.hasPrefix("@loader_path/") {
                 return importer.deletingLastPathComponent().appendingPathComponent(String(path.dropFirst("@loader_path/".count)))
             }
-            if nativeApp != nil, let output = nativeImage, let host = productBundle(containing: output) {
-                let executable = platform.executableDirectory(in: host)
+            if nativeApp != nil, let output = nativeImage {
+                let executable = productBundle(containing: output).map { platform.executableDirectory(in: $0) }
+                    ?? output.deletingLastPathComponent()
                 if path == "@executable_path" { return executable }
                 if path.hasPrefix("@executable_path/") {
                     return executable.appendingPathComponent(String(path.dropFirst("@executable_path/".count)))
@@ -195,7 +202,7 @@ enum NativePreviewStaging {
         let preloaded = Set(environment["DYLD_INSERT_LIBRARIES", default: ""].split(separator: ":")
             .filter { $0.hasPrefix("/") }.map { URL(filePath: String($0)).resolvingSymlinksInPath() })
         let libraries = try targets.compactMap { target -> Library? in
-            guard target.architecture == "arm64",
+            guard target.architecture == architecture,
                   NativePreviewPlatform(sdkRoot: target.sdkRoot, sdkVariant: target.sdkVariant) == platform,
                   let output = target.outputURL, productBundle(containing: output) == nil else { return nil }
             return try library(at: linkedImages[output.resolvingSymlinksInPath()]?.url ?? output, target: target)
@@ -207,7 +214,7 @@ enum NativePreviewStaging {
         var pending = try rootImages.map { root in
             let executable = nativeApp == nil ? nil : productBundle(containing: root.output).flatMap { Bundle(url: $0)?.executableURL }
             let executablePaths = try executable.flatMap { executable in
-                try NativePreviewBinary.file(at: executable)?.rpaths.compactMap { runtimeURL($0, importer: executable) }
+                try NativePreviewBinary.file(at: executable, architecture: architecture)?.rpaths.compactMap { runtimeURL($0, importer: executable) }
             } ?? []
             return (library: root, inheritedPaths: executablePaths, inheritedLinkPaths: [SearchPath]())
         }
@@ -246,8 +253,8 @@ enum NativePreviewStaging {
         while let current = pending.popLast() {
             let runtimePaths = current.library.rpaths.compactMap { runtimeURL($0, importer: current.library.output) }
                 + current.inheritedPaths
-            let inputs = try current.library.target?.linkedInputs()
             let linkedImage = linkedImage(at: current.library.output)
+            let inputs = try linkedImage == nil ? current.library.target?.linkedInputs() : nil
             let searchPaths = (linkedImage?.searchPaths ?? inputs?.searchPaths ?? []) + current.inheritedLinkPaths
             let linkedLibraries = try (linkedImage?.linkInputs ?? inputs?.files ?? []).compactMap { candidate in
                 try libraries.first { $0.output.resolvingSymlinksInPath() == candidate.resolvingSymlinksInPath() }
@@ -263,7 +270,15 @@ enum NativePreviewStaging {
                         ? runtimePaths.map { $0.appendingPathComponent(String(name.dropFirst("@rpath/".count))) }
                         : runtimeURL(name, importer: current.library.output).map { [$0] } ?? []
                     for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
-                        if try nativePath(candidate) != nil, let resolved = try library(at: candidate) {
+                        if try nativePath(candidate) != nil, var resolved = try library(at: candidate) {
+                            // An embedded copy keeps its loader paths, but the original
+                            // target owns the link command for the next dependency.
+                            if let original = try libraries.first(where: { library in
+                                try library.identifier == resolved.identifier && library.target != nil &&
+                                    NativePreviewBinary.matches(library.output, resolved.output, architecture: architecture)
+                            }) {
+                                resolved.target = original.target
+                            }
                             dependency = resolved
                             resolvedInNativeApp = name.hasPrefix("@")
                             break
@@ -275,6 +290,7 @@ enum NativePreviewStaging {
                     let linked = linkedLibraries.filter { $0.identifier == name || $0.output.path == name }
                     if linked.count == 1 { dependency = linked[0] }
                 }
+                if dependency == nil, name.hasPrefix("/usr/lib/") || name.hasPrefix("/System/Library/") { continue }
                 if dependency == nil {
                     let candidates: [URL]
                     if name.hasPrefix("@rpath/") {
@@ -616,19 +632,54 @@ enum NativePreviewStaging {
     }
 
     static func relocateFrameworkDependencies(_ dependencies: FrameworkDependencies, in products: URL,
-                                             process: NativePreviewProcess) async throws {
+                                             executable: URL? = nil, process: NativePreviewProcess) async throws {
         var changedFrameworks: Set<URL> = []
+        var executableChanged = false
         for path in Set(dependencies.relocations.map(\.library)).sorted() {
             let library = products.appendingPathComponent(path).standardizedFileURL
             let arguments = dependencies.relocations.filter { $0.library == path }.flatMap { ["-change", $0.name, $0.replacement] }
             _ = try await process.xcrun(["install_name_tool"] + arguments + [library.path])
-            _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", library.path])
-            if let framework = frameworkBundle(containing: library) { changedFrameworks.insert(framework) }
+            if library.resolvingSymlinksInPath() == executable?.resolvingSymlinksInPath() {
+                executableChanged = true
+            } else {
+                _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", library.path])
+                if let framework = frameworkBundle(containing: library) { changedFrameworks.insert(framework) }
+            }
         }
         // Nested dylibs can be sealed framework resources; refresh their owning bundle after re-signing the changed code.
         for framework in changedFrameworks.sorted(by: { $0.path.count > $1.path.count }) {
             _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", framework.path])
         }
+        if executableChanged, let executable {
+            try await signNestedCode(in: products, excluding: executable, process: process)
+            _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", executable.path])
+        }
+    }
+
+    // Signing an executable inside Contents/MacOS seals the other code in
+    // the staged bundle too. Sign missing slices before sealing their owner.
+    static func signNestedCode(in app: URL, excluding executable: URL, process: NativePreviewProcess) async throws {
+        let contents = app.appendingPathComponent("Contents")
+        guard executable.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path == contents.standardizedFileURL.path else { return }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isExecutableKey]
+        func visit(_ directory: URL) async throws {
+            for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys)) {
+                let values = try url.resourceValues(forKeys: keys)
+                if values.isSymbolicLink == true { continue }
+                if values.isDirectory == true {
+                    if url.lastPathComponent != "Resources" { try await visit(url) }
+                    continue
+                }
+                guard values.isRegularFile == true, values.isExecutable == true || url.pathExtension == "dylib",
+                      url.standardizedFileURL.path != executable.standardizedFileURL.path,
+                      let image = try NativePreviewBinary.file(at: url) ?? NativePreviewBinary.file(at: url, architecture: "x86_64"),
+                      [.execute, .dylib, .bundle].contains(image.header.fileType),
+                      try NativePreviewEntitlements.isUnsigned(url) else { continue }
+                _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-",
+                    "--preserve-metadata=identifier,entitlements,flags", url.path])
+            }
+        }
+        try await visit(contents)
     }
 
     @discardableResult

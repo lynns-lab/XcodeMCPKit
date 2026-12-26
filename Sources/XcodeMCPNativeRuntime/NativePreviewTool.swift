@@ -8,6 +8,7 @@ import XcodeMCPWire
 final class NativePreviewTool {
     private static let defaultTimeout: Int64 = 300
     private let installation: NativeXcodeInstallation
+    private let usesPlaygroundResults: Bool
     private let builder: NativePreviewBuild
     private let definitions: NativePreviewDefinitions
     private let destinations: NativePreviewDestinations
@@ -18,8 +19,12 @@ final class NativePreviewTool {
     let snapshotImages = SnapshotImages()
     private var renders: [UUID: (workspace: String, task: Task<JSONValue, any Error>)] = [:]
 
-    init(installation: NativeXcodeInstallation) {
+    init(installation: NativeXcodeInstallation,
+         snippetResultType: Int = UserDefaults.standard.integer(forKey: "IDERunCodeSnippetActionResultType")) {
         self.installation = installation
+        // Xcode chooses the last (1) or all (2) playground results when it
+        // publishes the action. Only its own evaluator collects these values.
+        usesPlaygroundResults = snippetResultType == 1 || snippetResultType == 2
         builder = NativePreviewBuild(installation: installation)
         definitions = NativePreviewDefinitions(installation: installation)
         destinations = NativePreviewDestinations(installation: installation)
@@ -130,7 +135,9 @@ final class NativePreviewTool {
 
     func runCodeSnippet(input: Data, context: NativeToolContext,
                         native: @escaping @MainActor @Sendable () async throws -> AsyncStream<Data>) async throws -> AsyncStream<Data> {
-        guard let snippet = try? JSONDecoder().decode(NativeCodeSnippet.self, from: input) else { return try await native() }
+        guard !usesPlaygroundResults, let snippet = try? JSONDecoder().decode(NativeCodeSnippet.self, from: input) else {
+            return try await native()
+        }
         return start(request: context.artifactsDirectory, message: "Building the snippet target...") { continuation in
             do {
                 try await self.produce(timeout: snippet.timeout ?? 600, name: "Snippet execution", continuation: continuation, native: native) {

@@ -346,7 +346,7 @@ struct NativeMCPSessionTests {
         }
     }
 
-    @Test func snippetCompilationFailureKeepsTheNativeDiagnosticAndFailsTheCall() async throws {
+    @Test func snippetFailuresKeepNativeDiagnosticsAndFailTheCall() async throws {
         try await withNativeSession { harness in
             _ = try await harness.initialize()
             try await harness.call("RunCodeSnippet", id: "snippet")
@@ -359,6 +359,19 @@ struct NativeMCPSessionTests {
             let response = try await harness.nextMessage()
             #expect(try nativeTestField(response, "result", "isError") == .bool(true))
             #expect(try nativeTestField(response, "result", "structuredContent") == output)
+
+            try await harness.call("RunCodeSnippet", id: "playground")
+            let playground = try await harness.backend.nextExecution()
+            let details = playground.context.artifactsDirectory.appendingPathComponent("RunCodeSnippet-ErrorDetails.txt")
+            try Data("XPCError(kind: PreviewsServices.XPCError.Kind.connectionInterrupted)".utf8).write(to: details)
+            try playground.complete(.object(["error": .object([
+                "message": .string("Unknown Error"), "summary": .string(""), "detailsPath": .string(details.path),
+            ])]))
+            let failure = try await harness.nextMessage()
+            #expect(try nativeTestField(failure, "result", "isError") == .bool(true))
+            #expect(try nativeTestField(failure, "result", "structuredContent", "error", "summary") ==
+                .string("The connection to Xcode’s preview service was interrupted while running the snippet."))
+            #expect(try nativeTestField(failure, "result", "structuredContent", "error", "detailsPath") == .string(details.path))
         }
     }
 

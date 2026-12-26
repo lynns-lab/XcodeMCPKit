@@ -86,7 +86,10 @@ Pass `RunCodeSnippet` the `workspaceIdentifier`, the file's path in the project
 navigator as `sourceFilePath`, a `purpose`, and the Swift statements in
 `codeSnippet`. The snippet can include imports and read `fileprivate`
 declarations in that file.
-Read `executionResults` for console output. On failure, check `isError` and
+By default, `executionResults` contains the output of `print` statements.
+If Xcode is configured to return the last or all playground results, the
+host uses Xcode's native action. These modes require a connection to Xcode's
+preview service. On failure, check `isError` and
 the diagnostic in `error`. If the response includes `error.detailsPath`,
 open that file for the full compiler output.
 
