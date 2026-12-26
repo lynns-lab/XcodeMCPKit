@@ -121,7 +121,7 @@ struct ToolVerifierTests {
         #expect(Set(calls.map(\.name)) == Set(tools.map(\.name)))
     }
 
-    @Test(arguments: ["unavailable", "notRun", "bundle", "executed"])
+    @Test(arguments: ["unavailable", "notRun", "bundle", "executed", "notRunAfterSuccess"])
     func coverageRequiresAFixtureTestRun(scenario: String) async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.outputRoot) }
@@ -131,9 +131,13 @@ struct ToolVerifierTests {
             tool("GetCodeCoverage", properties: ["workspaceIdentifier"]),
         ]
         if scenario != "unavailable" { tools.append(tool("RunAllTests", properties: ["workspaceIdentifier"])) }
+        if scenario == "notRunAfterSuccess" {
+            tools.append(tool("RunSomeTests", properties: ["workspaceIdentifier", "tests"]))
+        }
         let runtime = XcodeMCPTestRuntime(tools: tools)
         await runtime.setToolHandler { call in
             if call.name == "XcodeOpenWorkspace" { return result(["workspaceIdentifier": "owned-native-id"]) }
+            if call.name == "RunSomeTests" { return result(["counts": ["passed": 1]]) }
             if call.name == "RunAllTests" {
                 if scenario == "bundle" { return result(["xcresultBundlePath": "/Fixture.xcresult"]) }
                 if scenario == "executed" { return result(["counts": ["passed": 1]]) }
@@ -143,6 +147,9 @@ struct ToolVerifierTests {
         }
         #expect(try await !verify(runtime: runtime, fixture: fixture))
         let calls = await runtime.recordedToolCalls()
+        if scenario == "notRunAfterSuccess" {
+            #expect(calls.map(\.name) == ["XcodeOpenWorkspace", "RunSomeTests", "RunAllTests", "XcodeCloseWorkspace"])
+        }
         #expect(calls.contains { $0.name == "GetCodeCoverage" } == ["bundle", "executed"].contains(scenario))
     }
 
