@@ -16,7 +16,7 @@ struct NativePreviewToolTests {
         #if os(iOS)
         private import Foundation
         #else
-        import Foundation
+        internal import Foundation
         #endif
         struct Task {}
         struct Swift {}
@@ -75,7 +75,7 @@ struct NativePreviewToolTests {
                 NativePreviewPlatform.macOS.triple, "-sdk", sdk, main.path, "-primary-file", helper.path, "-o", caller.path])
             objects.append(caller)
             expression = "indirect()"
-            inputs = ["-swift-version", "6", "/^source/main.swift", "/^source/Helper.swift"]
+            inputs = ["-swift-version", "6", "-require-explicit-availability=error", "/^source/main.swift", "/^source/Helper.swift"]
             let base = root.appendingPathComponent("Base.c")
             try "extern int preview_fixture_value(void); int base(void) { return preview_fixture_value(); }"
                 .write(to: base, atomically: true, encoding: .utf8)
@@ -115,7 +115,7 @@ struct NativePreviewToolTests {
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", code.path, "-o", member.path])
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
             try "typealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
-            inputs = ["-swift-version", "6", "-parse-as-library", "-sanitize=address", "/^source/Helper.swift"]
+            inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-sanitize=address", "/^source/Helper.swift"]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
             -force_load "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
@@ -545,6 +545,8 @@ struct NativePreviewToolTests {
         let mergedCode = root.appendingPathComponent("Merged.c")
         let mergedObject = root.appendingPathComponent("Merged.o")
         let mergedArchive = root.appendingPathComponent("Merged.a")
+        let registration = root.appendingPathComponent("Registration.c")
+        let registrationObject = root.appendingPathComponent("Registration.o")
         let support = root.appendingPathComponent("Vendor/libSupport.dylib")
         let supportCode = root.appendingPathComponent("Support.c")
         try FileManager.default.createDirectory(at: support.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -553,10 +555,14 @@ struct NativePreviewToolTests {
             "-Wl,-install_name,@rpath/libSupport.dylib", "-o", support.path])
         try Data("int package_value(void) { return 8; }".utf8).write(to: packageCode)
         try Data("int merged_value(void) { return 4; }".utf8).write(to: mergedCode)
-        for (code, output) in [(packageCode, packageObject), (mergedCode, mergedObject)] {
+        try Data("""
+        #include <stdlib.h>
+        __attribute__((constructor)) static void registerMember(void) { setenv("SNIPPET_MERGED_MEMBER", "loaded", 1); }
+        """.utf8).write(to: registration)
+        for (code, output) in [(packageCode, packageObject), (mergedCode, mergedObject), (registration, registrationObject)] {
             try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-c", code.path, "-o", output.path])
         }
-        try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", mergedObject.path, "-o", mergedArchive.path])
+        try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", mergedObject.path, registrationObject.path, "-o", mergedArchive.path])
         try Data("""
         extern int support_value(void), package_value(void), merged_value(void);
         extern const char *zlibVersion(void);
@@ -673,14 +679,17 @@ struct NativePreviewToolTests {
         snippetTarget.compileCommandLine = [frontend, "-frontend", "-c", "-module-name", "FixtureKit", "-target",
             NativePreviewPlatform.macOS.triple, "-parse-as-library", "-sdk", sdk, "-primary-file", coreSource.path, "-o", core.path]
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: coreSource.lastPathComponent,
-            codeSnippet: #"print(previewValue(), Bundle(for: HostedStaticResourceToken.self).bundleIdentifier ?? "missing")"#,
+            codeSnippet: """
+            print(previewValue(), Bundle(for: HostedStaticResourceToken.self).bundleIdentifier ?? "missing")
+            print(ProcessInfo.processInfo.environment["SNIPPET_MERGED_MEMBER"] ?? "missing")
+            """,
             purpose: "Read a value that uses libraries provided by the host", timeout: nil)
         let snippetOutput = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let program = try await snippet.build(source: coreSource, selection: .init(source: snippetTarget, host: hosted.host),
                 platform: .macOS, directory: directory, process: process)
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
-        #expect(snippetOutput == "22 dev.lynnswap.StaticHost\n")
+        #expect(snippetOutput == "22 dev.lynnswap.StaticHost\nloaded\n")
         let helper = root.appendingPathComponent("Helper")
         try FileManager.default.createDirectory(at: helper.appendingPathComponent("Frameworks"), withIntermediateDirectories: true)
         let loader = root.appendingPathComponent("Loader.m")

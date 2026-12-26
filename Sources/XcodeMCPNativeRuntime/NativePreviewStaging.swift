@@ -529,6 +529,21 @@ enum NativePreviewStaging {
         return app
     }
 
+    static func mergedInputs(of source: NativePreviewBuild.Target) throws -> (objects: [URL], archives: [URL]) {
+        var objects: [URL] = []
+        var archives: [URL] = []
+        for input in try source.linkedInputs().files {
+            var isDirectory: ObjCBool = false
+            guard unsafe FileManager.default.fileExists(atPath: input.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
+            if try NativePreviewBinary.isStaticArchive(at: input) {
+                archives.append(input.resolvingSymlinksInPath())
+            } else if try NativePreviewBinary.file(at: input)?.header.fileType == .object {
+                objects.append(input.resolvingSymlinksInPath())
+            }
+        }
+        return (objects, archives)
+    }
+
     private static func hostedStaticProductCommand(source: NativePreviewBuild.Target, host: NativePreviewBuild.Target,
                                                        product: URL, image: URL, installName: String?) throws -> [String] {
         guard let executable = host.linkCommandLine.first else {
@@ -540,14 +555,9 @@ enum NativePreviewStaging {
         let mergesArchives = try NativePreviewBinary.isStaticArchive(at: product)
         var owned = Set((source.objectFiles + [source.outputURL].compactMap { $0 }).map { $0.resolvingSymlinksInPath() })
         // A relocatable link can leave archive members for the host's final link.
-        for input in try source.linkedInputs().files {
-            var isDirectory: ObjCBool = false
-            if unsafe FileManager.default.fileExists(atPath: input.path, isDirectory: &isDirectory), !isDirectory.boolValue,
-               try (mergesArchives && NativePreviewBinary.isStaticArchive(at: input))
-                || NativePreviewBinary.file(at: input)?.header.fileType == .object {
-                owned.insert(input.resolvingSymlinksInPath())
-            }
-        }
+        let merged = try mergedInputs(of: source)
+        owned.formUnion(merged.objects)
+        if mergesArchives { owned.formUnion(merged.archives) }
         func owns(_ path: String) -> Bool {
             host.url(for: path).map { owned.contains($0.resolvingSymlinksInPath()) } ?? false
         }
