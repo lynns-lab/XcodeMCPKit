@@ -174,7 +174,8 @@ final class NativePreviewBuild {
                 let next = command.indices.contains(index + 1) ? command[index + 1] : nil
                 index += 1
                 if Self.linkOutputOptions.contains(argument) || ["-lto_library", "-L", "-F", "-Fsystem", "-rpath", "-alias_list",
-                    "-u", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list"].contains(argument) {
+                    "-u", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
+                    "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant"].contains(argument) {
                     index += 1
                 } else if argument == "-alias" {
                     index += 2

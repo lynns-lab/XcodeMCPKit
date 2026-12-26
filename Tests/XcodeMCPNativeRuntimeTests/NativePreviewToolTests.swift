@@ -664,7 +664,11 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + compileCommand)
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "swiftc", "-parse-as-library", "-c",
             "-module-name", "FixtureKit", "-target", NativePreviewPlatform.macOS.triple, coreSource.path, "-o", core.path])
-        let archiveCommand = ["libtool", "-static", core.path, object.path, previewObject.path, mergedArchive.path, "-o", binary.path]
+        let marker = root.appendingPathComponent("Marker.framework/Marker")
+        try FileManager.default.createDirectory(at: marker.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", packageObject.path, "-o", marker.path])
+        let archiveCommand = ["libtool", "-static", core.path, object.path, previewObject.path, mergedArchive.path,
+            "-ref-framework", "Marker", "-ref-lz", "-o", binary.path]
         try await previewBinaryOutput("/usr/bin/xcrun", archiveCommand)
         let target = NativePreviewBuild.Target(moduleName: "FixtureKit", buildableName: "FixtureKit.framework",
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: archiveCommand,
@@ -752,7 +756,7 @@ struct NativePreviewToolTests {
         #expect(appSymbols.contains("_static_preview_value") == forceLoad)
         #expect(!NativePreviewStaging.registryNames(in: appSymbols).isEmpty == forceLoad)
         try Data(contentsOf: packageObject).write(to: ltoOutput)
-        let protectedFiles = [binary, support, appImage, fileList, dependencyInfo, mergedArchive, ltoOutput]
+        let protectedFiles = [binary, support, appImage, fileList, dependencyInfo, mergedArchive, ltoOutput, marker]
         let originals = try protectedFiles.map { try Data(contentsOf: $0) }
         let app = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: appCommand,
@@ -781,8 +785,8 @@ struct NativePreviewToolTests {
         }
         #expect(snippetOutput == "22 dev.lynnswap.StaticHost\nloaded\ntrue\n")
         let tool = root.appendingPathComponent("Consumer")
-        let toolCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple, appObject.path, packageObject.path,
-            forceLoad ? binary.path : core.path, "-Xlinker", "-all_load", support.path, "-lz", "-o", tool.path]
+        let toolCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple, appObject.path, "-F", root.path,
+            "-Xlinker", "-all_load", support.path, "-o", tool.path] + (forceLoad ? [binary.path] : [core.path, packageObject.path, "-lz"])
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + toolCommand)
         let consumer = NativePreviewBuild.Target(moduleName: "Consumer", buildableName: "Consumer", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: toolCommand, linkerWorkingDirectory: root.path,

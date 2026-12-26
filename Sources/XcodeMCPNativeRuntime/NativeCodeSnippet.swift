@@ -62,7 +62,7 @@ struct NativeCodeSnippet: Decodable {
         let executable = try stageResources(selection: selection, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
-        let archive = try await makeArchive(for: selection, replacement: replacement, directory: directory, process: process)
+        let archive = try await makeArchive(for: selection, replacement: replacement, directory: directory, sdk: platform.sdk, process: process)
         let link = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
             replacement: replacement, archive: archive, executable: executable, paths: paths)
         _ = try await process.run("/usr/bin/xcrun", link.arguments, directory: directory)
@@ -472,7 +472,7 @@ struct NativeCodeSnippet: Decodable {
     // Keep unreferenced members lazy unless the host explicitly loads them.
     // Swift autolink directives must find the same archive as explicit inputs.
     @MainActor
-    private func makeArchive(for selection: NativePreviewStaging.Selection, replacement: Replacement, directory: URL,
+    private func makeArchive(for selection: NativePreviewStaging.Selection, replacement: Replacement, directory: URL, sdk: String,
                              process: NativePreviewProcess) async throws -> Archive? {
         let target = selection.source
         guard let output = target.outputURL,
@@ -480,13 +480,19 @@ struct NativeCodeSnippet: Decodable {
         let root = directory.appendingPathComponent("Archive", isDirectory: true)
         let framework = NativePreviewStaging.frameworkBundle(containing: output)
         let parent = framework.map { root.appendingPathComponent($0.lastPathComponent, isDirectory: true) } ?? root
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let file = parent.appendingPathComponent(output.lastPathComponent)
         let members = try NativePreviewStaging.mergedInputs(of: target, includeArchives: true)
         // A consumer may link some or all objects directly. Including them
         // in the archive again would define their symbols twice with -all_load.
-        let direct = selection.host.outputURL == output ? [] :
-            Set(try NativePreviewStaging.mergedInputs(of: selection.host, includeArchives: false))
+        var direct: Set<URL> = []
+        var linksArchive = true
+        if selection.host.outputURL != output {
+            let hostFiles = Set(try selection.host.linkedInputs().files.map { $0.resolvingSymlinksInPath() })
+            for member in members where hostFiles.contains(member) {
+                if try !NativePreviewBinary.isStaticArchive(at: member, architecture: target.architecture) { direct.insert(member) }
+            }
+            linksArchive = direct.isEmpty || hostFiles.contains(output.resolvingSymlinksInPath())
+        }
         var inputs: [String] = []
         var inserted = !direct.isDisjoint(with: replacement.originals)
         for member in members where !direct.contains(member) {
@@ -497,9 +503,21 @@ struct NativeCodeSnippet: Decodable {
         }
         if !inserted { inputs.append(replacement.object.path) }
         guard !inputs.isEmpty else { return nil }
-        let list = directory.appendingPathComponent("ArchiveInputs.txt")
-        try inputs.joined(separator: "\n").write(to: list, atomically: true, encoding: .utf8)
-        _ = try await process.xcrun(["libtool", "-static", "-arch_only", target.architecture, "-filelist", list.path, "-o", file.path])
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        var command = ["libtool", "-static", "-arch_only", target.architecture]
+        // libtool synthesizes an autolink member for these references. A
+        // consumer of individual objects supplies its own dependencies.
+        let flags = linksArchive ? target.linkCommandLine : []
+        for (index, flag) in flags.enumerated() {
+            if flag.hasPrefix("-ref-l") || flag == "-encode_sdk_libraries_as_references" {
+                command.append(flag)
+            } else if flag == "-ref-framework" || flag == "-syslibroot", flags.indices.contains(index + 1) {
+                command += [flag, flags[index + 1]]
+            }
+        }
+        command += inputs + ["-o", file.path]
+        try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Archive.rsp"), sdk: sdk,
+            directory: target.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) })
         return Archive(original: output.resolvingSymlinksInPath(), file: file, members: Set(members),
             searchPath: (framework == nil ? "-L" : "-F", root))
     }
