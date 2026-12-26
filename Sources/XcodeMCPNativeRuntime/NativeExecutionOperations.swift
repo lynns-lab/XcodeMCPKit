@@ -145,7 +145,7 @@ final class NativeExecutionOperations {
 
         // Joining the observed operations does not expose or join private Swift
         // producer Tasks retained inside a native AsyncStream.
-        nonisolated(nonsending) func finish(continuingLaunchPID: Int32? = nil) async throws {
+        nonisolated(nonsending) func finish(continuingLaunch: NativeApplicationLaunch.Continuation? = nil) async throws {
             await finishCancellation()
             var finished: Set<ObjectIdentifier> = []
             var continuing: [ObjectIdentifier: Operation] = [:]
@@ -156,16 +156,16 @@ final class NativeExecutionOperations {
                 guard !pending.isEmpty else { break }
                 for (identifier, tracked) in pending {
                     let launch: NativeApplicationLaunch?
-                    do { launch = continuingLaunchPID == nil ? nil : try await tracked.launch() }
+                    do { launch = continuingLaunch == nil ? nil : try await tracked.launch() }
                     catch {
                         cancel()
                         recordFailure(error)
                         launch = nil
                     }
-                    if let continuingLaunchPID, let launch, launch.processIdentifier == continuingLaunchPID,
+                    if let launch, continuingLaunch?.includes(launch) == true,
                        !state.withLock({ $0.cancelled }) {
                         do {
-                            try await tracked.waitForLaunchReadiness(continuingLaunchPID)
+                            try await tracked.waitForLaunchReadiness(launch.processIdentifier)
                             try launch.resumeIfStopped()
                         }
                         catch {
@@ -181,7 +181,7 @@ final class NativeExecutionOperations {
             }
             let cancelled = state.withLock { state in
                 guard !state.cancelled else { return true }
-                // A completed launch belongs to the workspace. Later cancellation
+                // A completed launch belongs to the workspace or device session. Later cancellation
                 // of its finished request must not stop it without draining it.
                 for identifier in continuing.keys { state.operations[identifier] = nil }
                 return false

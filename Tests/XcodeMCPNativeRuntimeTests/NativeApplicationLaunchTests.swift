@@ -156,12 +156,12 @@ struct NativeApplicationLaunchTests {
             "buildErrors": .array(failed ? [.string("build failed")] : []),
             "processIdentifier": .number(.int(42)),
         ])
-        #expect(NativeApplicationLaunch.processIdentifier(in: .succeeded(output)) == (failed ? nil : 42))
-        #expect(NativeApplicationLaunch.processIdentifier(in: .failed) == nil)
+        #expect(NativeApplicationLaunch.Continuation(tool: "RunProject", outcome: .succeeded(output)) == (failed ? nil : .project(42)))
+        #expect(NativeApplicationLaunch.Continuation(tool: "RunProject", outcome: .failed) == nil)
     }
 
     @Test(arguments: [Int64(0), -1, Int64(Int32.max) + 1]) func invalidLaunchPIDsDoNotChangeCleanup(pid: Int64) {
-        #expect(NativeApplicationLaunch.processIdentifier(in: .succeeded(.object([
+        #expect(NativeApplicationLaunch.Continuation(tool: "RunProject", outcome: .succeeded(.object([
             "buildErrors": .array([]), "processIdentifier": .number(.int(pid)),
         ]))) == nil)
     }

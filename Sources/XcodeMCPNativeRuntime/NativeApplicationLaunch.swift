@@ -9,12 +9,33 @@ struct NativeApplicationLaunch: Sendable {
     var debuggerIdentifier: String?
     var simulatorIdentifier: UUID?
 
-    static func processIdentifier(in outcome: NativeToolOutcome) -> Int32? {
-        guard case .succeeded(.object(let output)) = outcome,
-              case .array(let errors)? = output["buildErrors"], errors.isEmpty,
-              case .number(.int(let value))? = output["processIdentifier"],
-              let pid = Int32(exactly: value), pid > 0 else { return nil }
-        return pid
+    enum Continuation: Sendable, Equatable {
+        case project(Int32)
+        case deviceInteraction
+
+        init?(tool: String, outcome: NativeToolOutcome) {
+            guard case .succeeded(.object(let output)) = outcome else { return nil }
+            switch tool {
+            case "RunProject":
+                guard case .array(let errors)? = output["buildErrors"], errors.isEmpty,
+                      case .number(.int(let value))? = output["processIdentifier"],
+                      let pid = Int32(exactly: value), pid > 0 else { return nil }
+                self = .project(pid)
+            case "DeviceInteractionInstallAndRun":
+                // This action returns only a message. Its request-owned launch tracker
+                // carries the PID and stays active until the device session ends.
+                self = .deviceInteraction
+            default:
+                return nil
+            }
+        }
+
+        func includes(_ launch: NativeApplicationLaunch) -> Bool {
+            switch self {
+            case .project(let pid): launch.processIdentifier == pid
+            case .deviceInteraction: true
+            }
+        }
     }
 
     func resumeIfStopped(allowTestAgent: Bool = false) throws {
