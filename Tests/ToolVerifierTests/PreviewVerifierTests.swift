@@ -153,8 +153,8 @@ struct PreviewVerifierTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func sequenceCapturesRetainEachImageAndStopAfterAFailedEdit(editSucceeds: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func sequenceCapturesRetainEachImageAndStopAfterAFailedEdit(editSucceeds: Bool, hasUpdate: Bool) async throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("View.swift")
@@ -163,11 +163,13 @@ struct PreviewVerifierTests {
         let edited = root.appendingPathComponent("edited.png")
         try writePNG(initial, red: 1)
         try writePNG(edited, red: 0)
-        let runtime = XcodeMCPTestRuntime(tools: [
+        var tools = [
             previewTool("XcodeOpenWorkspace"), previewTool("XcodeSwitchScheme"), previewTool("XcodeListRunDestinations"),
-            previewTool("XcodeSwitchRunDestination"), previewTool("RenderPreview"), previewTool("XcodeUpdate"),
+            previewTool("XcodeSwitchRunDestination"), previewTool("RenderPreview"),
             previewTool("XcodeCloseWorkspace"),
-        ])
+        ]
+        if hasUpdate { tools.append(previewTool("XcodeUpdate")) }
+        let runtime = XcodeMCPTestRuntime(tools: tools)
         await runtime.setToolHandler { call in
             switch call.name {
             case "XcodeOpenWorkspace": return previewResult(["workspaceIdentifier": "owned-workspace"])
@@ -191,7 +193,8 @@ struct PreviewVerifierTests {
         let client = try await runtime.makeClient()
         var runner = PreviewCaptureRunner(output: root, projectRoot: root,
             project: root.appendingPathComponent("Fixture.xcworkspace"), report: captureReport(backend: .headless))
-        await runner.capture(client: client, sequenceEdit: PreviewSourceEdit(oldString: "initial source", newString: "edited source"))
+        let original = hasUpdate || editSucceeds ? "initial source" : "missing"
+        await runner.capture(client: client, sequenceEdit: PreviewSourceEdit(oldString: original, newString: "edited source"))
         await client.close()
         let samples = try #require(runner.report.samples)
         #expect(samples.map(\.condition) == (editSucceeds ? ["initial", "unchanged-repeat", "source-edit"] : ["initial", "unchanged-repeat"]))
@@ -202,11 +205,27 @@ struct PreviewVerifierTests {
             #expect(try !comparePreviewImages(root.appendingPathComponent(samples[0].snapshot), root.appendingPathComponent(samples[2].snapshot)).exactPixels)
         }
         #expect(runner.report.operationSucceeded == editSucceeds)
+        #expect((runner.report.failure == nil) == editSucceeds)
         #expect(runner.report.workspaceClosed)
         let calls = await runtime.recordedToolCalls()
+        #expect(calls.filter { $0.name == "XcodeUpdate" }.count == (hasUpdate ? 1 : 0))
         #expect(calls.filter { $0.name == "XcodeOpenWorkspace" }.count == 1)
         #expect(calls.filter { $0.name == "XcodeCloseWorkspace" }.count == 1)
         #expect(calls.filter { $0.name == "RenderPreview" }.count == samples.count)
+    }
+
+    @Test func sequenceEditCannotFollowASourceLinkOutsideTheCopy() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appending(path: "Project", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: false)
+        let original = root.appending(path: "Original.swift")
+        try "original".write(to: original, atomically: true, encoding: .utf8)
+        let link = project.appending(path: "View.swift")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: original)
+        let edit = PreviewSourceEdit(oldString: "original", newString: "changed")
+        #expect(throws: VerifierFailure.self) { try edit.apply(to: link, in: project) }
+        #expect(try String(contentsOf: original, encoding: .utf8) == "original")
     }
 
     @Test func failedNativeCaptureCannotProduceAPassingComparison() throws {

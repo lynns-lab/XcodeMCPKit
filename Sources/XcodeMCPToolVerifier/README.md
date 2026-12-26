@@ -160,7 +160,9 @@ swift run xcode-mcp-tool-verifier previews capture \
 ```
 
 Use a destination title reported by `XcodeListRunDestinations`. The replacement
-runs through `XcodeUpdate` on the owned project copy after the unchanged repeat.
+uses `XcodeUpdate` when the backend lists it. Otherwise the verifier replaces the
+first literal match in the copied source file. If either edit fails, the verifier
+keeps the first two captures and reports the error.
 `capture.json` records each condition's tool duration and source hash in `samples`;
 `capture-initial.json`, `capture-unchanged-repeat.json`, and `capture-source-edit.json`
 retain its metadata and PNG path. The initial image remains `preview.png`; the

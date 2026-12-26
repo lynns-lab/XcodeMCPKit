@@ -164,8 +164,8 @@ enum PreviewVerifierCommand {
     without --native-host it builds the repository's signed debug host first.
     compare requires successful captures of the same case, inputs, and Xcode build.
     Captures retain raw responses, PNGs, selection, source hashes, and cleanup results.
-    --sequence-edit runs an initial capture, an unchanged repeat, then XcodeUpdate and
-    a third capture in the same workspace. JSON supplies oldString and newString.
+    --sequence-edit captures the initial preview, an unchanged repeat, and a saved
+    edit in the same workspace. JSON supplies oldString and newString.
     Each condition retains its source hash, metadata, PNG, and elapsed seconds.
     """
 }
