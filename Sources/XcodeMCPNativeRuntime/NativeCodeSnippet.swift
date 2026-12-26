@@ -150,6 +150,10 @@ struct NativeCodeSnippet: Decodable {
         return items
     }
 
+    // The destination runs Swift concurrency even when an override makes the
+    // compiler check the selected source against an earlier deployment target.
+    private static let concurrencyAvailability = "@available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)"
+
     @MainActor
     private func sourceText(original: String, entry: String, compiler: [String], directory: URL,
                             process: NativePreviewProcess) async throws -> (text: String, imports: [SourceItem]) {
@@ -183,6 +187,7 @@ struct NativeCodeSnippet: Decodable {
         \(original)
 
         \(imports)
+        \(Self.concurrencyAvailability)
         @_silgen_name("\(entry)_body")
         @_spi(XcodeMCP) @_Concurrency.MainActor public func \(entry)_body() async throws {
         \(body)
@@ -199,8 +204,10 @@ struct NativeCodeSnippet: Decodable {
         import CoreFoundation
         import Darwin
 
+        \(Self.concurrencyAvailability)
         @_silgen_name("\(entry)_body") @MainActor func snippet() async throws
 
+        \(Self.concurrencyAvailability)
         @c(\(entry))
         public func run() {
             Task { @MainActor in
@@ -514,21 +521,50 @@ struct NativeCodeSnippet: Decodable {
         let file: URL?
         let members: [URL]
         let restored: [URL: URL]
-        let searchPath: (argument: String, url: URL)
+
+        // Keep -l and -framework references by name: ld deduplicates them
+        // with autolink directives, but not with absolute paths under -all_load.
+        // Only expose names that resolve to this archive in the original search order.
+        @MainActor
+        func stageNames(_ products: Set<URL>, in paths: [(framework: Bool, url: URL)], dylibsFirst: Bool) throws -> [String] {
+            guard let file else { return [] }
+            let root = file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+            var staged: Set<URL> = []
+            var options: Set<String> = []
+            for product in products {
+                let framework = NativePreviewStaging.frameworkBundle(containing: product)
+                let name: String
+                let alias: URL
+                if let framework {
+                    name = framework.deletingPathExtension().lastPathComponent
+                    alias = root.appendingPathComponent(framework.lastPathComponent).appendingPathComponent(name)
+                } else {
+                    if product.pathExtension == "a", product.lastPathComponent.hasPrefix("lib") {
+                        name = String(product.deletingPathExtension().lastPathComponent.dropFirst(3))
+                    } else if product.pathExtension == "o" { name = product.lastPathComponent }
+                    else { continue }
+                    alias = root.appendingPathComponent(product.lastPathComponent)
+                }
+                guard staged.insert(alias).inserted,
+                      NativePreviewBuild.Target.libraryFile(name: name, framework: framework != nil,
+                        in: paths, dylibsFirst: dylibsFirst)?.resolvingSymlinksInPath() == original else { continue }
+                try FileManager.default.createDirectory(at: alias.deletingLastPathComponent(), withIntermediateDirectories: true)
+                // Link traces use the resolved path to identify loaded archive members.
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: file)
+                options.insert(framework == nil ? "-L" : "-F")
+            }
+            return options.sorted().flatMap { [$0, root.path] }
+        }
     }
 
     // Keep unreferenced members lazy unless the host explicitly loads them.
-    // Swift autolink directives must find the same archive as explicit inputs.
     @MainActor
     private func makeArchive(for selection: NativePreviewStaging.Selection, replacement: Replacement, directory: URL, sdk: String,
                              process: NativePreviewProcess) async throws -> Archive? {
         let target = selection.source
         guard let output = target.outputURL,
               try NativePreviewBinary.isStaticArchive(at: output, architecture: target.architecture) else { return nil }
-        let root = directory.appendingPathComponent("Archive", isDirectory: true)
-        let framework = NativePreviewStaging.frameworkBundle(containing: output)
-        let parent = framework.map { root.appendingPathComponent($0.lastPathComponent, isDirectory: true) } ?? root
-        let file = parent.appendingPathComponent(output.lastPathComponent)
+        let file = directory.appendingPathComponent("Archive.a")
         let members = try NativePreviewStaging.mergedInputs(of: target, includeArchives: true)
         // Build phases may have removed the original objects after libtool
         // ran. Recover only the missing files from the selected architecture.
@@ -579,9 +615,8 @@ struct NativeCodeSnippet: Decodable {
         // The consumer may have linked every object directly. In that case
         // it still needs the recovered files, but no archive to load.
         let archive = Archive(original: output.resolvingSymlinksInPath(), file: inputs.isEmpty ? nil : file,
-            members: members, restored: restored, searchPath: (framework == nil ? "-L" : "-F", root))
+            members: members, restored: restored)
         guard !inputs.isEmpty else { return archive }
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         var command = ["libtool", "-static", "-arch_only", target.architecture]
         // libtool synthesizes an autolink member for these references. A
         // consumer of individual objects supplies its own dependencies.
@@ -893,7 +928,7 @@ struct NativeCodeSnippet: Decodable {
         }
         var substitutions = archive?.restored ?? [:]
         for original in replacement.originals { substitutions[original] = replacement.object }
-        if let archive, archive.file != nil { addSearchPath(archive.searchPath) }
+        var archiveNames = Set([target.outputURL].compactMap { $0 })
         var linkedArchive = false
         // Xcode's preview link description can omit the main executable's
         // Simulator sections, especially when the app code lives in a debug dylib.
@@ -927,12 +962,13 @@ struct NativeCodeSnippet: Decodable {
                 } else if destination == .driver, flag.hasPrefix("-sanitize=") {
                     driverArguments += ["-Xclang-linker", "-f" + flag.dropFirst()]
                 } else if ["-ObjC", "-all_load", "-noall_load", "-dead_strip", "-dead_strip_dylibs",
-                    "-search_dylibs_first", "-search_paths_first", "-export_dynamic", "-no_exported_symbols"].contains(flag) {
+                    "-search_dylibs_first", "-search_paths_first", "-export_dynamic", "-no_exported_symbols",
+                    "-flat_namespace", "-force_flat_namespace", "-twolevel_namespace"].contains(flag) {
                     arguments += [flag]
                 } else if flag == "-rdynamic" {
                     // Clang translates this driver option before invoking ld.
                     arguments.append("-export_dynamic")
-                } else if ["-u", "-exported_symbol", "-unexported_symbol"].contains(flag), flags.indices.contains(index + 1) {
+                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol"].contains(flag), flags.indices.contains(index + 1) {
                     arguments += [flag, flags[index + 1]]
                 } else if ["-exported_symbols_list", "-unexported_symbols_list"].contains(flag),
                           flags.indices.contains(index + 1), let list = owner.url(for: flags[index + 1]) {
@@ -979,6 +1015,7 @@ struct NativeCodeSnippet: Decodable {
                         if let option { arguments.append(option) }
                         arguments.append(file.path)
                     case .library(let library):
+                        if let named = library.file { archiveNames.insert(named) }
                         arguments += library.linkerArguments
                     }
                     linkedArchive = true
@@ -1072,8 +1109,10 @@ struct NativeCodeSnippet: Decodable {
             .invocation(([diagnostic] + traceFailures).joined(separator: "\n"))
         }
         driverArguments += ["-Xclang-linker", "-Wl,@" + response.lastPathComponent, "-o", executable.path]
+        let mode = arguments.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
         while true {
-            try NativePreviewBuildInputs.writeResponseArguments(arguments, to: response, syntax: .llvmGNU)
+            let prefix = try archive?.stageNames(archiveNames, in: imagePaths, dylibsFirst: mode == "-search_dylibs_first") ?? []
+            try NativePreviewBuildInputs.writeResponseArguments(prefix + arguments, to: response, syntax: .llvmGNU)
             var command = driverArguments
             if !sanitizers.isEmpty {
                 // Only the selected code needs instrumentation. Ask Clang to link

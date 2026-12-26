@@ -49,7 +49,8 @@ struct NativePreviewBuildInputs {
     // Auxiliary files produced by that compilation belong to the original build.
     static func swiftAuxiliaryOutputOperands(_ option: String) -> Int? {
         switch option {
-        case "-serialize-diagnostics-path", "-supplementary-output-file-map", "-output-file-map", "-index-store-path",
+        case "-serialize-diagnostics-path", "-dependency-scan-serialize-diagnostics-path", "-supplementary-output-file-map",
+             "-output-file-map", "-index-store-path",
              "-index-unit-output-path", "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path",
              "-stats-output-dir", "-scanner-output-dir", "-save-optimization-record-path", "-save-optimization-record-passes",
              "-dump-api-path", "-dump-migration-states-dir", "-pch-output-dir":

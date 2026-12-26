@@ -15,6 +15,23 @@ package struct SwiftLinkOptions: Codable {
             && !joinedOptionsStartingWithL.contains(where: { argument.hasPrefix($0) })
     }
 
+    @MainActor
+    static func load(using executable: URL, installation: NativeXcodeInstallation) async throws -> Self {
+        try await NativePreviewTool.withStagedDirectory(in: FileManager.default.temporaryDirectory) { directory in
+            let process = NativePreviewProcess(installation: installation, artifacts: directory)
+            do {
+                let data = try await process.run(executable.path, ["--developer-dir", installation.developerDirectory.path,
+                    "--print-swift-link-options"])
+                return try JSONDecoder().decode(Self.self, from: Data(data.utf8))
+            } catch NativeRuntimeError.invocation(let diagnostic) {
+                // The isolated helper also reports unsupported option table ABIs through its exit status.
+                throw NativePipelineRequired(reason: "Could not read the Swift driver's linker options. \(diagnostic)")
+            } catch let error as DecodingError {
+                throw NativePipelineRequired(reason: "Could not decode the Swift driver's linker options. \(error)")
+            }
+        }
+    }
+
     // The driver can compile additional sources while linking. Its option
     // table distinguishes those inputs from paths consumed by compiler flags.
     @MainActor
@@ -174,7 +191,7 @@ final class NativePreviewBuild {
             if driverOptions.contains(option) { return 1 }
             return switch option {
             case "-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
-                 "-u", "-U", "-mllvm", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
+                 "-u", "-U", "-undefined", "-mllvm", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
                  "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant": 1
             case "-alias": 2
             case "-sectcreate", "-sectalign": 3
@@ -258,6 +275,22 @@ final class NativePreviewBuild {
             }
         }
 
+        static func libraryFile(name: String, framework: Bool, in searchPaths: [(framework: Bool, url: URL)],
+                                dylibsFirst: Bool) -> URL? {
+            let paths = searchPaths.lazy.filter { $0.framework == framework }
+            let groups: [[String]]
+            if framework { groups = [["\(name).framework/\(name).tbd", "\(name).framework/\(name)"]] }
+            else if name.hasSuffix(".o") { groups = [[name]] }
+            else {
+                let dynamic = ["lib\(name).tbd", "lib\(name).dylib"]
+                groups = dylibsFirst ? [dynamic, ["lib\(name).a"]] : [dynamic + ["lib\(name).a"]]
+            }
+            let candidates = groups.lazy.flatMap { names in
+                paths.flatMap { path in names.map { path.url.appendingPathComponent($0) } }
+            }
+            return candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) })
+        }
+
         func linkedInputs(in rawCommand: [String]? = nil) throws -> LinkInputs {
             let driverArguments = try linkArguments(in: rawCommand ?? linkCommandLine).arguments
             let arguments = Self.linkerOrder(driverArguments).map { driverArguments[$0] }
@@ -266,18 +299,9 @@ final class NativePreviewBuild {
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
             let searchMode = command.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
             func library(_ option: String, _ name: String) -> LinkInput {
-                let framework = Self.frameworkOptions.contains(option)
-                let paths = searchPaths.lazy.filter { $0.framework == framework }
-                let groups: [[String]]
-                if framework { groups = [["\(name).framework/\(name)"]] }
-                else if name.hasSuffix(".o") { groups = [[name]] }
-                else if searchMode == "-search_dylibs_first" { groups = [["lib\(name).dylib"], ["lib\(name).a"]] }
-                else { groups = [["lib\(name).dylib", "lib\(name).a"]] }
-                let candidates = groups.lazy.flatMap { names in
-                    paths.flatMap { path in names.map { path.url.appendingPathComponent($0) } }
-                }
-                return .library(LinkedLibrary(option: option, name: name,
-                    file: candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) })))
+                let file = Self.libraryFile(name: name, framework: Self.frameworkOptions.contains(option),
+                    in: searchPaths, dylibsFirst: searchMode == "-search_dylibs_first")
+                return .library(LinkedLibrary(option: option, name: name, file: file))
             }
             var index = 1
             while index < command.count {
@@ -644,14 +668,9 @@ final class NativePreviewBuild {
     private func swiftLinkOptions() async throws -> SwiftLinkOptions {
         if let cachedSwiftLinkOptions { return cachedSwiftLinkOptions }
         guard let executable = Bundle.main.executableURL else {
-            throw NativeRuntimeError.unavailable("Cannot find the native host executable to load Swift driver options.")
+            throw NativePipelineRequired(reason: "Cannot find the native host executable to load Swift driver options.")
         }
-        let options = try await NativePreviewTool.withStagedDirectory(in: FileManager.default.temporaryDirectory) { directory in
-            let process = NativePreviewProcess(installation: installation, artifacts: directory)
-            let data = try await process.run(executable.path, ["--developer-dir", installation.developerDirectory.path,
-                "--print-swift-link-options"])
-            return try JSONDecoder().decode(SwiftLinkOptions.self, from: Data(data.utf8))
-        }
+        let options = try await SwiftLinkOptions.load(using: executable, installation: installation)
         cachedSwiftLinkOptions = options
         return options
     }
