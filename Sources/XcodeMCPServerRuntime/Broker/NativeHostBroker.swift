@@ -131,7 +131,7 @@ package final class NativeHostBroker: ServerRuntimeServing, Sendable {
             // A new bridge inherits the same explicit PID. Xcode's own
             // connection timeout exceeds the broker's catalog timeout.
             if let pid = pinnedPID, pid > 0, kill(pid, 0) == -1, errno == ESRCH {
-                storage.guiConnection?.retire()
+                storage.guiConnection?.retire(drainReplies: true)
                 let message = "Xcode (pid \(pid)) is no longer running. To reconnect, " + GUIXcodeSessionFactory.updatePin
                 throw NativeHostBrokerReplyError(description: message, reply: .error(id: nil, code: -32001, message: message))
             }

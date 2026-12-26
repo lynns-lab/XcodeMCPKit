@@ -109,12 +109,18 @@ struct NativeHostBrokerTests {
         #expect(fixture.factory.transports.withLockedValue { $0.isEmpty })
     }
 
-    @Test func aLostGUIToolConnectionDoesNotReplayMessagesOrRetireTheHeadlessHost() async throws {
+    @Test(arguments: [false, true])
+    func aLostGUIConnectionDrainsOtherClientsWithoutReplayingMessages(hasReply: Bool) async throws {
         let fixture = try BrokerFixture()
         let session = try await fixture.initialize("lost-gui-tool")
         let workspace = try await fixture.open(session)
         _ = try await fixture.toolResult(session, name: "XcodeListWindows")
         let first = try #require(fixture.guiFactory.transports.withLockedValue { $0.first })
+        let other = try await fixture.initialize("other-gui-client")
+        first.heldTools.withLockedValue { $0 = ["XcodeListWindows"] }
+        first.holdsStop.withLockedValue { $0 = true }
+        let pending = Task { try await fixture.call(other, name: "XcodeListWindows") }
+        try await first.waiting.wait(description: "another client's request reached the bridge")
         let failure = JSONValue.object([
             "isError": .bool(true), "_meta": .object(["native": .bool(true)]),
             "content": .array([.object(["type": .string("text"), "text": .string(
@@ -123,6 +129,16 @@ struct NativeHostBrokerTests {
         first.toolResults.withLockedValue { $0["XcodeMessageSend"] = failure }
         let arguments: [String: JSONValue] = ["tabIdentifier": .string("gui-tab"), "message": .string("ping")]
         let result = try await fixture.toolResult(session, name: "XcodeMessageSend", arguments: arguments)
+        try await first.stopped.wait(description: "disconnected bridge started shutting down")
+        let reconnect = Task { try await fixture.toolResult(session, name: "XcodeListWindows") }
+        if hasReply { await first.releaseWait() }
+        first.releaseStop.signal()
+        if hasReply {
+            #expect(try await pending.value["host"] == .number(.int(1)))
+        } else {
+            await #expect(throws: NativeHostBrokerReplyError.self) { try await pending.value }
+        }
+        _ = try await reconnect.value
         guard case .object(let fields) = result, case .array(let content)? = fields["content"],
               case .object(let item)? = content.first, case .string(let message)? = item["text"] else {
             Issue.record("Missing GUI error")
@@ -132,13 +148,11 @@ struct NativeHostBrokerTests {
         #expect(fields["_meta"] == .object(["native": .bool(true)]))
         #expect(message.contains("XcodeListWindows"))
         #expect(!message.contains("Restart this MCP connection"))
-        #expect(fixture.guiFactory.transports.withLockedValue { $0.count } == 1)
-        _ = try await fixture.toolResult(session, name: "XcodeListWindows")
         let bridges = fixture.guiFactory.transports.withLockedValue { $0 }
         #expect(bridges.count == 2)
-        #expect(bridges.flatMap { bridge in bridge.calls.withLockedValue { $0.map(\.name) } }
-            == ["XcodeListWindows", "XcodeMessageSend", "XcodeListWindows"])
+        #expect(first.calls.withLockedValue { $0.map(\.name) } == ["XcodeListWindows", "XcodeListWindows", "XcodeMessageSend"])
         let replacement = try #require(bridges.last)
+        #expect(replacement.calls.withLockedValue { $0.map(\.name) } == ["XcodeListWindows"])
         let pong = try NativeHostBroker.toolResult(.object(["response": .object(["pong": .bool(true)])]))
         replacement.toolResults.withLockedValue { $0["XcodeMessageSend"] = pong }
         #expect(try await fixture.toolResult(session, name: "XcodeMessageSend", arguments: arguments) == pong)

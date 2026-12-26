@@ -161,13 +161,13 @@ actor NativeHostConnection {
     }
 
     /// Stops the running process. The next request starts a new one.
-    func stopProcess() async {
+    func stopProcess(drainReplies: Bool = false) async {
         starting?.task.cancel()
         let pendingStart = starting?.task
         _ = await pendingStart?.result
         if let process {
             let reader = process.reader.withLockedValue { $0 }
-            await end(process, reason: "the host was stopped")
+            await end(process, reason: "the host was stopped", drainReplies: drainReplies)
             await reader?.value
         }
         await waitForEndings()
@@ -176,11 +176,11 @@ actor NativeHostConnection {
     /// Requests a stop of the current process. Once this returns, new requests wait for the stop
     /// and start a new process instead of using the one being stopped.
     @discardableResult
-    nonisolated func retire() -> Task<Void, Never> {
+    nonisolated func retire(drainReplies: Bool = false) -> Task<Void, Never> {
         retirement.withLockedValue { pending in
             if let pending { return pending }
             let task = Task {
-                await self.stopProcess()
+                await self.stopProcess(drainReplies: drainReplies)
                 self.retirement.withLockedValue { $0 = nil }
             }
             pending = task
@@ -289,15 +289,31 @@ actor NativeHostConnection {
         return process
     }
 
-    /// Fails the process's requests, forgets it, and stops it once. Safe to call repeatedly,
-    /// including from the process's own reader, so it never waits for that reader.
-    private func end(_ process: Process, reason: String) async {
-        if let ending = endings[process.generation] { await ending.value; return }
-        guard self.process === process else { return }
-        self.process = nil
+    /// Stops admission immediately. A disconnected bridge can still have
+    /// replies for other clients buffered in its output stream.
+    private func end(_ process: Process, reason: String, drainReplies: Bool = false) async {
+        let generation = process.generation
+        guard self.process === process, endings[generation] == nil else { return }
         if readyProcess === process { readyProcess = nil }
-        live.withLockedValue { if $0.session === process.session { $0.session = nil } }
         catalog = nil
+        if !drainReplies { finish(process, reason: reason) }
+        let ending = Task {
+            await process.session.stop()
+            if drainReplies {
+                let reader = process.reader.withLockedValue { $0 }
+                await reader?.value
+                finish(process, reason: reason)
+            }
+            endings[generation] = nil
+        }
+        endings[generation] = ending
+        // The reader itself can initiate the drain. Let it reach EOF.
+        if !drainReplies { await ending.value }
+    }
+
+    private func finish(_ process: Process, reason: String) {
+        self.process = nil
+        live.withLockedValue { if $0.session === process.session { $0.session = nil } }
         let failed = pending.filter { $0.value.generation == process.generation }
         for id in failed.keys { complete(id, with: .failure(NativeHostConnectionError.unavailable(reason))) }
         updateStatus {
@@ -306,14 +322,6 @@ actor NativeHostConnection {
         }
         logger.notice("Native host process ended", metadata: ["generation": "\(process.generation)", "reason": "\(reason)"])
         onEvent(.processEnded(generation: process.generation))
-        let generation = process.generation
-        // The task removes its own entry, so whoever awaits it next sees the process gone.
-        let ending = Task {
-            await process.session.stop()
-            endings[generation] = nil
-        }
-        endings[generation] = ending
-        await ending.value
     }
 
     private func waitForEndings() async {
@@ -511,7 +519,9 @@ actor NativeHostConnection {
             }
             // Even a late reply after cancellation can invalidate the bridge.
             // The next request starts a new one without replaying this call.
-            if disconnected { await end(process, reason: "the GUI bridge lost its connection to Xcode") }
+            if disconnected {
+                await end(process, reason: "the GUI bridge lost its connection to Xcode", drainReplies: true)
+            }
         case .notification("notifications/progress"):
             guard let parameters = object["params"] as? [String: Any],
                   let token = parameters["progressToken"] as? String,
