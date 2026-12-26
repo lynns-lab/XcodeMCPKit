@@ -629,6 +629,7 @@ private struct VerificationState {
     var testTargetName = "ProxyToolVerifierFixtureTests"
     var testIdentifier = "ProxyToolVerifierFixtureTests/testMessage()"
     var testPlanName: String?
+    var hasTestResult = false
     var createdScratchPath: String?
     var scratchFile: String?
     var interactionSessionIdentifier = "XcodeMCPKit Tool Verifier \(UUID().uuidString)"
@@ -823,7 +824,10 @@ private struct VerificationState {
             return try withWorkspaceScope(toolName, [
                 "targetName": .string("ProxyToolVerifierFixture"),
             ])
-        case "GetTestList", "GetCodeCoverage":
+        case "GetTestList":
+            return try withWorkspaceScope(toolName)
+        case "GetCodeCoverage":
+            guard hasTestResult else { throw ToolPlanUnavailable(reason: "no fixture test run produced a result") }
             return try withWorkspaceScope(toolName)
         case "SyncOrganizerCrashReports":
             return try withWorkspaceScope(toolName, [
@@ -1057,6 +1061,10 @@ private struct VerificationState {
             if let test = parseFirstTest(from: rawResult) {
                 testTargetName = test.targetName
                 testIdentifier = test.identifier
+            }
+        case "RunSomeTests", "RunAllTests":
+            if record.status == .passed || parseFirstString(named: "xcresultBundlePath", from: rawResult) != nil {
+                hasTestResult = true
             }
         case "XcodeListTestPlans":
             testPlanName = parseFirstString(named: "activeTestPlanName", from: rawResult)

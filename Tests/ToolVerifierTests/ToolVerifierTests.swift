@@ -121,6 +121,27 @@ struct ToolVerifierTests {
         #expect(Set(calls.map(\.name)) == Set(tools.map(\.name)))
     }
 
+    @Test(arguments: [false, true])
+    func coverageRequiresAFixtureTestRun(canRunTests: Bool) async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.outputRoot) }
+        var tools = [
+            tool("XcodeOpenWorkspace", properties: ["path"]),
+            tool("XcodeCloseWorkspace", properties: ["workspaceIdentifier"]),
+            tool("GetCodeCoverage", properties: ["workspaceIdentifier"]),
+        ]
+        if canRunTests { tools.append(tool("RunAllTests", properties: ["workspaceIdentifier"])) }
+        let runtime = XcodeMCPTestRuntime(tools: tools)
+        await runtime.setToolHandler { call in
+            if call.name == "XcodeOpenWorkspace" { return result(["workspaceIdentifier": "owned-native-id"]) }
+            if call.name == "RunAllTests" { return result(["xcresultBundlePath": "/Fixture.xcresult"]) }
+            return result(["message": "ok"])
+        }
+        #expect(try await !verify(runtime: runtime, fixture: fixture))
+        let calls = await runtime.recordedToolCalls()
+        #expect(calls.contains { $0.name == "GetCodeCoverage" } == canRunTests)
+    }
+
     @Test func navigatorOperationsUseNativeCreatedDirectoryPath() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.outputRoot) }
