@@ -246,20 +246,10 @@ struct NativeCodeSnippet: Decodable {
     // Only temporary objects belong to the snippet. The selected source
     // and Swift sources compiled at link time can both have other outputs.
     private func removeAuxiliaryOutputs(from command: inout [String]) {
-        let auxiliaryOutputs: Set<String> = [
-            "-serialize-diagnostics-path", "-supplementary-output-file-map", "-index-store-path", "-index-unit-output-path",
-            "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path", "-stats-output-dir", "-scanner-output-dir",
-            "-save-optimization-record-path", "-save-optimization-record-passes", "-dump-api-path", "-dump-migration-states-dir",
-            "-pch-output-dir",
-        ]
         for index in command.indices.reversed() {
-            let option = command[index]
-            if command.indices.contains(index + 1),
-               auxiliaryOutputs.contains(option) || (option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir"))) {
-                command.removeSubrange(index...index + 1)
-            } else if option == "-emit-localized-strings" || option == "-save-optimization-record"
-                        || option.hasPrefix("-save-optimization-record=") {
-                command.remove(at: index)
+            if let count = NativePreviewBuildInputs.swiftAuxiliaryOutputOperands(command[index]),
+               command.indices.contains(index + count) {
+                command.removeSubrange(index...index + count)
             }
         }
     }
@@ -513,7 +503,7 @@ struct NativeCodeSnippet: Decodable {
                 throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
             }
             try await process.runCompiler(command, responseFile: auxiliary.appendingPathComponent("Partial.rsp"), sdk: sdk,
-                directory: target.linkerDirectory, errorLog: trace)
+                directory: target.driverDirectory, errorLog: trace)
         }
         return (file, String(decoding: try Data(contentsOf: trace), as: UTF8.self))
     }
@@ -743,32 +733,45 @@ struct NativeCodeSnippet: Decodable {
         return (targets, paths)
     }
 
-    // A Swift link may also compile sources supplied through OTHER_LDFLAGS.
-    // Ask that driver for its frontend jobs so the original definitions,
-    // module name and import paths remain separate from the snippet driver.
+    // Compile link-time sources with the same language, SDK and flags
+    // selected by the original driver. Only ld consumes the replacement objects.
     @MainActor
     private func compileLinkSources(of owner: NativePreviewBuild.Target, inputs: NativePreviewBuild.Target.LinkInputs,
-                                    in directory: URL, sdk: String, process: NativePreviewProcess) async throws -> [URL: URL] {
+                                    replacing replacement: Replacement, in directory: URL, sdk: String,
+                                    process: NativePreviewProcess) async throws -> [URL: URL] {
+        guard let driver = owner.linkCommandLine.first else { return [:] }
+        let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver(owner.linkCommandLine) == .swiftDriver
+        let clangDrivers: Set<String> = ["clang", "clang++", "cc", "c++"]
+        guard swift || clangDrivers.contains(URL(filePath: driver).lastPathComponent) else { return [:] }
         let sources = inputs.driverArguments.compactMap { argument -> URL? in
-            guard argument.swiftInput != nil, argument.destination == .driver, argument.value.hasSuffix(".swift") else { return nil }
+            guard swift, argument.swiftInput != nil, argument.destination == .driver, argument.value.hasSuffix(".swift") else { return nil }
             return owner.url(for: argument.value)?.resolvingSymlinksInPath()
         }
-        guard !sources.isEmpty, let driver = owner.linkCommandLine.first else { return [:] }
+        let files = Set(inputs.files)
+        let explicitLanguage = inputs.driverArguments.contains {
+            ($0.destination == .compiler || $0.destination == .clangCompiler) && $0.value == "-x"
+        }
+        let needsClang = inputs.driverArguments.contains { argument in
+            guard argument.destination == .driver || argument.destination == .clang, !argument.value.hasPrefix("-"),
+                  let url = owner.url(for: argument.value), files.contains(url) else { return false }
+            return explicitLanguage || !["o", "a", "dylib", "tbd", "bc", "swiftmodule", "swift"].contains(url.pathExtension)
+        }
+        guard needsClang || !sources.isEmpty else { return [:] }
         let scratch = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-        var arguments = Array(owner.linkCommandLine.dropFirst())
-        let end = arguments.firstIndex(of: "--") ?? arguments.endIndex
-        arguments.insert(contentsOf: ["-driver-filelist-threshold", String(Int.max), "-disable-batch-mode"], at: end)
-        let flags = scratch.appendingPathComponent("LinkSources.rsp")
-        try NativePreviewBuildInputs.writeResponseArguments(arguments, to: flags, syntax: .swiftDriver)
-        let command = driver.hasPrefix("/") ? [driver] : ["/usr/bin/xcrun", "--sdk", sdk, driver]
-        let plan = try await process.run(command[0], Array(command.dropFirst()) + ["-driver-print-jobs", "@" + flags.path],
-            environment: ["TMPDIR": scratch.path], directory: owner.linkerDirectory)
-        let unavailable = NativePipelineRequired(reason: "Xcode did not identify the Swift objects compiled while linking \(owner.buildableName).")
+        // Even a dry run can remove diagnostics and checks whether the
+        // original object (which the snippet replaces) is still on disk.
+        let staged = try NativePreviewStaging.stagedLinkCommand(owner, arguments: inputs.driverArguments,
+            output: scratch.appendingPathComponent("Product"), directory: scratch) { path in
+            guard let url = owner.url(for: path), replacement.originals.contains(url.resolvingSymlinksInPath()) else { return path }
+            return replacement.object.path
+        }
+        let unavailable = NativePipelineRequired(reason: "Xcode did not identify the objects compiled while linking \(owner.buildableName).")
         var objects: [URL: URL] = [:]
-        for (index, line) in plan.split(whereSeparator: \.isNewline).enumerated() {
-            let job = NativePreviewBuildInputs.splitArguments(String(line), shellQuoted: true)
-            guard job.dropFirst().first == "-frontend" else { continue }
+        var plannedOutputs: [String: URL] = [:]
+        let jobs = try await process.compilerJobs(staged, sdk: sdk, directory: owner.driverDirectory, scratch: scratch)
+        for (index, job) in jobs.enumerated() where job.dropFirst().first == "-frontend" {
+            let response = scratch.appendingPathComponent("Swift-\(index).rsp")
             var compiler = try owner.expandedCommand(job, in: owner.linkerDirectory)
             guard compiler.dropFirst(2).first == "-c" || compiler.dropFirst(2).first == "-emit-bc" else { continue }
             removeAuxiliaryOutputs(from: &compiler)
@@ -783,16 +786,53 @@ struct NativeCodeSnippet: Decodable {
             guard outputs.count == files.count || outputs.count == 1 else { throw unavailable }
             let outputFiles = outputs.map { position in
                 let file = scratch.appendingPathComponent("Link-\(index)-\(position).o")
+                plannedOutputs[compiler[position + 1]] = file
                 compiler[position + 1] = file.path
                 return file
             }
             for (offset, source) in files.enumerated() {
                 objects[source] = outputFiles[outputFiles.count == 1 ? 0 : offset]
             }
-            try await process.runCompiler(compiler, responseFile: scratch.appendingPathComponent("Frontend-\(index).rsp"),
-                directory: owner.linkerDirectory)
+            try await process.runCompiler(compiler, responseFile: response, directory: owner.linkerDirectory)
         }
         guard sources.allSatisfy({ objects[$0] != nil }) else { throw unavailable }
+        guard needsClang else { return objects }
+        let clangJobs: [[String]]
+        if swift {
+            // The Swift driver can pass more sources to Clang. Use the
+            // generated objects in place of the driver's temporary paths.
+            guard let link = jobs.first(where: { job in
+                job.first.map { clangDrivers.contains(URL(filePath: $0).lastPathComponent) } == true
+            }) else { throw unavailable }
+            let command = link.map { plannedOutputs[$0]?.path ?? $0 }
+            clangJobs = try await process.compilerJobs(command, sdk: sdk, directory: owner.driverDirectory, scratch: scratch)
+        } else {
+            clangJobs = jobs
+        }
+        // An assembly source can pass through the preprocessor before the
+        // assembler. Keep the original source associated with its final object.
+        var intermediates: [String: (source: URL, file: URL)] = [:]
+        for (index, job) in clangJobs.enumerated() {
+            guard let tool = job.first, let mode = job.dropFirst().first,
+                  mode == "-cc1" || mode == "-cc1as" || URL(filePath: tool).lastPathComponent == "as",
+                  let path = job.last, let input = owner.url(for: path),
+                  let output = job.lastIndex(of: "-o"), job.indices.contains(output + 1) else { continue }
+            var compiler = job
+            let original = job[output + 1]
+            let file = scratch.appendingPathComponent("Clang-\(index)").appendingPathExtension(URL(filePath: original).pathExtension)
+            compiler[output + 1] = file.path
+            let source = intermediates[path]?.source ?? input.resolvingSymlinksInPath()
+            if let previous = intermediates[path] { compiler[job.count - 1] = previous.file.path }
+            for i in compiler.indices.reversed() {
+                if let count = NativePreviewBuildInputs.clangAuxiliaryOutputOperands(compiler[i]), compiler.indices.contains(i + count) {
+                    compiler.removeSubrange(i...i + count)
+                }
+            }
+            try await process.runCompiler(compiler, responseFile: scratch.appendingPathComponent("Clang-\(index).rsp"),
+                directory: owner.linkerDirectory)
+            intermediates[original] = (source, file)
+            objects[source] = file
+        }
         return objects
     }
 
@@ -923,8 +963,8 @@ struct NativeCodeSnippet: Decodable {
                 linked.formUnion(archive.members)
                 continue
             }
-            let compiled = try await compileLinkSources(of: owner, inputs: inputs, in: driver.deletingLastPathComponent(),
-                sdk: platform.sdk, process: process)
+            let compiled = try await compileLinkSources(of: owner, inputs: inputs, replacing: replacement,
+                in: driver.deletingLastPathComponent(), sdk: platform.sdk, process: process)
             let previouslyLinked = linked
             for item in inputs.items {
                 let path = item.file?.resolvingSymlinksInPath()

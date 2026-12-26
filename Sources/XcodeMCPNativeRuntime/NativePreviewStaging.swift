@@ -533,7 +533,7 @@ enum NativePreviewStaging {
             let command = try hostedStaticProductCommand(source: source, host: host, product: input, image: image,
                 directory: auxiliary.appendingPathComponent("PreviewLink", isDirectory: true), installName: installName)
             try await process.runCompiler(command, responseFile: auxiliary.appendingPathComponent("HostLink.rsp"),
-                directory: host.linkerDirectory)
+                directory: host.driverDirectory)
             _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", image.path])
             let inputs = try host.linkedInputs(in: command)
             return LinkedPreviewImage(url: image, searchPaths: inputs.searchPaths, linkInputs: inputs.files)

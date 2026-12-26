@@ -135,14 +135,38 @@ final class NativePreviewProcess {
         return String(decoding: try handle.read(upToCount: Int(size)) ?? Data(), as: UTF8.self)
     }
 
+    // Swift prints its jobs on stdout. Clang emits a quoted invocation per
+    // line on stderr, alongside its target and toolchain diagnostics.
+    func compilerJobs(_ command: [String], sdk: String, directory: URL?, scratch: URL) async throws -> [[String]] {
+        guard let driver = command.first else { return [] }
+        let syntax = NativePreviewBuildInputs.ResponseFileSyntax.driver(command)
+        let swift = syntax == .swiftDriver
+        var arguments = Array(command.dropFirst())
+        if swift {
+            // Files produced only by a dry run disappear on driver exit.
+            let end = arguments.firstIndex(of: "--") ?? arguments.endIndex
+            arguments.insert(contentsOf: ["-driver-filelist-threshold", String(Int.max), "-disable-batch-mode",
+                                          "-disable-bridging-pch"], at: end)
+        }
+        let flags = scratch.appendingPathComponent("LinkSources.rsp")
+        try NativePreviewBuildInputs.writeResponseArguments(arguments, to: flags, syntax: syntax)
+        let diagnostics = scratch.appendingPathComponent("Driver.log")
+        let executable = driver.hasPrefix("/") ? driver : "/usr/bin/xcrun"
+        let prefix = driver.hasPrefix("/") ? [] : ["--sdk", sdk, driver]
+        let output = try await run(executable, prefix + [swift ? "-driver-print-jobs" : "-###", "@" + flags.path],
+            environment: ["TMPDIR": scratch.path], directory: directory, errorLog: diagnostics)
+        let plan = swift ? output : try String(contentsOf: diagnostics, encoding: .utf8)
+        return plan.split(whereSeparator: \.isNewline).map { NativePreviewBuildInputs.splitArguments(String($0), shellQuoted: swift) }
+    }
+
     // Process limits the number of arguments even when they fit in ARG_MAX.
     // Swift must also use a response file when it starts Clang for the final link.
     func runCompiler(_ command: [String], responseFile: URL, sdk: String? = nil, directory: URL? = nil, errorLog: URL? = nil) async throws {
-        // swiftc checks its first argument before expanding any response files.
-        let frontend = command.dropFirst().first == "-frontend"
+        // Both drivers select their frontend before expanding response files.
+        let frontend = command.dropFirst().first.map { ["-frontend", "-cc1", "-cc1as"].contains($0) } == true
         let syntax = NativePreviewBuildInputs.ResponseFileSyntax.driver(command)
         try NativePreviewBuildInputs.writeResponseArguments(command.dropFirst(frontend ? 2 : 1), to: responseFile, syntax: syntax)
-        var flags = frontend ? ["-frontend"] : []
+        var flags = frontend ? [command[1]] : []
         if syntax == .swiftDriver { flags.append("-driver-force-response-files") }
         flags.append("@" + responseFile.path)
         if let sdk {

@@ -110,6 +110,7 @@ final class NativePreviewBuild {
         var dependencies: [Target] = []
         var resourceURLs: [URL] = []
         var swiftLinkOptions = SwiftLinkOptions()
+        var clangWorkingDirectory: URL?
 
         var objectFiles: [URL] { objects.map(\.file) }
         var sourceFiles: Set<URL> { Set(objects.flatMap(\.sources)) }
@@ -129,9 +130,12 @@ final class NativePreviewBuild {
                                          productDirectory: () async throws -> URL?) async throws {
             // Resolve the output before target selection and bundle staging, even
             // when the compiler driver receives its arguments in a response file.
-            linkCommandLine = try expandedCommand(linkCommandLine, in: linkerDirectory)
+            linkCommandLine = try expandedCommand(linkCommandLine, in: driverDirectory)
             if NativePreviewBuildInputs.ResponseFileSyntax.driver(linkCommandLine) == .swiftDriver {
                 swiftLinkOptions = try await swiftOptions()
+            } else if linkCommandLine.contains(where: { $0 == "-working-directory" || $0.hasPrefix("-working-directory=") }) {
+                // Clang changes the working directory of both its compiler and ld.
+                clangWorkingDirectory = try clangLinkArguments(linkCommandLine.dropFirst(), forwarded: false).workingDirectory
             }
             guard let outputIndex, let output = outputURL else { return }
             // Universal links write each slice into <arch>/Binary before lipo
@@ -156,9 +160,8 @@ final class NativePreviewBuild {
         private static let clangCompilerOptions: Set<String> = [
             "-D", "-U", "-include-pch", "-imacros", "-idirafter", "-iprefix",
             "-iwithprefix", "-iwithprefixbefore", "-iwithsysroot", "-isystem-after", "-cxx-isystem", "-stdlib++-isystem",
-            "-ivfsoverlay", "-ivfsstatcache", "-vfsoverlay", "-working-directory", "-index-store-path", "-index-unit-output-path",
-            "-MF", "-MQ", "-MT", "-dependency-file", "-dependency-dot", "-B", "-x", "-mllvm", "-mmlir",
-            "-Xanalyzer", "-Xassembler", "-Xclang", "-Xclangas", "-Xpreprocessor",
+            "-ivfsoverlay", "-ivfsstatcache", "-vfsoverlay", "-working-directory", "-index-unit-output-path",
+            "-B", "-x", "-mllvm", "-mmlir", "-Xanalyzer", "-Xassembler", "-Xclangas", "-Xpreprocessor",
         ]
         private static let linkTools: Set<String> = ["ld", "ld-classic", "libtool"]
 
@@ -358,7 +361,7 @@ final class NativePreviewBuild {
         }
 
         private func linkArguments(in raw: [String]) throws -> [LinkArgument] {
-            let command = try expandedCommand(raw, in: linkerDirectory)
+            let command = try expandedCommand(raw, in: driverDirectory)
             guard let executable = command.first else { return [] }
             if Self.linkTools.contains(URL(filePath: executable).lastPathComponent) { return command.map { LinkArgument($0, .driver) } }
             let driver = LinkArgument(executable, .driver)
@@ -377,6 +380,7 @@ final class NativePreviewBuild {
             var forwarded: [String] = []
             var scopedInputs: [LinkArgument] = []
             var workingDirectory: URL?
+            var skipFrontendOperand = false
             var arguments = command.dropFirst().makeIterator()
             func operand(for option: String) throws -> String {
                 guard let value = arguments.next() else {
@@ -405,6 +409,11 @@ final class NativePreviewBuild {
                         swift += tail.ordinary.map { LinkArgument($0.value, $0.destination, swiftInput: .afterSeparator) }
                     }
                     break parse
+                case "-Xfrontend":
+                    let value = try operand(for: argument)
+                    if skipFrontendOperand { skipFrontendOperand = false }
+                    else if let count = NativePreviewBuildInputs.swiftAuxiliaryOutputOperands(value) { skipFrontendOperand = count > 0 }
+                    else { swift += [.init(argument, .compiler), .init(value, .compiler)] }
                 case "-Xlinker": linker.append(.init(try operand(for: argument), .linker))
                 case "-Xclang-linker": forwarded.append(try operand(for: argument))
                 case "-framework", "-F", "-Fsystem", "-L":
@@ -420,6 +429,8 @@ final class NativePreviewBuild {
                         pathsAndFrameworks.append(.init(argument, .driver))
                     } else if argument == "-" || !argument.hasPrefix("-") {
                         swift.append(.init(argument, .driver, swiftInput: .positional))
+                    } else if let count = NativePreviewBuildInputs.swiftAuxiliaryOutputOperands(argument) {
+                        for _ in 0..<count { _ = try operand(for: argument) }
                     } else {
                         swift.append(.init(argument, .compiler))
                         let count = swiftLinkOptions.operands[argument] ?? (Self.driverOptions.contains(argument) ? 1 : 0)
@@ -428,6 +439,24 @@ final class NativePreviewBuild {
                 }
             }
             if let workingDirectory {
+                // Swift resolves -F against its working directory, but sends
+                // the original -L paths before the resolved library paths.
+                var resolvedLibraries: [LinkArgument] = []
+                var index = 0
+                while index < pathsAndFrameworks.count {
+                    let flag = pathsAndFrameworks[index].value
+                    if flag == "-framework" { index += 2; continue }
+                    let separate = ["-F", "-Fsystem", "-L"].contains(flag)
+                    if separate { index += 1 }
+                    let path = separate ? pathsAndFrameworks[index].value : String(flag.dropFirst(2))
+                    if !path.hasPrefix("/") {
+                        let resolved = commandURL(path, relativeTo: workingDirectory).path
+                        if flag.hasPrefix("-L") { resolvedLibraries.append(.init("-L" + resolved, .driver)) }
+                        else { pathsAndFrameworks[index].value = separate ? resolved : "-F" + resolved }
+                    }
+                    index += 1
+                }
+                pathsAndFrameworks += resolvedLibraries
                 for index in swift.indices where swift[index].destination == .driver {
                     let input = swift[index]
                     if input.value != "-", input.swiftInput == .afterSeparator || !input.value.hasPrefix("-") {
@@ -443,10 +472,12 @@ final class NativePreviewBuild {
         // The last -Xarch linker option can take the first ordinary linker
         // input as its operand. Both analysis and staging use that order.
         private func clangLinkArguments(_ command: ArraySlice<String>, forwarded: Bool) throws
-            -> (scoped: [LinkArgument], ordinary: [LinkArgument]) {
+            -> (scoped: [LinkArgument], ordinary: [LinkArgument], workingDirectory: URL?) {
+            var workingDirectory: URL?
             let linker: LinkDestination = forwarded ? .clangLinker : .linker
             var priority: [LinkArgument] = []
             var result: [LinkArgument] = []
+            var skipFrontendOperand = false
             var arguments = command.makeIterator()
             while var argument = arguments.next() {
                 // A selector applies to a single Clang argument, before
@@ -459,19 +490,31 @@ final class NativePreviewBuild {
                     guard argument == "-Xarch_" + architecture || argument == "-Xarch_host" else { continue }
                     argument = operand
                 }
-                // Even a link can change the original driver's diagnostics,
-                // compilation database or subprocess statistics.
-                if ["-MJ", "-serialize-diagnostics", "--serialize-diagnostics"].contains(argument) {
-                    _ = arguments.next()
-                } else if argument.hasPrefix("-MJ") || argument.hasPrefix("-fproc-stat-report=") {
-                    continue
+                // Clang can remove these files even when only printing jobs.
+                if let count = NativePreviewBuildInputs.clangAuxiliaryOutputOperands(argument) {
+                    for _ in 0..<count { _ = arguments.next() }
+                } else if argument == "-Xclang" || argument.hasPrefix("-Xclang=") {
+                    guard let operand = argument == "-Xclang" ? arguments.next() : String(argument.dropFirst("-Xclang=".count)) else {
+                        throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
+                    }
+                    if skipFrontendOperand { skipFrontendOperand = false; continue }
+                    if let count = NativePreviewBuildInputs.clangAuxiliaryOutputOperands(operand) { skipFrontendOperand = count > 0; continue }
+                    let destination: LinkDestination = forwarded ? .clangCompiler : .compiler
+                    result += [.init("-Xclang", destination), .init(operand, destination)]
                 } else if Self.clangCompilerOptions.contains(argument) || Self.driverOptions.contains(argument) {
                     guard let operand = arguments.next() else {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
                     }
+                    if argument == "-working-directory" {
+                        workingDirectory = commandURL(operand, relativeTo: driverDirectory, hint: .isDirectory)
+                    }
                     // Clang's -x takes a language, while ld's -x has no operand.
                     let destination: LinkDestination = forwarded ? .clangCompiler : .compiler
                     result += [.init(argument, destination), .init(operand, destination)]
+                } else if argument.hasPrefix("-working-directory=") {
+                    let path = String(argument.dropFirst("-working-directory=".count))
+                    workingDirectory = commandURL(path, relativeTo: driverDirectory, hint: .isDirectory)
+                    result.append(.init(argument, forwarded ? .clangCompiler : .compiler))
                 } else if argument == "-Xlinker" {
                     guard let operand = arguments.next() else {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
@@ -486,7 +529,7 @@ final class NativePreviewBuild {
                     result.append(.init(argument, forwarded ? .clang : .driver))
                 }
             }
-            return (priority, result)
+            return (priority, result, workingDirectory)
         }
 
         // Keep the driver command intact for replay. When we construct a link
@@ -496,6 +539,7 @@ final class NativePreviewBuild {
             guard let driver = command.first, !linkTools.contains(URL(filePath: driver.value).lastPathComponent) else { return Array(command.indices) }
             var forced: [Int] = []
             var paths: [Int] = []
+            var frameworks: [Int] = []
             var remaining: [Int] = []
             var operands: [LinkDestination: String] = [:]
             for index in command.indices.dropFirst() {
@@ -507,6 +551,7 @@ final class NativePreviewBuild {
                     if let option = operands.removeValue(forKey: argument.destination) {
                         if option == "-force_load" { forced.append(index) }
                         else if option == "-L" { paths.append(index) }
+                        else if option == "-F" || option == "-Fsystem" { frameworks.append(index) }
                     } else if driverOptions.contains(argument.value) || argument.value == "-o" {
                         // These values are consumed by the driver before ld
                         // binds a scoped option to its first positional input.
@@ -517,12 +562,19 @@ final class NativePreviewBuild {
                     } else if argument.value.hasPrefix("-L") {
                         paths.append(index)
                         if argument.value == "-L" { operands[argument.destination] = argument.value }
+                    } else if argument.value.hasPrefix("-F") {
+                        // Darwin Clang emits its framework paths after the
+                        // inputs and search paths forwarded directly to ld.
+                        frameworks.append(index)
+                        if argument.value == "-F" || argument.value == "-Fsystem" {
+                            operands[argument.destination] = argument.value
+                        }
                     } else {
                         remaining.append(index)
                     }
                 }
             }
-            return [command.startIndex] + forced + paths + remaining
+            return [command.startIndex] + forced + paths + remaining + frameworks
         }
 
         var compilerSearchPaths: [(argument: String, url: URL)] {
@@ -554,7 +606,8 @@ final class NativePreviewBuild {
             return paths + systemFrameworks
         }
 
-        var linkerDirectory: URL? { linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) } }
+        var driverDirectory: URL? { linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) } }
+        var linkerDirectory: URL? { clangWorkingDirectory ?? driverDirectory }
 
         func url(for path: String) -> URL? {
             if path.hasPrefix("/") { return URL(filePath: path) }

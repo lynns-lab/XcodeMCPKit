@@ -34,6 +34,7 @@ struct NativePreviewToolTests {
         @_cdecl("sourceValue") func sourceValue() -> Int32 { Int32(App.addition) }
         @_silgen_name("aliasedValue") func aliasValue() -> Int32
         @_silgen_name("selectedValue") func selectedValue() -> Int32
+        @_silgen_name("linkedValue") func linkedValue() -> Int32
         @main struct App {
             static let addition: Increment = 2
             static func main() { print("app entry point") }
@@ -88,6 +89,10 @@ struct NativePreviewToolTests {
         if script {
             let generated = root.appendingPathComponent("Client's Generated.swift")
             let extra = root.appendingPathComponent("Extra.swift")
+            let bridge = root.appendingPathComponent("Link Bridge.h")
+            let implementation = root.appendingPathComponent("Link Bridge.c")
+            try Data("int bridgeValue(void);".utf8).write(to: bridge)
+            try Data("int bridgeValue(void) { return 42; }".utf8).write(to: implementation)
             try """
             @_cdecl("generated_value") public func linkedValue() -> Int32 {
             #if LINK_SETTING
@@ -97,8 +102,9 @@ struct NativePreviewToolTests {
             #endif
             }
             """.write(to: generated, atomically: true, encoding: .utf8)
-            try "func extraValue() -> Int32 { 42 }".write(to: extra, atomically: true, encoding: .utf8)
+            try "func extraValue() -> Int32 { bridgeValue() }".write(to: extra, atomically: true, encoding: .utf8)
             link = ["swiftc", object.path, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-parse-as-library",
+                "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path,
                 "-D", "LINK_SETTING", generated.path, extra.lastPathComponent, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
                 "-Xlinker", "__info_plist", "-Xlinker", info.lastPathComponent, "-o", product.path]
             try """
@@ -198,8 +204,12 @@ struct NativePreviewToolTests {
             -alias _sourceValue _aliasedValue -dead_strip -unexported_symbol _privateEntry
             """.write(to: flags, atomically: true, encoding: .utf8)
             try #""-Wl,@Link Flags.rsp" -o "\#(product.path)""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
-            link += ["-iframework", vendor.path, "@Outer.rsp"]
-            expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue())"#
+            let generated = root.appendingPathComponent("Generated Link.cpp")
+            try #"extern "C" int linkedValue() { return LINK_SETTING; }"#.write(to: generated, atomically: true, encoding: .utf8)
+            link += ["-iframework", vendor.path, "-DLINK_SETTING=7", "-MMD", "-MF", dependenciesFile.path,
+                     "-MJ", references.path, "--serialize-diagnostics", diagnostics.path, "-ftime-trace=" + optimizationRecord.path,
+                     "-fno-integrated-as", generated.path, "@Outer.rsp"]
+            expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue() + linkedValue() - 7)"#
         }
         try #""@Output Flags.rsp""#.write(to: compilerDirectory.appendingPathComponent("Compile.rsp"), atomically: true, encoding: .utf8)
         try """
@@ -559,11 +569,12 @@ struct NativePreviewToolTests {
     @Test func forcedArchiveInputsFollowDarwinClangLinkOrder() throws {
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.o", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: ["clang", "Main.o", "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
+            linkCommandLine: ["clang", "-F", "Driver", "-Wl,-F,Forwarded", "Main.o", "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
                 "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a", "-o", "Host.o"],
             linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false)
         let inputs = try target.linkedInputs()
         #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a"])
+        #expect(inputs.searchPaths.map(\.url.lastPathComponent) == ["Forwarded", "Driver"])
     }
 
     @Test func swiftForwardsDirectLinkerInputsBeforeClangArguments() async throws {
@@ -666,7 +677,7 @@ struct NativePreviewToolTests {
     }
 
     @Test(arguments: ["archive", "forwarded", "object", "filelist", "working", "joined", "scoped", "tilde", "stdin",
-                      "ordered", "orderedLinker", "orderedClang", "orderedScoped", "scopedForceLoad", "scopedList", "orderedForceLoad"])
+                      "ordered", "orderedLinker", "orderedClang", "orderedScoped", "scopedForceLoad", "scopedList", "orderedForceLoad", "module"])
     func swiftPreviewHostReplacesItsStaticInputs(kind: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let app = root.appendingPathComponent("Staged/Preview.app")
@@ -693,10 +704,16 @@ struct NativePreviewToolTests {
         if input == archive { _ = try await process.xcrun(archiveCommand) }
         var sourceCommand = input == archive ? archiveCommand : compile
         let inputs: [String]
+        let module = root.appendingPathComponent("Original.swiftmodule")
         switch kind {
+        case "module":
+            let extra = root.appendingPathComponent("Linked.swift")
+            try "public func linked() -> Int { 13 }".write(to: extra, atomically: true, encoding: .utf8)
+            try Data("original".utf8).write(to: module)
+            inputs = ["-parse-as-library", "-module-name", "Linked", "-emit-module-path", module.path, extra.path, input.path]
         case "forwarded": inputs = ["--", "-Wl,-force_load," + input.path]
         case "working": inputs = ["-working-directory", object.deletingLastPathComponent().path, "--", object.lastPathComponent]
-        case "joined": inputs = ["-working-directory=Input", "--", object.lastPathComponent]
+        case "joined": inputs = ["-working-directory=Input", "-F", "Frameworks", "-FJoined", "--", object.lastPathComponent]
         case "tilde": inputs = ["-working-directory", "~/Input", "--", "~/Source.o"]
         case "stdin": inputs = ["-working-directory", root.path, "--", "-", object.path]
         case "ordered", "orderedLinker", "orderedClang", "orderedScoped":
@@ -748,8 +765,13 @@ struct NativePreviewToolTests {
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: true, isRunnable: true)
         try await host.resolveLinkCommand(swiftOptions: { try SwiftLinkOptions.read(from: installation) }) { nil }
         #expect(try host.linksProduct(at: input))
+        if kind == "joined" {
+            let paths = try host.linkedInputs().searchPaths
+            #expect(paths.map(\.url.path) == ["Frameworks", "Joined"].map { root.appendingPathComponent("Input/" + $0).path })
+        }
         let linked = try await NativePreviewStaging.linkStaticProduct(source, host: host, in: app, products: products, platform: .macOS,
             process: process)
+        if kind == "module" { #expect(try Data(contentsOf: module) == Data("original".utf8)) }
         if kind == "orderedForceLoad" {
             #expect(linked.linkInputs.map(\.lastPathComponent) == ["Combined.o", "Other.o", "Main.o"])
         } else if kind == "orderedScoped" {
@@ -1718,16 +1740,24 @@ struct NativePreviewToolTests {
             let existingMap = root.appendingPathComponent("Existing.map")
             let existingDiagnostics = root.appendingPathComponent("Existing.dia")
             let existingDatabase = root.appendingPathComponent("Existing.json")
+            let existingDependencies = root.appendingPathComponent("Existing.d")
+            let existingOptimizations = root.appendingPathComponent("Existing.opt.yaml")
+            let generated = root.appendingPathComponent("Generated.c")
+            try Data("int generated(void) { return 1; }".utf8).write(to: generated)
             let statistics = root.appendingPathComponent("Statistics.txt")
             try Data("prior map".utf8).write(to: existingMap)
             let existingCommand = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-r", "-nostdlib",
                 "-Xarch_x86_64", "-all_load", wrapper.path, "-Xlinker", "-rpath", root.path, "-Xlinker", "-map",
                 "-Xarch_arm64", "-Wl,-u,_linked_value", "-L", root.path, existingMap.path, "-fproc-stat-report=" + statistics.path,
                 "-serialize-diagnostics", existingDiagnostics.path, "-Xarch_arm64", "-MJ" + existingDatabase.path,
+                generated.path, "-MMD", "-MF", existingDependencies.path, "-fsave-optimization-record",
+                "-foptimization-record-file=" + existingOptimizations.path,
                 "-o", existing.path]
             _ = try await process.run(compiler, Array(existingCommand.dropFirst()))
             try Data("prior diagnostics".utf8).write(to: existingDiagnostics)
             try Data("prior database".utf8).write(to: existingDatabase)
+            try Data("prior dependencies".utf8).write(to: existingDependencies)
+            try Data("prior optimizations".utf8).write(to: existingOptimizations)
             let prelinked = NativePreviewBuild.Target(moduleName: "Existing", buildableName: "Existing.o", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: existingCommand, linkerWorkingDirectory: root.path,
                 objects: [], debugDylibEnabled: false, isRunnable: false)
@@ -1760,7 +1790,7 @@ struct NativePreviewToolTests {
             var usingJoined = host
             usingJoined.linkCommandLine = command.filter { $0 != linked.path }.map { $0 == sourceOutput.path ? joined.path : $0 }
             let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, dependencyInfo, hostOutput, existing, existingMap,
-                                  existingDiagnostics, existingDatabase, statistics, retained]
+                                  existingDiagnostics, existingDatabase, existingDependencies, existingOptimizations, statistics, retained]
             let originals = try protectedFiles.map { try Data(contentsOf: $0) }
             for (context, code, expected) in [
                 (selection, "import Extra\nprint(readSource(), additional_value(), linked_value())", "11 19 6"),

@@ -45,6 +45,43 @@ struct NativePreviewBuildInputs {
         }
     }
 
+    // A driver can compile additional sources while linking a product.
+    // Auxiliary files produced by that compilation belong to the original build.
+    static func swiftAuxiliaryOutputOperands(_ option: String) -> Int? {
+        switch option {
+        case "-serialize-diagnostics-path", "-supplementary-output-file-map", "-output-file-map", "-index-store-path",
+             "-index-unit-output-path", "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path",
+             "-stats-output-dir", "-scanner-output-dir", "-save-optimization-record-path", "-save-optimization-record-passes",
+             "-dump-api-path", "-dump-migration-states-dir", "-pch-output-dir":
+            return 1
+        case "-emit-localized-strings", "-save-optimization-record", "-save-temps", "-emit-dependencies",
+             "-emit-reference-dependencies", "-serialize-diagnostics":
+            return 0
+        default:
+            if option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir")) { return 1 }
+            if option.hasPrefix("-save-optimization-record=") { return 0 }
+            return nil
+        }
+    }
+
+    static func clangAuxiliaryOutputOperands(_ option: String) -> Int? {
+        switch option {
+        case "-dependency-file", "-dependency-dot", "-serialize-diagnostic-file", "-index-store-path",
+             "-coverage-notes-file", "-coverage-data-file", "-opt-record-file", "-stats-file",
+             "-MJ", "-MF", "-MT", "-MQ", "-serialize-diagnostics", "--serialize-diagnostics":
+            return 1
+        case "-MMD", "-MD", "-MP", "-MV", "-save-temps", "--save-temps", "-fsave-optimization-record",
+             "-ftime-trace", "-save-stats":
+            return 0
+        default:
+            if ["-MJ", "-MF", "-MT", "-MQ", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
+                "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-"].contains(where: option.hasPrefix) {
+                return 0
+            }
+            return nil
+        }
+    }
+
     enum ResponseFileSyntax: Equatable {
         case llvmGNU, swiftDriver
 
