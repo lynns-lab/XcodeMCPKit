@@ -79,7 +79,7 @@ struct NativePreviewBuildInputs {
         default:
             if ["-MJ", "-MF", "-MT", "-MQ", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
                 "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-",
-                "-fdiagnostics-add-output="].contains(where: option.hasPrefix) {
+                "-fdiagnostics-add-output=", "-fthin-link-bitcode="].contains(where: option.hasPrefix) {
                 return 0
             }
             return nil

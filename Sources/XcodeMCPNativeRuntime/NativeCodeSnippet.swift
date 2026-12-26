@@ -1,4 +1,5 @@
 import Foundation
+import MachOKit
 import XcodeMCPWire
 
 /// Compiles a snippet in the selected source file with Xcode's preview compilation command.
@@ -55,24 +56,39 @@ struct NativeCodeSnippet: Decodable {
         // Nested response files can name the original build's diagnostics and
         // dependency outputs. Filter the expanded command before compiling.
         target.compilerCommand.arguments = try target.expandedCommand(target.compilerCommand.arguments, in: target.compilerCommand.workingDirectory)
-        let selection = NativePreviewStaging.Selection(source: target, host: selection.host,
-            dependencyTargets: selection.dependencyTargets, archiveSearchPaths: selection.archiveSearchPaths)
+        var selection = selection
+        selection.source = target
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let paths = CompilerPaths(target.compilerCommand.arguments)
         var replacement = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
-        if let output = target.outputURL, selection.host.outputURL != output,
-           try NativePreviewBinary.file(at: output, architecture: target.architecture)?.header.fileType == .object,
-           try selection.host.linksProduct(at: output) {
-            let partial = try await partialLink(target, replacing: replacement, directory: directory,
-                sdk: platform.sdk, process: process)
-            replacement = Replacement(object: partial.object, originals: [output.resolvingSymlinksInPath()], partialLinkTrace: partial.trace)
+        // The build graph lists the containing products from the source out
+        // to the consumer. Feed each temporary product into the next link.
+        for product in [target] + selection.intermediates {
+            guard let output = product.outputURL else { continue }
+            let original = output.resolvingSymlinksInPath()
+            let stage = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            if try NativePreviewBinary.isStaticArchive(at: output, architecture: product.architecture) {
+                try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+                let archive = try await makeArchive(for: product, output: output, selection: selection,
+                    replacement: replacement, directory: stage, sdk: platform.sdk, process: process)
+                replacement.archives[original] = archive
+                replacement.files[original] = archive.file
+                replacement.files.merge(archive.restored) { first, _ in first }
+            } else if output != selection.host.outputURL,
+                      try NativePreviewBinary.file(at: output, architecture: product.architecture)?.header.fileType == .object,
+                      try (selection.intermediates + [selection.host]).contains(where: { try $0.linksProduct(at: output) }) {
+                try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+                let partial = try await partialLink(product, replacing: replacement, directory: stage,
+                    sdk: platform.sdk, process: process)
+                replacement.files[original] = partial.object
+                replacement.partialTraces[original] = partial.trace
+            }
         }
         let executable = try stageResources(selection: selection, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
-        let archive = try await makeArchive(for: selection, replacement: replacement, directory: directory, sdk: platform.sdk, process: process)
         let image = try await linkExecutable(selection: selection, platform: platform, entry: entry, driver: driver,
-            replacement: replacement, archive: archive, executable: executable, paths: paths, process: process)
+            replacement: replacement, executable: executable, paths: paths, process: process)
         if let output = target.outputURL {
             // Resolve the load commands of the finished executable. Its direct
             // inputs can load more libraries from other targets' build directories.
@@ -247,7 +263,22 @@ struct NativeCodeSnippet: Decodable {
     private struct Replacement {
         let object: URL
         let originals: Set<URL>
-        var partialLinkTrace: String?
+        var files: [URL: URL]
+        var archives: [URL: Archive] = [:]
+        var partialTraces: [URL: String] = [:]
+
+        init(object: URL, originals: Set<URL>) {
+            self.object = object
+            self.originals = originals
+            files = Dictionary(uniqueKeysWithValues: originals.map { ($0, object) })
+        }
+
+        @MainActor
+        func archiveSearchFlags(aliases: Set<URL>, paths: [(framework: Bool, url: URL)], dylibsFirst: Bool) throws -> [String] {
+            try archives.values.flatMap {
+                try $0.stageNames(aliases.union([$0.original]), in: paths, dylibsFirst: dylibsFirst)
+            }
+        }
     }
 
     // Only temporary objects belong to the snippet. The selected source
@@ -490,7 +521,7 @@ struct NativeCodeSnippet: Decodable {
     // A relocatable link resolves symbols and can incorporate force-loaded
     // members before the consuming app sees any of its own archives.
     @MainActor
-    private func partialLink(_ target: NativePreviewBuild.Target, replacing replacement: Replacement? = nil,
+    private func partialLink(_ target: NativePreviewBuild.Target, replacing replacement: Replacement? = nil, requiredSymbol: String? = nil,
                              directory: URL, sdk: String, process: NativePreviewProcess) async throws -> (object: URL, trace: String) {
         let inputs = try target.linkedInputs()
         let file = try NativePreviewStaging.stagedOutput(for: target, inputs: inputs, in: directory,
@@ -500,22 +531,105 @@ struct NativeCodeSnippet: Decodable {
         let trace = directory.appendingPathComponent("Partial.log")
         try await NativePreviewStaging.withLinkFiles(in: directory) { auxiliary in
             var inserted = false
-            let command = try NativePreviewStaging.stagedLinkCommand(target, arguments: inputs.driverArguments,
-                output: file, directory: auxiliary, linkerArguments: ["-why_load"]) { path in
-                guard let replacement, let original = target.url(for: path), replacement.originals.contains(original.resolvingSymlinksInPath()) else {
-                    return path
+            var flags = ["-why_load"]
+            if let requiredSymbol { flags += ["-u", requiredSymbol] }
+            var command = try NativePreviewStaging.stagedLinkCommand(target, arguments: inputs.driverArguments,
+                output: file, directory: auxiliary, linkerArguments: flags) { path in
+                guard let replacement, let original = target.url(for: path)?.resolvingSymlinksInPath(),
+                      let staged = replacement.files[original] else { return path }
+                if replacement.originals.contains(original) {
+                    guard !inserted else { return nil }
+                    inserted = true
                 }
-                guard !inserted else { return nil }
-                inserted = true
-                return replacement.object.path
+                return staged.path
             }
-            if replacement != nil, !inserted {
-                throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
+            if let replacement {
+                let flags = inputs.arguments.map(\.value)
+                let paths = target.searchPaths(in: flags).map { (framework: $0.argument != "-L", url: $0.url) }
+                let mode = flags.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
+                let names = inputs.items.compactMap { item -> URL? in
+                    guard case .library(let library) = item else { return nil }
+                    return library.file
+                }
+                let aliases = try replacement.archiveSearchFlags(aliases: Set(names), paths: paths,
+                    dylibsFirst: mode == "-search_dylibs_first")
+                command.insert(contentsOf: aliases, at: 1)
+                if !inserted && !inputs.files.contains(where: { replacement.files[$0.resolvingSymlinksInPath()] != nil }) {
+                    throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
+                }
             }
             try await process.runCompiler(command, responseFile: auxiliary.appendingPathComponent("Partial.rsp"), sdk: sdk,
                 directory: target.driverDirectory, errorLog: trace)
         }
         return (file, String(decoding: try Data(contentsOf: trace), as: UTF8.self))
+    }
+
+    private struct ArchiveLoad: Hashable {
+        let file: URL
+        let index: Int
+
+        init?(_ line: Substring, architecture: String) {
+            guard let load = line.range(of: " caused load of ") else { return nil }
+            let member = line[load.upperBound...]
+            guard let match = member.firstMatch(of: #/\[([0-9]+)\]\(/#), let index = Int(match.1) else { return nil }
+            var path = member[..<match.range.lowerBound]
+            let slice = "[\(architecture)]"
+            if path.hasSuffix(slice) { path.removeLast(slice.count) }
+            file = URL(filePath: String(path)).resolvingSymlinksInPath()
+            self.index = index
+        }
+    }
+
+    // A partial link can leave the snippet in an archive. Ask ld which extra
+    // members the entry needs. Linking the entire archive under the host's
+    // -all_load would run unrelated initializers and duplicate prior loads.
+    @MainActor
+    private func deferredMembers(in selection: NativePreviewStaging.Selection, replacement: Replacement, entry: String,
+                                 directory: URL, sdk: String, process: NativePreviewProcess) async throws -> (files: [URL], trace: String) {
+        guard !replacement.archives.isEmpty, !replacement.partialTraces.isEmpty else { return ([], "") }
+        let symbol = "_\(entry)_body"
+        var providers = replacement.originals
+        var consumer: NativePreviewBuild.Target?
+        for target in [selection.source] + selection.intermediates {
+            guard let product = target.outputURL?.resolvingSymlinksInPath() else { continue }
+            if let archive = replacement.archives[product] {
+                if !providers.isDisjoint(with: archive.members) { providers.insert(product) }
+            } else if let file = replacement.files[product], replacement.partialTraces[product] != nil {
+                if try NativePreviewBinary.file(at: file, architecture: target.architecture)?.symbol(named: symbol) != nil {
+                    providers.insert(product)
+                } else if try target.linkedInputs().files.contains(where: { providers.contains($0.resolvingSymlinksInPath()) }) {
+                    consumer = target
+                }
+            }
+        }
+        guard let consumer,
+              try !selection.host.linkedInputs().files.contains(where: { providers.contains($0.resolvingSymlinksInPath()) }) else {
+            return ([], "")
+        }
+        let stage = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        let partial = try await partialLink(consumer, replacing: replacement, requiredSymbol: symbol, directory: stage,
+            sdk: sdk, process: process)
+        func loads(_ trace: String) -> [ArchiveLoad] {
+            trace.split(whereSeparator: \.isNewline).compactMap { ArchiveLoad($0, architecture: consumer.architecture) }
+        }
+        let original = Set(replacement.partialTraces.values.flatMap(loads))
+        let added = loads(partial.trace).filter { !original.contains($0) }
+        var objects: [URL] = []
+        var groups = Dictionary(grouping: added, by: \.file)
+        for load in added {
+            guard let group = groups.removeValue(forKey: load.file) else { continue }
+            let indices = Set(group.map(\.index))
+            let members = try NativePreviewBinary.archiveObjects(in: load.file, architecture: consumer.architecture) { index, _ in
+                indices.contains(index)
+            }
+            for member in members {
+                let object = stage.appendingPathComponent("Deferred-\(objects.count).o")
+                try member.data.write(to: object)
+                objects.append(object)
+            }
+        }
+        return (objects, partial.trace)
     }
 
     private struct Archive {
@@ -561,17 +675,14 @@ struct NativeCodeSnippet: Decodable {
 
     // Keep unreferenced members lazy unless the host explicitly loads them.
     @MainActor
-    private func makeArchive(for selection: NativePreviewStaging.Selection, replacement: Replacement, directory: URL, sdk: String,
-                             process: NativePreviewProcess) async throws -> Archive? {
-        let target = selection.source
-        guard let output = target.outputURL,
-              try NativePreviewBinary.isStaticArchive(at: output, architecture: target.architecture) else { return nil }
+    private func makeArchive(for target: NativePreviewBuild.Target, output: URL, selection: NativePreviewStaging.Selection,
+                             replacement: Replacement, directory: URL, sdk: String, process: NativePreviewProcess) async throws -> Archive {
         let file = directory.appendingPathComponent("Archive.a")
         let members = try NativePreviewStaging.mergedInputs(of: target, includeArchives: true)
         // Build phases may have removed the original objects after libtool
         // ran. Recover only the missing files from the selected architecture.
         let missing = members.filter {
-            !replacement.originals.contains($0) && !FileManager.default.fileExists(atPath: $0.path)
+            replacement.files[$0] == nil && !FileManager.default.fileExists(atPath: $0.path)
         }
         let names = Set(missing.map(\.lastPathComponent))
         var restored: [URL: URL] = [:]
@@ -611,9 +722,13 @@ struct NativeCodeSnippet: Decodable {
             if replacement.originals.contains(member) {
                 if !inserted { inputs.append(replacement.object.path) }
                 inserted = true
-            } else { inputs.append((restored[member] ?? member).path) }
+            } else if let nested = replacement.archives[member] {
+                if let file = nested.file { inputs.append(file.path) }
+            } else {
+                inputs.append((replacement.files[member] ?? restored[member] ?? member).path)
+            }
         }
-        if !inserted { inputs.append(replacement.object.path) }
+        if !inserted && output == selection.source.outputURL { inputs.append(replacement.object.path) }
         // The consumer may have linked every object directly. In that case
         // it still needs the recovered files, but no archive to load.
         let archive = Archive(original: output.resolvingSymlinksInPath(), file: inputs.isEmpty ? nil : file,
@@ -639,12 +754,12 @@ struct NativeCodeSnippet: Decodable {
     // ld can load an archive through an autolink directive in the replacement
     // object. Only the linker knows which of these references it followed.
     @MainActor
-    private func linkedSettings(for files: [URL], in selection: NativePreviewStaging.Selection, archive: Archive?, diagnostic: String,
+    private func linkedSettings(for files: [URL], in selection: NativePreviewStaging.Selection, replacement: Replacement, diagnostic: String,
                                 partialTrace: @MainActor (NativePreviewBuild.Target, URL) async throws -> String,
                                 traceFailed: (URL, any Error) throws -> Void) async throws
         -> (targets: [NativePreviewBuild.Target], paths: [(argument: String, url: URL)]) {
         let source = selection.source
-        let candidates = source.dependencies + selection.dependencyTargets
+        let candidates = source.dependencies + selection.dependencyTargets + selection.intermediates
         var products: [URL: Int] = [:]
         var providers: [URL: [Int]] = [:]
         var seen = Set([selection.host, source].compactMap { $0.outputURL?.resolvingSymlinksInPath() })
@@ -662,23 +777,22 @@ struct NativeCodeSnippet: Decodable {
         var expanded: [URL: Set<Int>] = [:]
         var loaded: [URL: Set<Int>] = [:]
         var missing: [(framework: Bool, name: String)] = []
+        var originalArchives: [URL: URL] = [:]
+        for archive in replacement.archives.values {
+            if let file = archive.file { originalArchives[file.resolvingSymlinksInPath()] = archive.original }
+        }
         // -why_load spells paths physically (e.g. /private/var instead
         // of /var). Resolve both sides before looking up the product.
         func recordLoads(_ log: String) -> [URL] {
-            let slice = "[\(source.architecture)]"
             var archives: [URL] = []
             var queued: Set<URL> = []
             for line in log.split(whereSeparator: \.isNewline) {
                 if let match = line.firstMatch(of: #/auto-linked (library|framework) '(.+)': .+ not found/#) {
                     missing.append((match.1 == "framework", String(match.2)))
                 }
-                guard let load = line.range(of: " caused load of ") else { continue }
-                let member = line[load.upperBound...]
-                guard let match = member.firstMatch(of: #/\[([0-9]+)\]\(/#), let index = Int(match.1) else { continue }
-                var path = member[..<match.range.lowerBound]
-                if path.hasSuffix(slice) { path.removeLast(slice.count) }
-                let file = URL(filePath: String(path)).resolvingSymlinksInPath()
-                if loaded[file, default: []].insert(index).inserted, queued.insert(file).inserted {
+                guard let member = ArchiveLoad(line, architecture: source.architecture) else { continue }
+                let file = originalArchives[member.file] ?? member.file
+                if loaded[file, default: []].insert(member.index).inserted, queued.insert(file).inserted {
                     archives.append(file)
                 }
             }
@@ -687,12 +801,23 @@ struct NativeCodeSnippet: Decodable {
         var pending = files + recordLoads(diagnostic)
         func activeInputs(of file: URL, inputs: [URL]) throws -> [URL] {
             guard let members = loaded[file] else { return inputs }
-            let built = inputs.map { $0.resolvingSymlinksInPath() }.filter { products[$0] != nil }
-            let merged = try NativePreviewBinary.mergedMembers(in: file, loaded: members, inputs: built, architecture: source.architecture)
-            for (input, indices) in merged.archives { loaded[input, default: []].formUnion(indices) }
-            return built.filter { merged.objects.contains($0) || merged.archives[$0] != nil }
+            let built = inputs.map { $0.resolvingSymlinksInPath() }.filter { products[$0] != nil || replacement.archives[$0] != nil }
+            let merged = try NativePreviewBinary.mergedMembers(in: replacement.files[file] ?? file, loaded: members,
+                inputs: built.map { replacement.files[$0] ?? $0 }, architecture: source.architecture)
+            return built.filter { input in
+                let staged = replacement.files[input] ?? input
+                if let indices = merged.archives[staged] {
+                    loaded[input, default: []].formUnion(indices)
+                    return true
+                }
+                return merged.objects.contains(staged)
+            }
         }
-        if let archive, let file = archive.file?.resolvingSymlinksInPath(), loaded[file] != nil {
+        // libtool flattens its inputs. Follow the loaded members back through
+        // each containing archive before looking up their original settings.
+        for target in selection.intermediates.reversed() + [source] {
+            guard let file = target.outputURL?.resolvingSymlinksInPath(),
+                  let archive = replacement.archives[file], loaded[file] != nil else { continue }
             do { pending += try activeInputs(of: file, inputs: archive.members) }
             catch { try traceFailed(file, error) }
         }
@@ -882,7 +1007,7 @@ struct NativeCodeSnippet: Decodable {
 
     @MainActor
     private func linkExecutable(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
-                                entry: String, driver: URL, replacement: Replacement, archive: Archive?, executable: URL,
+                                entry: String, driver: URL, replacement: Replacement, executable: URL,
                                 paths: CompilerPaths, process: NativePreviewProcess) async throws -> NativePreviewStaging.LinkedPreviewImage {
         let target = selection.source
         let compiler = target.compilerCommand.arguments
@@ -930,9 +1055,8 @@ struct NativeCodeSnippet: Decodable {
                 libraries.append(file)
             }
         }
-        var substitutions = archive?.restored ?? [:]
-        for original in replacement.originals { substitutions[original] = replacement.object }
-        var archiveNames = Set([target.outputURL].compactMap { $0 })
+        let substitutions = replacement.files
+        var archiveNames = Set(([target] + selection.intermediates).compactMap(\.outputURL))
         var linkedArchive = false
         // Xcode's preview link description can omit the main executable's
         // Simulator sections, especially when the app code lives in a debug dylib.
@@ -943,9 +1067,11 @@ struct NativeCodeSnippet: Decodable {
         }
         for owner in owners {
             let inputs = try owner.linkedInputs()
-            if archive == nil || owner.outputURL != target.outputURL { inputsInOrder += inputs.files }
+            let output = owner.outputURL?.resolvingSymlinksInPath()
+            let archive = output.flatMap { replacement.archives[$0] }
+            if archive == nil { inputsInOrder += inputs.files }
             let flags = inputs.arguments.map(\.value)
-            if replacement.partialLinkTrace != nil, owner.outputURL == target.outputURL {
+            if let output, replacement.partialTraces[output] != nil {
                 // Autolink directives in the combined object still need the
                 // source target's search paths at the final link.
                 for path in owner.searchPaths(in: flags) { addSearchPath(path) }
@@ -1003,7 +1129,7 @@ struct NativeCodeSnippet: Decodable {
             for path in owner.searchPaths(in: flags) { addSearchPath(path) }
             // Exclude replaced products and inputs contributed by a previous target.
             // Leave repeated references within the original command for ld to resolve.
-            if let archive, owner.outputURL == target.outputURL {
+            if let archive {
                 linked.formUnion(archive.members)
                 continue
             }
@@ -1012,7 +1138,7 @@ struct NativeCodeSnippet: Decodable {
             let previouslyLinked = linked
             for item in inputs.items {
                 let path = item.file?.resolvingSymlinksInPath()
-                if let archive, path == archive.original {
+                if let path, let archive = replacement.archives[path] {
                     guard let file = archive.file else { continue }
                     switch item {
                     case .file(_, let option):
@@ -1047,9 +1173,14 @@ struct NativeCodeSnippet: Decodable {
                 if let file = item.file, let path, linked.insert(path).inserted { try locate(file) }
             }
         }
-        if let archive {
+        let directory = driver.deletingLastPathComponent()
+        let deferred = try await deferredMembers(in: selection, replacement: replacement, entry: entry,
+            directory: directory, sdk: platform.sdk, process: process)
+        arguments += deferred.files.map(\.path)
+        if selection.intermediates.isEmpty, let output = target.outputURL?.resolvingSymlinksInPath(),
+           let archive = replacement.archives[output] {
             if !linkedArchive, let file = archive.file { arguments.append(file.path) }
-        } else if linked.insert(replacement.object).inserted {
+        } else if replacement.archives.isEmpty, replacement.partialTraces.isEmpty, linked.insert(replacement.object).inserted {
             arguments.append(replacement.object.path)
         }
         for (name, data) in simulatorSections.sorted(by: { $0.key < $1.key }) {
@@ -1075,17 +1206,16 @@ struct NativeCodeSnippet: Decodable {
         arguments += ["-e", "_" + entry, "-headerpad_max_install_names"]
         // Swift expands its response files before starting Clang. Pass the file
         // through both drivers so only ld expands the full list of inputs.
-        let directory = driver.deletingLastPathComponent()
         let response = directory.appendingPathComponent("Link.rsp")
         let trace = directory.appendingPathComponent("Link.log")
         let hasDependencies = !target.dependencies.isEmpty || selection.dependencyTargets.contains { candidate in
             candidate.outputURL != target.outputURL && candidate.outputURL != selection.host.outputURL
         }
         if hasDependencies { arguments.append("-why_load") }
-        let earlierLoads = replacement.partialLinkTrace.map { $0 + "\n" } ?? ""
+        let earlierLoads = (Array(replacement.partialTraces.values) + [deferred.trace]).joined(separator: "\n") + "\n"
         // A previously built -r dependency has no member trace in the final
         // link. Replay only its link in isolation, once per snippet build.
-        var partialTraces: [URL: String] = [:]
+        var partialTraces = replacement.partialTraces
         var traceFailures: [String] = []
         func traceFailed(_ file: URL, _ error: any Error) throws {
             if error is CancellationError || error is NativePreviewProcess.TerminationFailure { throw error }
@@ -1115,7 +1245,7 @@ struct NativeCodeSnippet: Decodable {
         driverArguments += ["-Xclang-linker", "-Wl,@" + response.lastPathComponent, "-o", executable.path]
         let mode = arguments.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
         while true {
-            let prefix = try archive?.stageNames(archiveNames, in: imagePaths, dylibsFirst: mode == "-search_dylibs_first") ?? []
+            let prefix = try replacement.archiveSearchFlags(aliases: archiveNames, paths: imagePaths, dylibsFirst: mode == "-search_dylibs_first")
             try NativePreviewBuildInputs.writeResponseArguments(prefix + arguments, to: response, syntax: .llvmGNU)
             var command = driverArguments
             if !sanitizers.isEmpty {
@@ -1128,7 +1258,7 @@ struct NativeCodeSnippet: Decodable {
                 // A prebuilt dylib may need another library at launch even if
                 // the first link could resolve all its direct inputs.
                 if hasDependencies {
-                    let settings = try await linkedSettings(for: inputsInOrder, in: selection, archive: archive,
+                    let settings = try await linkedSettings(for: inputsInOrder, in: selection, replacement: replacement,
                         diagnostic: earlierLoads + String(decoding: Data(contentsOf: trace), as: UTF8.self),
                         partialTrace: partialTrace, traceFailed: traceFailed)
                     for path in settings.paths { addSearchPath(path, stagingOnly: true) }
@@ -1140,7 +1270,7 @@ struct NativeCodeSnippet: Decodable {
                 guard hasDependencies, diagnostic.contains("Undefined symbols") || diagnostic.contains("auto-linked") else {
                     throw linkFailure(diagnostic)
                 }
-                let settings = try await linkedSettings(for: inputsInOrder, in: selection, archive: archive,
+                let settings = try await linkedSettings(for: inputsInOrder, in: selection, replacement: replacement,
                     diagnostic: earlierLoads + diagnostic, partialTrace: partialTrace, traceFailed: traceFailed)
                 let previous = (searchPaths.count, sanitizers.count)
                 if diagnostic.contains("auto-linked") {

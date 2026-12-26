@@ -796,7 +796,7 @@ final class NativePreviewBuild {
         var target = record.target
         target.compilerCommand = try await compilerCommand(for: record, priorBuild: build.operation,
             workspace: workspace, source: source, image: image)
-        var host: Target?
+        var consumer: NativePreviewStaging.Selection?
         var dependencyRecords = records.filter {
             $0.target.architecture == target.architecture && $0.target.sdkRoot == target.sdkRoot && $0.target.sdkVariant == target.sdkVariant
         }
@@ -814,14 +814,15 @@ final class NativePreviewBuild {
             }
             if try NativePreviewBinary.isStaticLibrary(at: output, architecture: target.architecture) {
                 target.dependencies = graph.linkDependencies
-                host = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform,
-                    architecture: target.architecture, forSnippet: true).host
+                consumer = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform,
+                    architecture: target.architecture, forSnippet: true)
             }
         }
         // The selected file needs Xcode's preview command. A linked archive
         // only needs the search paths from its original build settings.
         let priorBuild = build.operation
-        return .init(source: target, host: host ?? target, dependencyTargets: dependencyRecords.map(\.target)) { [self, dependencyRecords] peer in
+        return .init(source: target, host: consumer?.host ?? target, intermediates: consumer?.intermediates ?? [],
+                     dependencyTargets: dependencyRecords.map(\.target)) { [self, dependencyRecords] peer in
             guard peer.sourceFiles.contains(where: { $0.pathExtension == "swift" }),
                   let record = dependencyRecords.first(where: { $0.target.outputURL == peer.outputURL }) else {
                 return peer.compilerSearchPaths

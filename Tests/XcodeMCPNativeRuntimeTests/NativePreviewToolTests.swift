@@ -65,7 +65,8 @@ struct NativePreviewToolTests {
             .write(to: info)
         var objects: [(file: URL, sources: Set<URL>)] = [(object, [source])]
         if script { objects.append((root.appendingPathComponent("main.o"), [main])) }
-        let products = objects.map(\.file) + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product]
+        let thinLink = root.appendingPathComponent("Thin Link.bc")
+        let products = objects.map(\.file) + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product, thinLink]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -108,6 +109,7 @@ struct NativePreviewToolTests {
             try "func extraValue() -> Int32 { bridgeValue() }".write(to: extra, atomically: true, encoding: .utf8)
             link = ["swiftc", object.path, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-parse-as-library",
                 "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path,
+                "-Xclang-linker", "-flto=thin", "-Xclang-linker", "-fthin-link-bitcode=" + thinLink.path,
                 "-Xcc", "-Xclang=-header-include-file", "-Xcc", "-Xclang=" + strings.path,
                 "-D", "LINK_SETTING", generated.path, extra.lastPathComponent, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
                 "-Xlinker", "__info_plist", "-Xlinker", info.lastPathComponent, "-o", product.path]
@@ -1118,6 +1120,51 @@ struct NativePreviewToolTests {
         }
         #expect(result.hasPrefix("22 "))
         #expect(result.hasSuffix("\nloaded\nfalse\n"))
+        if !forceLoad {
+            let wrapper = root.appendingPathComponent("libCombined.a")
+            let command = ["libtool", "-static", binary.path, "-o", wrapper.path]
+            try await previewBinaryOutput("/usr/bin/xcrun", command)
+            let combined = NativePreviewBuild.Target(moduleName: "Combined", buildableName: wrapper.lastPathComponent,
+                sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: command, linkerWorkingDirectory: root.path,
+                objects: [], debugDylibEnabled: false, isRunnable: false)
+            let sibling = NativePreviewBuild.Target(moduleName: "Marker", buildableName: "Marker.framework", sdkRoot: "macosx",
+                sdkVariant: nil, architecture: "arm64", linkCommandLine: ["libtool", "-static", "-filelist", "Removed.LinkFileList", "-o", marker.path],
+                linkerWorkingDirectory: root.path, objects: [(packageObject, [])], debugDylibEnabled: false, isRunnable: false)
+            consumer.linkCommandLine = ["swiftc", "-target", NativePreviewPlatform.macOS.triple, appObject.path,
+                "-F", root.path, "-framework", "Marker", "-Xlinker", "-all_load", support.path, "-L", root.path, "-lCombined", "-o", tool.path]
+            try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + consumer.linkCommandLine)
+            try await consumer.resolveLinkCommand(swiftOptions: { try SwiftLinkOptions.read(from: installation) }) { nil }
+            let nested = try NativePreviewStaging.selectTarget([consumer, sibling, combined, snippetTarget], source: coreSource,
+                platform: .macOS, forSnippet: true)
+            try #require(nested.host.outputURL == tool)
+            let wrapped = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+                let program = try await snippet.build(source: coreSource, selection: nested,
+                    platform: .macOS, directory: directory, process: process)
+                return try await process.run(program.executable.path, [], directory: directory)
+            }
+            #expect(wrapped == result)
+
+            // The snippet is the first caller of the selected archive member.
+            let partial = root.appendingPathComponent("Combined.o")
+            let partialCommand = ["clang", "-target", NativePreviewPlatform.macOS.triple, "-r", "-nostdlib",
+                categoryObject.path, wrapper.path, "-o", partial.path]
+            try await previewBinaryOutput("/usr/bin/xcrun", partialCommand)
+            var relocatable = combined
+            relocatable.linkCommandLine = partialCommand
+            consumer.linkCommandLine = ["swiftc", "-emit-library", "-target", NativePreviewPlatform.macOS.triple,
+                partial.path, "-Xlinker", "-all_load", "-F", root.path, "-framework", "Marker", "-framework", "Foundation",
+                support.path, "-lz", "-o", tool.path]
+            try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + consumer.linkCommandLine)
+            let lazy = try NativePreviewStaging.selectTarget([consumer, relocatable, combined, snippetTarget], source: coreSource,
+                platform: .macOS, forSnippet: true)
+            let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+                let program = try await snippet.build(source: coreSource, selection: lazy,
+                    platform: .macOS, directory: directory, process: process)
+                return try await process.run(program.executable.path, [], directory: directory)
+            }
+            #expect(output.hasPrefix("22 "))
+            #expect(output.hasSuffix("\nmissing\nfalse\n"))
+        }
         let helper = root.appendingPathComponent("Helper")
         try FileManager.default.createDirectory(at: helper.appendingPathComponent("Frameworks"), withIntermediateDirectories: true)
         let loader = root.appendingPathComponent("Loader.m")

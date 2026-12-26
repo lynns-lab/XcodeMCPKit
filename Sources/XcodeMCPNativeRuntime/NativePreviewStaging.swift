@@ -11,8 +11,9 @@ enum NativePreviewStaging {
     }
 
     struct Selection {
-        let source: NativePreviewBuild.Target
+        var source: NativePreviewBuild.Target
         let host: NativePreviewBuild.Target
+        var intermediates: [NativePreviewBuild.Target] = []
         var dependencyTargets: [NativePreviewBuild.Target] = []
         var archiveSearchPaths: (@MainActor (NativePreviewBuild.Target) async throws -> [(argument: String, url: URL)])?
     }
@@ -36,29 +37,25 @@ enum NativePreviewStaging {
                 selections.append(Selection(source: target, host: target))
                 continue
             }
+            if forSnippet {
+                let consumers = try snippetHosts(for: target, in: platformTargets)
+                if !consumers.isEmpty {
+                    selections += consumers
+                    continue
+                }
+                if let output = target.outputURL, try NativePreviewBinary.isStaticLibrary(at: output, architecture: architecture) {
+                    selections.append(Selection(source: target, host: target))
+                }
+                continue
+            }
             let objectPaths = Set(target.objectFiles.map { $0.resolvingSymlinksInPath().path })
             let sourceOutput = target.outputURL
             let frameworkName = sourceOutput?.pathComponents.last(where: { $0.hasSuffix(".framework") })
             let hosts = try platformTargets.filter { candidate in
                 guard let output = candidate.outputURL, output != sourceOutput else { return false }
-                let app = productBundle(containing: output)
-                if app == nil {
-                    // A static snippet also needs the final link supplied by a
-                    // command-line tool or library, even without an app bundle.
-                    guard forSnippet, FileManager.default.fileExists(atPath: output.path),
-                          let image = try NativePreviewBinary.file(at: output, architecture: architecture),
-                          [.execute, .dylib, .bundle].contains(image.header.fileType) else { return false }
-                }
+                guard let app = productBundle(containing: output) else { return false }
                 if candidate.objectFiles.contains(where: { objectPaths.contains($0.resolvingSymlinksInPath().path) }) { return true }
                 guard let sourceOutput else { return false }
-                if forSnippet {
-                    let product = sourceOutput.resolvingSymlinksInPath()
-                    return try candidate.linkedInputs().files.contains {
-                        let input = $0.resolvingSymlinksInPath()
-                        return input == product || objectPaths.contains(input.path)
-                    }
-                }
-                guard let app else { return false }
                 if try (["a", "o", "dylib"].contains(sourceOutput.pathExtension)
                     || (frameworkName != nil && NativePreviewBinary.isStaticArchive(at: sourceOutput, architecture: architecture)))
                     && candidate.linksProduct(at: sourceOutput) { return true }
@@ -89,6 +86,65 @@ enum NativePreviewStaging {
         if !runnable.isEmpty { candidates = runnable }
         guard candidates.count == 1 else { throw NativePipelineRequired() }
         return candidates[0]
+    }
+
+    // A static product can reach its final executable through other archives
+    // and relocatable links. Only rebuild products on an actual input path.
+    private static func snippetHosts(for source: NativePreviewBuild.Target, in targets: [NativePreviewBuild.Target]) throws -> [Selection] {
+        let product = source.outputURL?.resolvingSymlinksInPath()
+        let objects = Set(source.objectFiles.map { $0.resolvingSymlinksInPath() })
+        var intermediates: [URL: NativePreviewBuild.Target] = [:]
+        var hosts: [NativePreviewBuild.Target] = []
+        for target in targets {
+            guard let output = target.outputURL?.resolvingSymlinksInPath(), output != product else { continue }
+            if productBundle(containing: output) != nil {
+                hosts.append(target)
+            } else if FileManager.default.fileExists(atPath: output.path) {
+                if try NativePreviewBinary.isStaticLibrary(at: output, architecture: source.architecture) {
+                    intermediates[output] = target
+                } else if let image = try NativePreviewBinary.file(at: output, architecture: source.architecture),
+                          [.execute, .dylib, .bundle].contains(image.header.fileType) {
+                    hosts.append(target)
+                }
+            }
+        }
+        return try hosts.compactMap { host in
+            var merged: [NativePreviewBuild.Target] = []
+            var visited: [URL: Bool] = [:]
+            @MainActor
+            func includesSource(_ target: NativePreviewBuild.Target) throws -> Bool {
+                var found = target.objectFiles.contains { objects.contains($0.resolvingSymlinksInPath()) }
+                let files: [URL]
+                do { files = try target.linkedInputs().files }
+                catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                    // An unrelated archive can outlive its link file list. Its
+                    // contents still identify the objects libtool merged.
+                    guard let product, let output = target.outputURL,
+                          try NativePreviewBinary.isStaticArchive(at: output, architecture: source.architecture) else { throw error }
+                    let members = try NativePreviewBinary.archiveMemberIndices(at: output, architecture: source.architecture)
+                    let merged = try NativePreviewBinary.mergedMembers(in: output, loaded: members, inputs: [product],
+                        architecture: source.architecture)
+                    if !found, merged.objects.isEmpty, merged.archives.isEmpty { return false }
+                    throw error
+                }
+                for file in files {
+                    let input = file.resolvingSymlinksInPath()
+                    if input == product || objects.contains(input) { found = true }
+                    guard let child = intermediates[input] else { continue }
+                    if visited[input] == nil {
+                        visited[input] = false
+                        if try includesSource(child) {
+                            visited[input] = true
+                            merged.append(child)
+                        }
+                    }
+                    if visited[input] == true { found = true }
+                }
+                return found
+            }
+            guard try includesSource(host) else { return nil }
+            return Selection(source: source, host: host, intermediates: merged)
+        }
     }
 
     static func productBundle(containing output: URL) -> URL? {
