@@ -69,8 +69,15 @@ struct NativePreviewToolTests {
         var dependencies: [NativePreviewBuild.Target] = []
         let expression: String
         let support = root.appendingPathComponent("Private/libSupport.dylib")
+        let neighbor = root.appendingPathComponent("Additional Libraries/libNeighbor.dylib")
+        if script {
+            try await compilePreviewLibrary(at: neighbor, platform: .macOS,
+                installName: "@executable_path/Additional Libraries/libNeighbor.dylib")
+            try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", neighbor.path])
+        }
         try await compilePreviewLibrary(at: support, platform: .macOS,
-            installName: script ? "@rpath/libSupport.dylib" : "@loader_path/Private/libSupport.dylib")
+            installName: script ? "@rpath/libSupport.dylib" : "@loader_path/Private/libSupport.dylib",
+            libraries: script ? [neighbor] : [])
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", support.path])
         if script {
             link = ["swiftc", object.path, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
@@ -788,7 +795,8 @@ struct NativePreviewToolTests {
         #expect(snippetOutput == "22 dev.lynnswap.StaticHost\nloaded\ntrue\n")
         let tool = root.appendingPathComponent("Consumer")
         let toolCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple, appObject.path, "-F", root.path,
-            "-Xlinker", "-all_load", support.path, "-o", tool.path] + (forceLoad ? [binary.path] : [core.path, packageObject.path, "-lz"])
+            "-Xlinker", "-all_load", support.path, "-o", tool.path]
+            + (forceLoad ? [binary.path] : [core.path, packageObject.path, mergedArchive.path, "-lz"])
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + toolCommand)
         let consumer = NativePreviewBuild.Target(moduleName: "Consumer", buildableName: "Consumer", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: toolCommand, linkerWorkingDirectory: root.path,

@@ -78,7 +78,8 @@ struct NativeCodeSnippet: Decodable {
             let app = NativePreviewStaging.productBundle(containing: executable) ?? directory
             let dependencies = try NativePreviewStaging.frameworkDependencies(for: [target],
                 targets: selection.dependencyTargets, platform: platform, in: app,
-                linkedImages: [output.resolvingSymlinksInPath(): link.image], nativeApp: app)
+                linkedImages: [output.resolvingSymlinksInPath(): link.image], nativeApp: app,
+                originalExecutableDirectory: selection.host.outputURL?.deletingLastPathComponent())
             try NativePreviewStaging.copyFrameworkDependencies(dependencies, into: app)
             let entitlements = platform.isSimulator ? nil : try NativePreviewEntitlements.executableEntitlements(for: selection.host)
             try await NativePreviewStaging.relocateFrameworkDependencies(dependencies, in: app, executable: executable,
@@ -529,10 +530,12 @@ struct NativeCodeSnippet: Decodable {
         var linksArchive = true
         if selection.host.outputURL != output {
             let hostFiles = Set(try selection.host.linkedInputs().files.map { $0.resolvingSymlinksInPath() })
-            for member in members where hostFiles.contains(member) {
-                if try !NativePreviewBinary.isStaticArchive(at: member, architecture: target.architecture) { direct.insert(member) }
-            }
-            linksArchive = direct.isEmpty || hostFiles.contains(output.resolvingSymlinksInPath())
+            let shared = hostFiles.intersection(members)
+            let objects = try shared.filter { try !NativePreviewBinary.isStaticArchive(at: $0, architecture: target.architecture) }
+            linksArchive = objects.isEmpty || hostFiles.contains(output.resolvingSymlinksInPath())
+            // A force-loaded product can still supply members that an earlier
+            // archive reference didn't load. Direct-object links have no such product.
+            direct = linksArchive ? objects : shared
         }
         var inputs: [String] = []
         var inserted = !direct.isDisjoint(with: replacement.originals)

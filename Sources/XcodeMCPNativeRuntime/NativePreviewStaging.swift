@@ -158,7 +158,8 @@ enum NativePreviewStaging {
     static func frameworkDependencies(for roots: [NativePreviewBuild.Target], targets: [NativePreviewBuild.Target],
                                       platform: NativePreviewPlatform, in products: URL, agentApp: URL? = nil,
                                       sourceProduct: URL? = nil, linkedImages: [URL: LinkedPreviewImage] = [:],
-                                      environment: [String: String] = [:], nativeApp: URL? = nil) throws -> FrameworkDependencies {
+                                      environment: [String: String] = [:], nativeApp: URL? = nil,
+                                      originalExecutableDirectory: URL? = nil) throws -> FrameworkDependencies {
         typealias SearchPath = (framework: Bool, url: URL)
         typealias Library = (output: URL, product: URL, identifier: String, dependencies: [String], rpaths: [String], target: NativePreviewBuild.Target?)
         let architecture = roots.first?.architecture ?? "arm64"
@@ -189,20 +190,28 @@ enum NativePreviewStaging {
             let shared = zip(base, target).prefix { $0.0 == $0.1 }.count
             return (Array(repeating: "..", count: base.count - shared) + target.dropFirst(shared)).joined(separator: "/")
         }
-        func runtimeURL(_ path: String, importer: URL) -> URL? {
-            if path == "@loader_path" { return importer.deletingLastPathComponent() }
-            if path.hasPrefix("@loader_path/") {
-                return importer.deletingLastPathComponent().appendingPathComponent(String(path.dropFirst("@loader_path/".count)))
-            }
-            if nativeApp != nil, let output = nativeImage {
-                let executable = productBundle(containing: output).map { platform.executableDirectory(in: $0) }
+        let stagedRoot = nativeApp?.resolvingSymlinksInPath().pathComponents
+        func runtimeURLs(_ path: String, importer: URL) -> [URL] {
+            let prefix = path.prefix { $0 != "/" }
+            let base: URL
+            if prefix == "@loader_path" {
+                base = importer.deletingLastPathComponent()
+            } else if prefix == "@executable_path", nativeApp != nil, let output = nativeImage {
+                base = productBundle(containing: output).map { platform.executableDirectory(in: $0) }
                     ?? output.deletingLastPathComponent()
-                if path == "@executable_path" { return executable }
-                if path.hasPrefix("@executable_path/") {
-                    return executable.appendingPathComponent(String(path.dropFirst("@executable_path/".count)))
-                }
+            } else {
+                return path.hasPrefix("/") ? [URL(filePath: path)] : []
             }
-            return path.hasPrefix("/") ? URL(filePath: path) : nil
+            // Staging copies the app, but adjacent products can also be the
+            // targets of load commands and run paths in prebuilt libraries.
+            var directories = [base]
+            if let originalExecutableDirectory, let nativeImage, let stagedRoot,
+               base.pathComponents.starts(with: stagedRoot) {
+                let relative = relativePath(from: nativeImage.deletingLastPathComponent(), to: base)
+                directories.append(originalExecutableDirectory.appendingPathComponent(relative).standardizedFileURL)
+            }
+            let suffix = String(path.dropFirst(prefix.count).dropFirst())
+            return directories.map { suffix.isEmpty ? $0 : $0.appendingPathComponent(suffix) }
         }
         func nativePath(_ url: URL) throws -> String? {
             guard let nativeApp else { return nil }
@@ -228,7 +237,7 @@ enum NativePreviewStaging {
         var pending = try rootImages.map { root in
             let executable = nativeApp == nil ? nil : productBundle(containing: root.output).flatMap { Bundle(url: $0)?.executableURL }
             let executablePaths = try executable.flatMap { executable in
-                try NativePreviewBinary.file(at: executable, architecture: architecture)?.rpaths.compactMap { runtimeURL($0, importer: executable) }
+                try NativePreviewBinary.file(at: executable, architecture: architecture)?.rpaths.flatMap { runtimeURLs($0, importer: executable) }
             } ?? []
             return (library: root, inheritedPaths: executablePaths, inheritedLinkPaths: [SearchPath]())
         }
@@ -265,7 +274,7 @@ enum NativePreviewStaging {
         }
         result.rootLibraries = try rootImages.map { try stagedPath($0) }
         while let current = pending.popLast() {
-            let runtimePaths = current.library.rpaths.compactMap { runtimeURL($0, importer: current.library.output) }
+            let runtimePaths = current.library.rpaths.flatMap { runtimeURLs($0, importer: current.library.output) }
                 + current.inheritedPaths
             let linkedImage = linkedImage(at: current.library.output)
             let inputs = try linkedImage == nil ? current.library.target?.linkedInputs() : nil
@@ -282,7 +291,7 @@ enum NativePreviewStaging {
                 if nativeApp != nil {
                     let candidates = name.hasPrefix("@rpath/")
                         ? runtimePaths.map { $0.appendingPathComponent(String(name.dropFirst("@rpath/".count))) }
-                        : runtimeURL(name, importer: current.library.output).map { [$0] } ?? []
+                        : runtimeURLs(name, importer: current.library.output)
                     for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
                         if try nativePath(candidate) != nil, var resolved = try library(at: candidate) {
                             // An embedded copy keeps its loader paths, but the original
@@ -312,7 +321,7 @@ enum NativePreviewStaging {
                         let paths = searchPaths.filter { $0.framework == relative.contains(".framework/") }.map(\.url)
                         candidates = (runtimePaths + paths).map { $0.appendingPathComponent(relative) }
                     } else {
-                        candidates = runtimeURL(name, importer: current.library.output).map { [$0] } ?? []
+                        candidates = runtimeURLs(name, importer: current.library.output)
                     }
                     // Prebuilt inputs have no native target record; their real load commands and linker paths locate them.
                     for candidate in candidates {
