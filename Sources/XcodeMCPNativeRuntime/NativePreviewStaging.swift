@@ -529,13 +529,15 @@ enum NativePreviewStaging {
         let input = directory.appendingPathComponent(try NativePreviewBinary.isStaticArchive(at: output)
             ? "PreviewSource.a" : output.lastPathComponent)
         try copyReplacingItem(output, to: input)
-        let command = try hostedStaticProductCommand(source: source, host: host, product: input, image: image,
-            installName: installName)
-        try await process.runCompiler(command, responseFile: directory.appendingPathComponent("HostLink.rsp"),
-            directory: host.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) })
-        _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", image.path])
-        let inputs = try host.linkedInputs(in: command)
-        return LinkedPreviewImage(url: image, searchPaths: inputs.searchPaths, linkInputs: inputs.files)
+        return try await withLinkFiles(in: directory) { auxiliary in
+            let command = try hostedStaticProductCommand(source: source, host: host, product: input, image: image,
+                directory: auxiliary.appendingPathComponent("PreviewLink", isDirectory: true), installName: installName)
+            try await process.runCompiler(command, responseFile: auxiliary.appendingPathComponent("HostLink.rsp"),
+                directory: host.linkerDirectory)
+            _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", image.path])
+            let inputs = try host.linkedInputs(in: command)
+            return LinkedPreviewImage(url: image, searchPaths: inputs.searchPaths, linkInputs: inputs.files)
+        }
     }
 
     static func prepareNativeExtension(source: NativePreviewBuild.Target, host: NativePreviewBuild.Target,
@@ -583,9 +585,16 @@ enum NativePreviewStaging {
         return result
     }
 
+    static func withLinkFiles<Output>(in directory: URL, operation: @MainActor (URL) async throws -> Output) async throws -> Output {
+        // Clang splits -Wl,@path at every comma, even inside a quoted argument.
+        guard directory.path.contains(",") else { return try await operation(directory) }
+        let temporary = FileManager.default.temporaryDirectory
+        let parent = temporary.path.contains(",") ? URL(filePath: "/tmp", directoryHint: .isDirectory) : temporary
+        return try await NativePreviewTool.withStagedDirectory(in: parent, operation: operation)
+    }
+
     private static func hostedStaticProductCommand(source: NativePreviewBuild.Target, host: NativePreviewBuild.Target,
-                                                       product: URL, image: URL, installName: String?) throws -> [String] {
-        let directory = product.deletingLastPathComponent().appendingPathComponent("PreviewLink", isDirectory: true)
+                                                   product: URL, image: URL, directory: URL, installName: String?) throws -> [String] {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let inputs = try host.linkedInputs()
         let mergesArchives = try NativePreviewBinary.isStaticArchive(at: product)
@@ -602,7 +611,7 @@ enum NativePreviewStaging {
                 return owned.contains(file.resolvingSymlinksInPath())
             }
         }
-        var result = try stagedLinkCommand(host, arguments: inputs.arguments, output: image, directory: directory,
+        var result = try stagedLinkCommand(host, arguments: inputs.driverArguments, output: image, directory: directory,
             installName: installName, excludingLibrary: ownsLibrary) { owns($0) ? nil : $0 }
         let sourceFlags = try source.linkedInputs().arguments.map(\.value)
         for path in source.searchPaths(in: sourceFlags) + source.compilerSearchPaths {
@@ -622,9 +631,17 @@ enum NativePreviewStaging {
         guard let executable = original.first?.value else {
             throw NativeRuntimeError.unsupportedContract("The target has no link command")
         }
+        var scoped: [String] = []
         func encode(_ argument: NativePreviewBuild.Target.LinkArgument, replacing value: String? = nil) -> [String] {
             let value = value ?? argument.value
-            return argument.forwardingOption.map { [$0, value] } ?? [value]
+            switch argument.destination {
+            case .driver, .compiler: return [value]
+            case .clang: return ["-Xclang-linker", value]
+            case .linker: return ["-Xlinker", value]
+            case .architectureLinker:
+                scoped.append(value)
+                return []
+            }
         }
         let arguments = Array(original.dropFirst())
         var result = [executable]
@@ -632,7 +649,10 @@ enum NativePreviewStaging {
         while index < arguments.count {
             let argument = arguments[index]
             let next = arguments.indices.contains(index + 1) ? arguments[index + 1] : nil
-            if NativePreviewBuild.Target.linkOutputOptions.contains(argument.value), let next {
+            if argument.destination == .compiler {
+                result.append(argument.value)
+                index += 1
+            } else if NativePreviewBuild.Target.linkOutputOptions.contains(argument.value), let next {
                 let value = argument.value == "-o" ? output.path : argument.value == "-install_name" ? installName ?? next.value
                     : directory.appendingPathComponent(URL(filePath: next.value).lastPathComponent).path
                 result += encode(argument) + encode(next, replacing: value)
@@ -657,6 +677,15 @@ enum NativePreviewStaging {
                 if let value = transformFile(argument.value) { result += encode(argument, replacing: value) }
                 index += 1
             }
+        }
+        if !scoped.isEmpty {
+            // Swift puts regular -Xlinker arguments after its object inputs.
+            // Keep Clang's selector and protect commas in rewritten paths.
+            let response = directory.appendingPathComponent("ArchitectureLink.rsp")
+            try NativePreviewBuildInputs.writeResponseArguments(scoped, to: response, syntax: .llvmGNU)
+            let flags = ["-Xarch_" + target.architecture, "-Wl,@" + response.path]
+            let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver(result) == .swiftDriver
+            result += swift ? flags.flatMap { ["-Xclang-linker", $0] } : flags
         }
         return result
     }

@@ -487,26 +487,28 @@ struct NativeCodeSnippet: Decodable {
     private func partialLink(_ target: NativePreviewBuild.Target, replacing replacement: Replacement? = nil,
                              directory: URL, sdk: String, process: NativePreviewProcess) async throws -> (object: URL, trace: String) {
         let file = directory.appendingPathComponent("Partial.o")
-        var inserted = false
-        let command = try NativePreviewStaging.stagedLinkCommand(target, arguments: target.linkedInputs().arguments,
-            output: file, directory: directory) { path in
-            guard let replacement, let original = target.url(for: path), replacement.originals.contains(original.resolvingSymlinksInPath()) else {
-                return path
-            }
-            guard !inserted else { return nil }
-            inserted = true
-            return replacement.object.path
-        }
-        if replacement != nil, !inserted {
-            throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
-        }
         // Once the linker has folded an archive member into Partial.o, the
         // final link no longer reports the archive that supplied that code.
         let trace = directory.appendingPathComponent("Partial.log")
-        let linker = URL(filePath: command[0]).lastPathComponent
-        let options = linker == "ld" ? ["-why_load"] : ["-Xlinker", "-why_load"]
-        try await process.runCompiler(command + options, responseFile: directory.appendingPathComponent("Partial.rsp"), sdk: sdk,
-            directory: target.linkerDirectory, errorLog: trace)
+        try await NativePreviewStaging.withLinkFiles(in: directory) { auxiliary in
+            var inserted = false
+            let command = try NativePreviewStaging.stagedLinkCommand(target, arguments: target.linkedInputs().driverArguments,
+                output: file, directory: auxiliary) { path in
+                guard let replacement, let original = target.url(for: path), replacement.originals.contains(original.resolvingSymlinksInPath()) else {
+                    return path
+                }
+                guard !inserted else { return nil }
+                inserted = true
+                return replacement.object.path
+            }
+            if replacement != nil, !inserted {
+                throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
+            }
+            let linker = URL(filePath: command[0]).lastPathComponent
+            let options = linker == "ld" ? ["-why_load"] : ["-Xlinker", "-why_load"]
+            try await process.runCompiler(command + options, responseFile: auxiliary.appendingPathComponent("Partial.rsp"), sdk: sdk,
+                directory: target.linkerDirectory, errorLog: trace)
+        }
         return (file, String(decoding: try Data(contentsOf: trace), as: UTF8.self))
     }
 
@@ -600,9 +602,9 @@ struct NativeCodeSnippet: Decodable {
         var missing: [(framework: Bool, name: String)] = []
         // -why_load spells paths physically (e.g. /private/var instead
         // of /var). Resolve both sides before looking up the product.
-        var pending = files
-        func recordLoads(_ log: String) {
+        func recordLoads(_ log: String) -> [URL] {
             let slice = "[\(source.architecture)]"
+            var archives: [URL] = []
             var queued: Set<URL> = []
             for line in log.split(whereSeparator: \.isNewline) {
                 if let match = line.firstMatch(of: #/auto-linked (library|framework) '(.+)': .+ not found/#) {
@@ -615,11 +617,12 @@ struct NativeCodeSnippet: Decodable {
                 if path.hasSuffix(slice) { path.removeLast(slice.count) }
                 let file = URL(filePath: String(path)).resolvingSymlinksInPath()
                 if loaded[file, default: []].insert(index).inserted, queued.insert(file).inserted {
-                    pending.append(file)
+                    archives.append(file)
                 }
             }
+            return archives
         }
-        recordLoads(diagnostic)
+        var pending = files + recordLoads(diagnostic)
         func activeInputs(of file: URL, inputs: [URL]) throws -> [URL] {
             guard let members = loaded[file] else { return inputs }
             let built = inputs.map { $0.resolvingSymlinksInPath() }.filter { products[$0] != nil }
@@ -650,6 +653,7 @@ struct NativeCodeSnippet: Decodable {
             // different member from that object's archive.
             if isProduct {
                 expanded[file] = loaded[file] ?? []
+                var traced: [URL] = []
                 if inputs.arguments.contains(where: { $0.value == "-r" }) {
                     // Explicitly loaded archives need no replay, even when
                     // Xcode has already discarded the other intermediates.
@@ -668,9 +672,12 @@ struct NativeCodeSnippet: Decodable {
                             needsTrace = true
                         }
                     }
-                    if needsTrace { recordLoads(try await partialTrace(target, file)) }
+                    if needsTrace { traced = recordLoads(try await partialTrace(target, file)) }
                 }
+                // A trace identifies the active members. Explicit inputs keep
+                // their own search order ahead of any autolinked archives.
                 pending += try activeInputs(of: file, inputs: inputs.files)
+                pending += traced
             }
             guard collected.insert(index).inserted else { return }
             targets.append(target)
@@ -785,15 +792,15 @@ struct NativeCodeSnippet: Decodable {
                 driverArguments += ["-Xclang-linker", "-fobjc-link-runtime"]
             }
             for (index, flag) in flags.enumerated() {
-                if index > 0, ["-Xcc", "-Xfrontend", "-Xllvm"].contains(flags[index - 1]) { continue }
                 // OTHER_LDFLAGS can select a runtime independently of the
                 // scheme. Preserve driver options in order, including opt-outs.
-                if inputs.arguments[index].forwardingOption != "-Xlinker",
+                let destination = inputs.arguments[index].destination
+                if destination == .driver || destination == .clang,
                    flag.hasPrefix("-fsanitize=") || flag.hasPrefix("-fno-sanitize=")
                     || ["-fsanitize-link-runtime", "-fno-sanitize-link-runtime", "-fsanitize-minimal-runtime",
                         "-fno-sanitize-minimal-runtime", "-shared-libsan", "-static-libsan"].contains(flag) {
                     driverArguments += ["-Xclang-linker", flag]
-                } else if inputs.arguments[index].forwardingOption == nil, flag.hasPrefix("-sanitize=") {
+                } else if destination == .driver, flag.hasPrefix("-sanitize=") {
                     driverArguments += ["-Xclang-linker", "-f" + flag.dropFirst()]
                 } else if ["-ObjC", "-all_load", "-noall_load", "-dead_strip", "-dead_strip_dylibs",
                     "-search_dylibs_first", "-search_paths_first", "-export_dynamic", "-no_exported_symbols"].contains(flag) {

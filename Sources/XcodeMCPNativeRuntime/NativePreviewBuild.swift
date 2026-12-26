@@ -147,9 +147,17 @@ final class NativePreviewBuild {
             return try String(contentsOf: file, encoding: .utf8).split(whereSeparator: \.isNewline).map { prefix + $0 }
         }
 
-        func linkedInputs(in rawCommand: [String]? = nil) throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)],
-                                      items: [LinkInput], arguments: [LinkArgument]) {
-            let arguments = try linkArguments(in: rawCommand ?? linkCommandLine)
+        struct LinkInputs {
+            let files: [URL]
+            let searchPaths: [(framework: Bool, url: URL)]
+            let items: [LinkInput]
+            let arguments: [LinkArgument]
+            let driverArguments: [LinkArgument]
+        }
+
+        func linkedInputs(in rawCommand: [String]? = nil) throws -> LinkInputs {
+            let driverArguments = try linkArguments(in: rawCommand ?? linkCommandLine)
+            let arguments = Self.linkerOrder(driverArguments)
             let command = arguments.map(\.value)
             var items: [LinkInput] = []
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
@@ -203,7 +211,7 @@ final class NativePreviewBuild {
             }
             var seen: Set<URL> = []
             let files = items.compactMap(\.file).filter { seen.insert($0.resolvingSymlinksInPath()).inserted }
-            return (files, searchPaths, items, arguments)
+            return LinkInputs(files: files, searchPaths: searchPaths, items: items, arguments: arguments, driverArguments: driverArguments)
         }
 
         func expandedCommand(_ command: [String], in directory: URL?) throws -> [String] {
@@ -236,7 +244,8 @@ final class NativePreviewBuild {
             return expanded
         }
 
-        typealias LinkArgument = (value: String, forwardingOption: String?)
+        enum LinkDestination { case driver, compiler, clang, linker, architectureLinker }
+        typealias LinkArgument = (value: String, destination: LinkDestination)
 
         private func linkArguments(in raw: [String]) throws -> [LinkArgument] {
             let command = try expandedCommand(raw, in: linkerDirectory)
@@ -248,6 +257,12 @@ final class NativePreviewBuild {
             while index < command.count {
                 var argument = command[index]
                 index += 1
+                if swift, ["-Xcc", "-Xfrontend", "-Xllvm"].contains(argument), index < command.count {
+                    result.append((argument, .compiler))
+                    result.append((command[index], .compiler))
+                    index += 1
+                    continue
+                }
                 let forwardedToClang = argument == "-Xclang-linker" && index < command.count
                 if forwardedToClang {
                     argument = command[index]
@@ -256,11 +271,13 @@ final class NativePreviewBuild {
                 // Swift groups Clang options separately from its own arguments
                 // and those forwarded to ld. A selector applies to a single
                 // Clang argument, before expanding -Wl into linker arguments.
+                var architectureSpecific = false
                 if forwardedToClang || !swift {
                     if skipClangOperand { skipClangOperand = false; continue }
                     if let selected = selectedArchitecture {
                         selectedArchitecture = nil
                         guard selected == architecture || selected == "host" else { continue }
+                        architectureSpecific = true
                     } else if argument.hasPrefix("-Xarch_") {
                         selectedArchitecture = String(argument.dropFirst("-Xarch_".count))
                         continue
@@ -279,21 +296,56 @@ final class NativePreviewBuild {
                     if argument == "-Xlinker", index + 1 < command.count, command[index] == "-Xclang-linker" {
                         index += 1
                     } else if !argument.hasPrefix("-Wl,") {
-                        result.append((argument, "-Xclang-linker"))
+                        result.append((argument, .clang))
                         continue
                     }
                 }
                 if argument == "-Xlinker", index < command.count {
-                    result.append((command[index], "-Xlinker"))
+                    result.append((command[index], .linker))
                     index += 1
                 } else if argument.hasPrefix("-Wl,") {
                     let forwarded = argument.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-                    result += try expand(forwarded, syntax: .llvmGNU, in: linkerDirectory).map { ($0, "-Xlinker") }
+                    let values = try expand(forwarded, syntax: .llvmGNU, in: linkerDirectory)
+                    result += values.map { ($0, architectureSpecific ? .architectureLinker : .linker) }
                 } else {
-                    result.append((argument, nil))
+                    result.append((argument, .driver))
                 }
             }
             return result
+        }
+
+        // Keep the driver command intact for replay. When we construct a link
+        // directly, Darwin Clang sends -force_load and -L before -Xarch inputs.
+        // Explicit -Xlinker operands stay in the ordinary input sequence.
+        private static func linkerOrder(_ command: [LinkArgument]) -> [LinkArgument] {
+            guard let driver = command.first,
+                  !["ld", "ld-classic", "libtool"].contains(URL(filePath: driver.value).lastPathComponent) else { return command }
+            var forced: [LinkArgument] = []
+            var paths: [LinkArgument] = []
+            var scoped: [LinkArgument] = []
+            var remaining: [LinkArgument] = []
+            var operands: [LinkDestination: String] = [:]
+            for argument in command.dropFirst() {
+                switch argument.destination {
+                case .compiler: continue
+                case .architectureLinker: scoped.append(argument)
+                case .linker: remaining.append(argument)
+                case .driver, .clang:
+                    if let option = operands.removeValue(forKey: argument.destination) {
+                        if option == "-force_load" { forced.append(argument) }
+                        else { paths.append(argument) }
+                    } else if argument.value == "-force_load" {
+                        forced.append(argument)
+                        operands[argument.destination] = argument.value
+                    } else if argument.value.hasPrefix("-L") {
+                        paths.append(argument)
+                        if argument.value == "-L" { operands[argument.destination] = argument.value }
+                    } else {
+                        remaining.append(argument)
+                    }
+                }
+            }
+            return [driver] + forced + paths + scoped + remaining
         }
 
         var compilerSearchPaths: [(argument: String, url: URL)] {

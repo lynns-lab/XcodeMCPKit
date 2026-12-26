@@ -539,6 +539,16 @@ struct NativePreviewToolTests {
         #expect(selected.source.moduleName == package.moduleName)
     }
 
+    @Test func forcedArchiveInputsFollowDarwinClangLinkOrder() throws {
+        let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.o", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64",
+            linkCommandLine: ["clang", "Main.o", "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
+                "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a", "-o", "Host.o"],
+            linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false)
+        let inputs = try target.linkedInputs()
+        #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a"])
+    }
+
     @Test(arguments: [false, true])
     func stagedAppCleanupPreservesArtifacts(fails: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -745,7 +755,7 @@ struct NativePreviewToolTests {
         try FileManager.default.copyItem(at: mergedArchive, to: root.appendingPathComponent("libSupport.a"))
         var appCommand = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk, "-dynamiclib", "-fobjc-link-runtime",
             "-filelist", forceLoad ? fileList.path + "," + root.path : fileList.path,
-            "-F", root.path, "-L", root.path, "-L", support.deletingLastPathComponent().path, "-Wl,-search_dylibs_first",
+            "-F", root.path, "-L", root.path, "-L", support.deletingLastPathComponent().path, "-Xarch_arm64", "-Wl,-search_dylibs_first",
             "-lSupport", "-lz", "-L" + swiftLibraries.path, "-L/usr/lib/swift", "-framework", "Foundation",
             "-Xlinker", "-load_hidden", "-Xlinker", categoryArchive.path,
             "-lRuntimeOnly", "-Wl,-force-lRuntimeOnly", "-Xlinker", "-alias", "-Xlinker", "_main",
@@ -858,7 +868,9 @@ struct NativePreviewToolTests {
             [appImage.path, forceLoad ? "1" : "0", "baseline"],
             environment: ["DYLD_LIBRARY_PATH": support.deletingLastPathComponent().path])
         #expect(baseline == "dev.lynnswap.StaticHost\nhost resource\n\(appURL.resolvingSymlinksInPath().path)\n")
-        let staged = root.appendingPathComponent("Preview.app")
+        let output = root.appendingPathComponent("Preview, Staging")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+        let staged = output.appendingPathComponent("Preview.app")
         let products = try NativePreviewStaging.prepareApp(product: appURL, helper: helper, app: staged, platform: .macOS,
             staticProduct: true)
         let linked = try await NativePreviewStaging.linkStaticProduct(hosted.source, host: hosted.host, in: staged, products: products, platform: .macOS, process: process)
@@ -1367,11 +1379,13 @@ struct NativePreviewToolTests {
             dependencyCommand += ["-Xlinker", "-filelist", "-Xlinker", dependencyInputs.path,
                 "-Xclang-linker", "-Wl,-map," + dependencyMap.path,
                 "-Xclang-linker", "-Xlinker", "-Xclang-linker", "-dependency_info",
-                "-Xclang-linker", "-Xlinker", "-Xclang-linker", dependencyInfo.path]
+                "-Xclang-linker", "-Xlinker", "-Xclang-linker", dependencyInfo.path,
+                competing.path, "-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl," + archive.path,
+                "-Xcc", "-L" + root.path]
         } else {
-            dependencyCommand += objects.map(\.file.path)
+            dependencyCommand += objects.map(\.file.path) + [archive.path]
         }
-        dependencyCommand += [archive.path, "-o", dependencyOutput.path]
+        dependencyCommand += ["-o", dependencyOutput.path]
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + dependencyCommand)
         let dependency = NativePreviewBuild.Target(moduleName: "Dependency", buildableName: dependencyOutput.lastPathComponent,
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: dependencyCommand,
@@ -1444,7 +1458,8 @@ struct NativePreviewToolTests {
             // A Clang-instrumented library can leave the sanitizer runtime to
             // the app's explicit driver flags instead of Xcode's scheme settings.
             var explicitHost = host
-            explicitHost.linkCommandLine += ["-fsanitize=address", "-u", "_linked_value"]
+            explicitHost.linkCommandLine += ["-fsanitize=address", "-u", "_linked_value", "-L", vendor.path,
+                "-Xarch_arm64", "-Wl,-L," + fallback.path]
             var instrumented = linkedTarget
             instrumented.enableAddressSanitizer = false
             var implicit = host
@@ -1511,6 +1526,17 @@ struct NativePreviewToolTests {
             withoutIntermediate.linkCommandLine = retainedCommand
             var usingRetained = host
             usingRetained.linkCommandLine = command.map { $0 == linked.path ? retained.path : $0 }
+            let joined = root.appendingPathComponent("Joined.o")
+            var combined = prelinked
+            combined.linkCommandLine = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-r", "-nostdlib",
+                "-u", "_linked_value", sourceOutput.path, linked.path, "-o", joined.path]
+            _ = try await process.run(compiler, Array(combined.linkCommandLine.dropFirst()))
+            var first = source
+            first.linkCommandLine += ["-L", vendor.path]
+            var second = linkedTarget
+            second.linkCommandLine = ["libtool", "-static", "-L", fallback.path, linkedObject.path, "-o", linked.path]
+            var usingJoined = host
+            usingJoined.linkCommandLine = command.filter { $0 != linked.path }.map { $0 == sourceOutput.path ? joined.path : $0 }
             let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, dependencyInfo, hostOutput, existing, existingMap,
                                   existingDiagnostics, existingDatabase, statistics, retained]
             let originals = try protectedFiles.map { try Data(contentsOf: $0) }
@@ -1533,6 +1559,8 @@ struct NativePreviewToolTests {
                 (NativePreviewStaging.Selection(source: standalone, host: standalone, dependencyTargets: [prelinked, withoutList]),
                     "print(readSource())", "11"),
                 (NativePreviewStaging.Selection(source: usingRetained, host: usingRetained, dependencyTargets: [withoutIntermediate, linkedTarget]),
+                    "print(readSource())", "11"),
+                (NativePreviewStaging.Selection(source: usingJoined, host: usingJoined, dependencyTargets: [combined, first, second]),
                     "print(readSource())", "11"),
                 (NativePreviewStaging.Selection(source: host, host: host), "print(readSource())", "11"),
             ] {
