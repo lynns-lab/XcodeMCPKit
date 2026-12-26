@@ -122,23 +122,34 @@ struct GUIXcodeSessionFactory: MCPProcessSessionFactory {
     let configuration: NativeHostRuntime.Configuration
     let environment: [String: String]
 
+    var pinnedProcessID: pid_t? { environment["MCP_XCODE_PID"].flatMap(pid_t.init) }
+    static let updatePin = "set MCP_XCODE_PID to the new Xcode PID or unset it, then restart the server."
+
     // mcpbridge can keep its stdio session alive after Xcode rejects or
     // drops the connection. It reports this through either MCP error shape.
-    static func explainDisconnect(in response: inout [String: Any]) -> Bool {
+    static func explainConnectionFailure(in response: inout [String: Any], pinned: Bool) -> Bool {
         func guidance(_ message: String) -> String? {
             let lost = #/The connection to the Xcode tool service \(pid [0-9]+\) was lost\./#
-            let pinned = #/(The Xcode this bridge is pinned to \(pid [0-9]+\) is no longer reachable\.) Restart this MCP connection\./#
+            let unreachable = #/(The Xcode this bridge is pinned to \(pid [0-9]+\) is no longer reachable\.) Restart this MCP connection\./#
             let reason: String
             if message.wholeMatch(of: lost) != nil { reason = message }
-            else if let match = message.wholeMatch(of: pinned) { reason = String(match.1) }
+            else if let match = message.wholeMatch(of: unreachable) { reason = String(match.1) }
             else { return nil }
-            return reason + " Open the workspace in Xcode, bring its window to the front and call XcodeListWindows to reconnect."
+            let pin = pinned ? " If Xcode has restarted, " + updatePin : ""
+            return reason + pin + " Open the workspace in Xcode, bring its window to the front and call XcodeListWindows to reconnect."
                 + " Check whether the previous operation completed before repeating it."
         }
         let prefix = "Listing tools from the Xcode tool service failed: "
         if var error = response["error"] as? [String: Any], error["code"] as? Int == -32603,
-           let message = error["message"] as? String, message.hasPrefix(prefix),
-           let advice = guidance(String(message.dropFirst(prefix.count))) {
+           let message = error["message"] as? String, message.hasPrefix(prefix) {
+            let reason = String(message.dropFirst(prefix.count))
+            if reason == "Session not initialized" {
+                // The same bridge can answer the next catalog request.
+                error["message"] = message + ". Call XcodeListWindows again when Xcode is ready."
+                response["error"] = error
+                return false
+            }
+            guard let advice = guidance(reason) else { return false }
             error["message"] = prefix + advice
             response["error"] = error
             return true

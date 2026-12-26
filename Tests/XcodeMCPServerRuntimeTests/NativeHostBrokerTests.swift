@@ -59,7 +59,8 @@ struct NativeHostBrokerTests {
         #expect(fixture.factory.transports.withLockedValue { $0.isEmpty })
     }
 
-    @Test func rejectedGUICatalogCanBeRequestedAgainInTheSameSession() async throws {
+    @Test(arguments: [false, true])
+    func rejectedGUICatalogCanBeRequestedAgainInTheSameSession(disconnected: Bool) async throws {
         let fixture = try BrokerFixture()
         let session = try await fixture.initialize("gui-reconnect")
         let workspace = try await fixture.open(session)
@@ -72,20 +73,40 @@ struct NativeHostBrokerTests {
         try await fixture.guiFactory.created.wait(description: "bridge started")
         let first = try #require(fixture.guiFactory.transports.withLockedValue { $0.first })
         try await first.initializationStarted.wait(description: "bridge initialization held")
-        first.catalogFailure.withLockedValue {
-            $0 = "Listing tools from the Xcode tool service failed: The connection to the Xcode tool service (pid 42) was lost."
-        }
+        let reason = disconnected ? "The connection to the Xcode tool service (pid 42) was lost." : "Session not initialized"
+        first.catalogFailure.withLockedValue { $0 = "Listing tools from the Xcode tool service failed: " + reason }
         fixture.guiFactory.holdsInitialization.withLockedValue { $0 = false }
         try first.releaseInitialization()
         let error = try #require(try await request.value.jsonRPCError)
         #expect(error.code == -32603)
-        #expect(error.message.contains("pid 42"))
+        #expect(error.message.contains(reason))
         #expect(error.message.contains("XcodeListWindows"))
         #expect(first.calls.withLockedValue { $0.isEmpty })
         #expect(fixture.guiFactory.transports.withLockedValue { $0.count } == 1)
+        first.catalogFailure.withLockedValue { $0 = nil }
         _ = try await fixture.toolResult(session, name: "XcodeListWindows")
-        #expect(fixture.guiFactory.transports.withLockedValue { $0.count } == 2)
+        #expect(fixture.guiFactory.transports.withLockedValue { $0.count } == (disconnected ? 2 : 1))
         #expect(try await fixture.workspaces(session).map { $0["workspaceIdentifier"] } == [workspace])
+    }
+
+    @Test func anExitedExplicitXcodePIDRequiresUpdatingTheServerEnvironment() async throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try process.run()
+        process.waitUntilExit()
+        let pid = String(process.processIdentifier)
+        let bridge = GUIXcodeSessionFactory(configuration: .init(maxBodyBytes: 1024),
+            environment: ["MCP_XCODE_PID": pid])
+        let fixture = try BrokerFixture(guiSessionFactory: bridge)
+        let session = try await fixture.initialize("gui-exited")
+        let reply = try await fixture.reply(session, method: "tools/call", parameters: .object([
+            "name": .string("XcodeListWindows"), "arguments": .object([:]),
+        ]))
+        let error = try #require(reply.jsonRPCError)
+        #expect(error.code == -32001)
+        #expect(error.message.contains("MCP_XCODE_PID"))
+        #expect(error.message.contains(pid))
+        #expect(fixture.factory.transports.withLockedValue { $0.isEmpty })
     }
 
     @Test func aLostGUIToolConnectionDoesNotReplayMessagesOrRetireTheHeadlessHost() async throws {
@@ -1259,7 +1280,7 @@ private final class BrokerFixture: Sendable {
     let defaultInstallation = XcodeHostInstallation(developerDirectory: URL(fileURLWithPath: "/Fixture/Default.app"))
 
     init(clock: ClockClient = .liveValue, requestTimeout: Duration? = .seconds(5), holdsInitialization: Bool = false,
-         prewarmToolsList: Bool = false,
+         prewarmToolsList: Bool = false, guiSessionFactory: (any MCPProcessSessionFactory)? = nil,
          logger: Logger = ServerLogging.make("broker")) throws {
         let factory = factory
         factory.holdsInitialization.withLockedValue { $0 = holdsInitialization }
@@ -1270,7 +1291,8 @@ private final class BrokerFixture: Sendable {
         var configuration = makeConfig(requestTimeout: requestTimeout)
         configuration.prewarmToolsList = prewarmToolsList
         broker = try NativeHostBroker(configuration: configuration, inventory: inventory, clock: clock,
-                                      logger: logger, guiSessionFactory: BrokerHostProcesses(owner: guiFactory), sessionFactory: factory.make)
+                                      logger: logger, guiSessionFactory: guiSessionFactory ?? BrokerHostProcesses(owner: guiFactory),
+                                      sessionFactory: factory.make)
         let broker = broker
         #expect(registerAsyncTestCleanup(description: "broker shutdown") { await broker.shutdown() })
     }

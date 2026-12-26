@@ -86,7 +86,7 @@ actor NativeHostConnection {
     private let handshakeTimeout: Duration?
     private let catalogTimeout: Duration?
     private let prewarmsCatalog: Bool
-    private let isGUIBridge: Bool
+    private let retireOnResponse: (@Sendable (inout [String: Any]) -> Bool)?
     private let clock: ClockClient
     private let logger: Logger
     private let stderrLimiter = HostStderrLogLimiter()
@@ -111,14 +111,15 @@ actor NativeHostConnection {
     private var endings: [UInt64: Task<Void, Never>] = [:]
 
     init(factory: any MCPProcessSessionFactory, handshake: JSONValue, handshakeTimeout: Duration?,
-         catalogTimeout: Duration?, prewarmsCatalog: Bool, isGUIBridge: Bool = false, clock: ClockClient, logger: Logger,
+         catalogTimeout: Duration?, prewarmsCatalog: Bool, clock: ClockClient, logger: Logger,
+         retireOnResponse: (@Sendable (inout [String: Any]) -> Bool)? = nil,
          onEvent: @escaping @Sendable (Event) -> Void) {
         self.factory = factory
         self.handshake = handshake
         self.handshakeTimeout = handshakeTimeout
         self.catalogTimeout = catalogTimeout
         self.prewarmsCatalog = prewarmsCatalog
-        self.isGUIBridge = isGUIBridge
+        self.retireOnResponse = retireOnResponse
         self.clock = clock
         self.logger = logger
         self.onEvent = onEvent
@@ -501,7 +502,7 @@ actor NativeHostConnection {
             }
         case .response(let id):
             var response = object
-            let disconnected = isGUIBridge && GUIXcodeSessionFactory.explainDisconnect(in: &response)
+            let disconnected = retireOnResponse?(&response) == true
             if case .number(.int(let key)) = id.value,
                let entry = pending[key], entry.generation == process.generation {
                 response["id"] = entry.originalID.foundationObject
