@@ -341,14 +341,16 @@ struct NativeCodeSnippet: Decodable {
         }
         guard !locations.isEmpty else { throw NativeRuntimeError.invocation(diagnostic) }
         let items = try await sourceItems(bytes, compiler: compiler, directory: directory, process: process)
+        // A hashbang is valid only in script mode. Keep source offsets intact.
+        let hasHashbang = bytes.starts(with: "#!".utf8)
+        if hasHashbang { bytes.replaceSubrange(0..<2, with: "//".utf8) }
         // Isolating a binding can expose another initializer that reads it.
-        // Each compile must isolate at least one previously unannotated binding.
         let annotation = "@_Concurrency.MainActor ".utf8
         let globals = items.filter { item in
             item.kind == "binding" && !bytes[item.start...].starts(with: annotation)
                 && locations.contains(where: { item.start <= $0 && $0 < item.end })
         }
-        guard !globals.isEmpty else { throw NativeRuntimeError.invocation(diagnostic) }
+        guard hasHashbang || !globals.isEmpty else { throw NativeRuntimeError.invocation(diagnostic) }
         for item in globals.reversed() { bytes.insert(contentsOf: annotation, at: item.start) }
         let copy = directory.appendingPathComponent("Script.swift")
         try bytes.write(to: copy)
@@ -474,6 +476,14 @@ struct NativeCodeSnippet: Decodable {
                     arguments += ["-Xlinker", flag]
                 } else if flag == "-u", flags.indices.contains(index + 1) {
                     arguments += ["-Xlinker", flag, "-Xlinker", flags[index + 1]]
+                } else if flag == "-alias", flags.indices.contains(index + 2) {
+                    // Xcode's debug dylib entry point belongs to the app launcher.
+                    if flags[index + 2] != "___debug_main_executable_dylib_entry_point" {
+                        arguments += ["-Xlinker", flag, "-Xlinker", flags[index + 1], "-Xlinker", flags[index + 2]]
+                    }
+                } else if flag == "-alias_list", flags.indices.contains(index + 1),
+                          let aliases = owner.url(for: flags[index + 1]) {
+                    arguments += ["-Xlinker", flag, "-Xlinker", aliases.path]
                 } else if flag == "-rpath", flags.indices.contains(index + 1) {
                     let path = paths.physical(flags[index + 1])
                     addRunPath(path)

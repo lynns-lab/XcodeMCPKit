@@ -315,13 +315,17 @@ final class NativePreviewBuild {
         var target = record.target
         target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: build.operation,
             workspace: workspace, source: source, image: image)
-        if let output = target.outputURL, try NativePreviewBinary.isStaticLibrary(at: output) {
+        // Apps carry their package resources inside the bundle. Executables and
+        // libraries can instead have resource products alongside the linked image.
+        if let output = target.outputURL, NativePreviewStaging.productBundle(containing: output) == nil {
             let graph = try await dependencies(for: record, records: records, buildables: build.buildables, image: image,
                 priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination, forSnippet: true)
-            target.dependencies = graph.linkDependencies
             target.resourceURLs = graph.resources
-            let selection = try NativePreviewStaging.selectTarget(records.map(\.target), source: source, platform: platform)
-            return .init(source: target, host: selection.host)
+            if try NativePreviewBinary.isStaticLibrary(at: output) {
+                target.dependencies = graph.linkDependencies
+                let selection = try NativePreviewStaging.selectTarget(records.map(\.target), source: source, platform: platform)
+                return .init(source: target, host: selection.host)
+            }
         }
         return .init(source: target, host: target)
     }

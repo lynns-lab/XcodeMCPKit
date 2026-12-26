@@ -22,6 +22,8 @@ struct NativePreviewToolTests {
         struct Swift {}
         struct Darwin {}
         struct CoreFoundation {}
+        @_cdecl("sourceValue") func sourceValue() -> Int32 { Int32(App.addition) }
+        @_silgen_name("aliasedValue") func aliasValue() -> Int32
         @main struct App {
             static let addition: Increment = 2
             static func main() { print("app entry point") }
@@ -65,6 +67,7 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", support.path])
         if script {
             try """
+            #!/usr/bin/swift
             @MainActor func makeValue() -> Int { 2 }
             let initial = makeValue()
             var addition = initial
@@ -131,10 +134,11 @@ struct NativePreviewToolTests {
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
             -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
+            -alias _sourceValue _aliasedValue
             """.write(to: flags, atomically: true, encoding: .utf8)
             try #""-Wl,@Link Flags.rsp""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
             link.append("@Outer.rsp")
-            expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : App.addition"#
+            expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue())"#
         }
         let target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,

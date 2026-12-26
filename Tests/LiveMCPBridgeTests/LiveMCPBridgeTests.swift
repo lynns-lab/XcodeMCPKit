@@ -14,7 +14,14 @@ struct NativeHostLiveTests {
         let manifest = directory.appendingPathComponent("Package.swift")
         let dependencySource = directory.appendingPathComponent("Dependency/Sources/SlowDependency/Dependency.swift")
         try FileManager.default.createDirectory(at: dependencySource.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try "public let dependencyValue = 1".write(to: dependencySource, atomically: true, encoding: .utf8)
+        try """
+        import Foundation
+        public let dependencyValue = 1
+        public var marker: URL? { Bundle.module.url(forResource: "Dependency", withExtension: "txt") }
+        """.write(to: dependencySource, atomically: true, encoding: .utf8)
+        for (file, name) in [(source, "Probe.txt"), (dependencySource, "Dependency.txt")] {
+            try Data(name.utf8).write(to: file.deletingLastPathComponent().appendingPathComponent(name))
+        }
         // Keep dependency resolution pending beyond the native registry's ten-second destination timer.
         try """
         // swift-tools-version: 6.3
@@ -23,18 +30,24 @@ struct NativeHostLiveTests {
         Thread.sleep(forTimeInterval: 12)
         let package = Package(name: "SlowDependency", products: [
             .library(name: "SlowDependency", targets: ["SlowDependency"])
-        ], targets: [.target(name: "SlowDependency")])
+        ], targets: [.target(name: "SlowDependency", resources: [.process("Dependency.txt")])])
         """.write(to: directory.appendingPathComponent("Dependency/Package.swift"), atomically: true, encoding: .utf8)
         try """
         // swift-tools-version: 6.3
         import PackageDescription
         let package = Package(name: "PackageWorkspaceProbe", products: [
-            .library(name: "PackageWorkspaceProbe", targets: ["PackageWorkspaceProbe"])
+            .executable(name: "PackageWorkspaceProbe", targets: ["PackageWorkspaceProbe"])
         ], dependencies: [.package(path: "Dependency")], targets: [
-            .target(name: "PackageWorkspaceProbe", dependencies: [.product(name: "SlowDependency", package: "Dependency")])
+            .executableTarget(name: "PackageWorkspaceProbe", dependencies: [.product(name: "SlowDependency", package: "Dependency")],
+                resources: [.process("Probe.txt")])
         ])
         """.write(to: manifest, atomically: true, encoding: .utf8)
-        let contents = "import SlowDependency\nfileprivate let value = 41\n"
+        let contents = """
+        import Foundation
+        import SlowDependency
+        fileprivate let value = 41
+        @main struct Probe { static func main() { print("app entry point") } }
+        """
         try contents.write(to: source, atomically: true, encoding: .utf8)
 
         let client = try await XcodeMCP(configuration: .init(transport: .nativeHost(), requestTimeout: .seconds(120)))
@@ -63,10 +76,13 @@ struct NativeHostLiveTests {
             let path = try #require(error["detailsPath"]?.stringValue)
             #expect(try String(contentsOfFile: path, encoding: .utf8).contains("print(missingValue)"))
 
-            arguments["codeSnippet"] = "print(readLine() ?? String(value + dependencyValue))"
+            arguments["codeSnippet"] = """
+            let url = Bundle.module.url(forResource: "Probe", withExtension: "txt")
+            print(readLine() ?? String(value + dependencyValue), url?.lastPathComponent ?? "missing", marker?.lastPathComponent ?? "missing")
+            """
             let snippet = try await client.callTool("RunCodeSnippet", arguments: arguments)
             #expect(!snippet.isError)
-            #expect(snippet.structuredContent?["executionResults"] == .string("42\n"))
+            #expect(snippet.structuredContent?["executionResults"] == .string("42 Probe.txt Dependency.txt\n"), "\(snippet.text)")
             #expect(try String(contentsOf: source, encoding: .utf8) == contents)
             await client.close()
         } catch {
