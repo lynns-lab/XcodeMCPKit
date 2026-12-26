@@ -86,6 +86,7 @@ actor NativeHostConnection {
     private let handshakeTimeout: Duration?
     private let catalogTimeout: Duration?
     private let prewarmsCatalog: Bool
+    private let isGUIBridge: Bool
     private let clock: ClockClient
     private let logger: Logger
     private let stderrLimiter = HostStderrLogLimiter()
@@ -110,13 +111,14 @@ actor NativeHostConnection {
     private var endings: [UInt64: Task<Void, Never>] = [:]
 
     init(factory: any MCPProcessSessionFactory, handshake: JSONValue, handshakeTimeout: Duration?,
-         catalogTimeout: Duration?, prewarmsCatalog: Bool, clock: ClockClient, logger: Logger,
+         catalogTimeout: Duration?, prewarmsCatalog: Bool, isGUIBridge: Bool = false, clock: ClockClient, logger: Logger,
          onEvent: @escaping @Sendable (Event) -> Void) {
         self.factory = factory
         self.handshake = handshake
         self.handshakeTimeout = handshakeTimeout
         self.catalogTimeout = catalogTimeout
         self.prewarmsCatalog = prewarmsCatalog
+        self.isGUIBridge = isGUIBridge
         self.clock = clock
         self.logger = logger
         self.onEvent = onEvent
@@ -498,12 +500,17 @@ actor NativeHostConnection {
                 complete(key, with: .failure(NativeHostConnectionError.invalidResponse))
             }
         case .response(let id):
-            guard case .number(.int(let key)) = id.value,
-                  let entry = pending[key], entry.generation == process.generation else { return }
             var response = object
-            response["id"] = entry.originalID.foundationObject
-            do { complete(key, with: .success(try JSONRPC.Wire.data(from: response))) }
-            catch { complete(key, with: .failure(error)) }
+            let disconnected = isGUIBridge && GUIXcodeSessionFactory.explainDisconnect(in: &response)
+            if case .number(.int(let key)) = id.value,
+               let entry = pending[key], entry.generation == process.generation {
+                response["id"] = entry.originalID.foundationObject
+                do { complete(key, with: .success(try JSONRPC.Wire.data(from: response))) }
+                catch { complete(key, with: .failure(error)) }
+            }
+            // Even a late reply after cancellation can invalidate the bridge.
+            // The next request starts a new one without replaying this call.
+            if disconnected { await end(process, reason: "the GUI bridge lost its connection to Xcode") }
         case .notification("notifications/progress"):
             guard let parameters = object["params"] as? [String: Any],
                   let token = parameters["progressToken"] as? String,

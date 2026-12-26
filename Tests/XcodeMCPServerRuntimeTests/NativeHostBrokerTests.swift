@@ -28,6 +28,8 @@ struct NativeHostBrokerTests {
             "bundle_id": .string("com.example.app"), "platform": .string("iOS"), "count": .number(.int(100))]
         #expect(try await fixture.toolResult(session, name: "GetTopCrashIssues", arguments: arguments) == result)
         #expect(gui.calls.withLockedValue { $0.last?.arguments } == arguments)
+        _ = try await fixture.toolResult(session, name: "XcodeListWindows")
+        #expect(fixture.guiFactory.transports.withLockedValue { $0.count } == 1)
         #expect(fixture.factory.transports.withLockedValue { $0 }.allSatisfy {
             $0.calls.withLockedValue { $0.isEmpty }
         })
@@ -55,6 +57,74 @@ struct NativeHostBrokerTests {
         #expect(try await fixture.toolResult(session, name: "XcodeMessageSend", arguments: arguments) == result)
         #expect(gui.calls.withLockedValue { $0.last?.arguments } == arguments)
         #expect(fixture.factory.transports.withLockedValue { $0.isEmpty })
+    }
+
+    @Test func rejectedGUICatalogCanBeRequestedAgainInTheSameSession() async throws {
+        let fixture = try BrokerFixture()
+        let session = try await fixture.initialize("gui-reconnect")
+        let workspace = try await fixture.open(session)
+        fixture.guiFactory.holdsInitialization.withLockedValue { $0 = true }
+        let request = Task {
+            try await fixture.reply(session, method: "tools/call", parameters: .object([
+                "name": .string("XcodeListWindows"), "arguments": .object([:]),
+            ]))
+        }
+        try await fixture.guiFactory.created.wait(description: "bridge started")
+        let first = try #require(fixture.guiFactory.transports.withLockedValue { $0.first })
+        try await first.initializationStarted.wait(description: "bridge initialization held")
+        first.catalogFailure.withLockedValue {
+            $0 = "Listing tools from the Xcode tool service failed: The connection to the Xcode tool service (pid 42) was lost."
+        }
+        fixture.guiFactory.holdsInitialization.withLockedValue { $0 = false }
+        try first.releaseInitialization()
+        let error = try #require(try await request.value.jsonRPCError)
+        #expect(error.code == -32603)
+        #expect(error.message.contains("pid 42"))
+        #expect(error.message.contains("XcodeListWindows"))
+        #expect(first.calls.withLockedValue { $0.isEmpty })
+        #expect(fixture.guiFactory.transports.withLockedValue { $0.count } == 1)
+        _ = try await fixture.toolResult(session, name: "XcodeListWindows")
+        #expect(fixture.guiFactory.transports.withLockedValue { $0.count } == 2)
+        #expect(try await fixture.workspaces(session).map { $0["workspaceIdentifier"] } == [workspace])
+    }
+
+    @Test func aLostGUIToolConnectionDoesNotReplayMessagesOrRetireTheHeadlessHost() async throws {
+        let fixture = try BrokerFixture()
+        let session = try await fixture.initialize("lost-gui-tool")
+        let workspace = try await fixture.open(session)
+        _ = try await fixture.toolResult(session, name: "XcodeListWindows")
+        let first = try #require(fixture.guiFactory.transports.withLockedValue { $0.first })
+        let failure = JSONValue.object([
+            "isError": .bool(true), "_meta": .object(["native": .bool(true)]),
+            "content": .array([.object(["type": .string("text"), "text": .string(
+                "The Xcode this bridge is pinned to (pid 42) is no longer reachable. Restart this MCP connection.")])]),
+        ])
+        first.toolResults.withLockedValue { $0["XcodeMessageSend"] = failure }
+        let arguments: [String: JSONValue] = ["tabIdentifier": .string("gui-tab"), "message": .string("ping")]
+        let result = try await fixture.toolResult(session, name: "XcodeMessageSend", arguments: arguments)
+        guard case .object(let fields) = result, case .array(let content)? = fields["content"],
+              case .object(let item)? = content.first, case .string(let message)? = item["text"] else {
+            Issue.record("Missing GUI error")
+            return
+        }
+        #expect(fields["isError"] == .bool(true))
+        #expect(fields["_meta"] == .object(["native": .bool(true)]))
+        #expect(message.contains("XcodeListWindows"))
+        #expect(!message.contains("Restart this MCP connection"))
+        #expect(fixture.guiFactory.transports.withLockedValue { $0.count } == 1)
+        _ = try await fixture.toolResult(session, name: "XcodeListWindows")
+        let bridges = fixture.guiFactory.transports.withLockedValue { $0 }
+        #expect(bridges.count == 2)
+        #expect(bridges.flatMap { bridge in bridge.calls.withLockedValue { $0.map(\.name) } }
+            == ["XcodeListWindows", "XcodeMessageSend", "XcodeListWindows"])
+        let replacement = try #require(bridges.last)
+        let pong = try NativeHostBroker.toolResult(.object(["response": .object(["pong": .bool(true)])]))
+        replacement.toolResults.withLockedValue { $0["XcodeMessageSend"] = pong }
+        #expect(try await fixture.toolResult(session, name: "XcodeMessageSend", arguments: arguments) == pong)
+        let native = try #require(fixture.factory.transports.withLockedValue { $0.first })
+        native.toolResults.withLockedValue { $0["GetBuildLog"] = failure }
+        _ = try await fixture.toolResult(session, name: "GetBuildLog", arguments: ["workspaceIdentifier": workspace])
+        #expect(try await fixture.workspaces(session).map { $0["workspaceIdentifier"] } == [workspace])
     }
 
     @Test(arguments: ["XcodeOpenWorkspace", "XcodeNewProject"])
@@ -910,6 +980,7 @@ private final class BrokerTransport: MCPProcessSession, Sendable {
     let calls = NIOLockedValueBox<[Call]>([])
     let toolFailures = NIOLockedValueBox<Set<String>>([])
     let toolResults = NIOLockedValueBox<[String: JSONValue]>([:])
+    let catalogFailure = NIOLockedValueBox<String?>(nil)
     /// Tools whose replies wait for `releaseWait()`.
     let heldTools = NIOLockedValueBox<Set<String>>(["BuildProject"])
     let returnsProtocolError = NIOLockedValueBox(false)
@@ -974,6 +1045,10 @@ private final class BrokerTransport: MCPProcessSession, Sendable {
                 if held { return .accepted }
                 result = initializeResult
             case "tools/list":
+                if let failure = catalogFailure.withLockedValue({ $0 }) {
+                    continuation.yield(.message(try JSONRPC.Wire.errorResponseData(id: id, code: -32603, message: failure)))
+                    return .accepted
+                }
                 let scoped = ["GetBuildLog", "BuildProject", "XcodeCloseWorkspace", "RunProject", "GetConsoleOutput",
                               "DeviceInteractionInstallAndRun", "XcodeSwitchScheme"]
                 var tools = scoped.map { descriptor($0, properties: ["workspaceIdentifier": .object(["type": .string("string")])]) }

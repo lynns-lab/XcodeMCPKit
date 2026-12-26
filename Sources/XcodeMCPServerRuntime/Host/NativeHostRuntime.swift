@@ -122,6 +122,40 @@ struct GUIXcodeSessionFactory: MCPProcessSessionFactory {
     let configuration: NativeHostRuntime.Configuration
     let environment: [String: String]
 
+    // mcpbridge can keep its stdio session alive after Xcode rejects or
+    // drops the connection. It reports this through either MCP error shape.
+    static func explainDisconnect(in response: inout [String: Any]) -> Bool {
+        func guidance(_ message: String) -> String? {
+            let lost = #/The connection to the Xcode tool service \(pid [0-9]+\) was lost\./#
+            let pinned = #/(The Xcode this bridge is pinned to \(pid [0-9]+\) is no longer reachable\.) Restart this MCP connection\./#
+            let reason: String
+            if message.wholeMatch(of: lost) != nil { reason = message }
+            else if let match = message.wholeMatch(of: pinned) { reason = String(match.1) }
+            else { return nil }
+            return reason + " Open the workspace in Xcode, bring its window to the front and call XcodeListWindows to reconnect."
+                + " Check whether the previous operation completed before repeating it."
+        }
+        let prefix = "Listing tools from the Xcode tool service failed: "
+        if var error = response["error"] as? [String: Any], error["code"] as? Int == -32603,
+           let message = error["message"] as? String, message.hasPrefix(prefix),
+           let advice = guidance(String(message.dropFirst(prefix.count))) {
+            error["message"] = prefix + advice
+            response["error"] = error
+            return true
+        }
+        guard var result = response["result"] as? [String: Any], result["isError"] as? Bool == true,
+              var content = result["content"] as? [[String: Any]] else { return false }
+        for index in content.indices {
+            guard content[index]["type"] as? String == "text", let message = content[index]["text"] as? String,
+                  let advice = guidance(message) else { continue }
+            content[index]["text"] = advice
+            result["content"] = content
+            response["result"] = result
+            return true
+        }
+        return false
+    }
+
     func startSession() async throws -> any MCPProcessSession {
         guard let developerDirectory = configuration.developerDirectoryURL else {
             throw MCPRuntimeError.transportUnavailable("The GUI bridge requires an Xcode installation")

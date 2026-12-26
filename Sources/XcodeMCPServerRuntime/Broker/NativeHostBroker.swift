@@ -131,7 +131,7 @@ package final class NativeHostBroker: ServerRuntimeServing, Sendable {
             let connection = NativeHostConnection(factory: guiSessionFactory,
                 handshake: Self.initializeParams,
                 handshakeTimeout: handshakeTimeout, catalogTimeout: catalogTimeout,
-                prewarmsCatalog: false, clock: clock, logger: ServerLogging.make("mcpbridge"),
+                prewarmsCatalog: false, isGUIBridge: true, clock: clock, logger: ServerLogging.make("mcpbridge"),
                 onEvent: { [weak self] event in self?.receive(event, from: Self.guiHostIdentifier) })
             storage.guiConnection = connection
             return connection
