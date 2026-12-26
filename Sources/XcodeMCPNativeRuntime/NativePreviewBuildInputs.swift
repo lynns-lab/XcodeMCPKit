@@ -597,7 +597,7 @@ struct NativePreviewBuildInputs {
         }
     }
 
-    private static func responseArguments(_ data: Data, syntax: ResponseFileSyntax) throws -> [String] {
+    static func responseArguments(_ data: Data, syntax: ResponseFileSyntax) throws -> [String] {
         guard let text = String(data: data, encoding: .utf8), !text.utf8.contains(0) else {
             throw Unsupported.inputDescription
         }

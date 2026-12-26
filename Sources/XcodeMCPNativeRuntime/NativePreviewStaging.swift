@@ -387,7 +387,7 @@ enum NativePreviewStaging {
             let archive = try NativePreviewBinary.isStaticArchive(at: output)
             guard try archive || NativePreviewBinary.file(at: output)?.header.fileType == .object else { continue }
             let inputs = try target.linkedInputs()
-            result.searchPaths += target.searchPaths(in: target.compileCommandLine) + target.searchPaths(in: target.linkCommandLine)
+            result.searchPaths += target.searchPaths(in: target.compileCommandLine) + target.searchPaths(in: inputs.arguments.map(\.value))
             for input in inputs.files {
                 let path = input.resolvingSymlinksInPath()
                 if outputs.contains(path) {
@@ -559,7 +559,7 @@ enum NativePreviewStaging {
             let value = value ?? argument.value
             return argument.forwarded ? ["-Xlinker", value] : [value]
         }
-        let arguments = host.linkArguments(in: Array(host.linkCommandLine.dropFirst()))
+        let arguments = Array(inputs.arguments.dropFirst())
         var result = [executable]
         var index = 0
         while index < arguments.count {

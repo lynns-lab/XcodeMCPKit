@@ -13,7 +13,7 @@ struct NativePreviewToolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("App.swift")
         let original = "fileprivate let base = 40\n" + (script ? "" : """
-        import Foundation
+        private import Foundation
         struct Task {}
         struct Swift {}
         struct Darwin {}
@@ -53,9 +53,10 @@ struct NativePreviewToolTests {
             @MainActor func makeValue() -> Int { 2 }
             let initial = makeValue()
             var addition = initial
+            let derived = addition
             """.write(to: main, atomically: true, encoding: .utf8)
             try """
-            @MainActor func indirect() -> Int { addition }
+            @MainActor func indirect() -> Int { derived }
             func constant() -> Int { 2 }
             nonisolated func readConstant() -> Int { constant() }
             """.write(to: helper, atomically: true, encoding: .utf8)
@@ -107,8 +108,13 @@ struct NativePreviewToolTests {
             """.write(to: code, atomically: true, encoding: .utf8)
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", code.path, "-o", member.path])
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
-            inputs = ["-parse-as-library", "-sanitize=address"]
-            link += ["-Xlinker", "-force_load", "-Xlinker", archive.path, library.path, "-Wl,-rpath," + vendor.path]
+            inputs = ["-swift-version", "6", "-parse-as-library", "-sanitize=address"]
+            let flags = root.appendingPathComponent("Link Flags.rsp")
+            try """
+            -Xlinker -force_load -Xlinker "\(archive.path)" "\(library.path)" "-Wl,-rpath,\(vendor.path)"
+            """.write(to: flags, atomically: true, encoding: .utf8)
+            try #"@"Link Flags.rsp""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
+            link.append("@Outer.rsp")
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : App.addition"#
         }
         let target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",

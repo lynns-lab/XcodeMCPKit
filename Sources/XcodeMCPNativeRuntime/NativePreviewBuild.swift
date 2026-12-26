@@ -70,8 +70,9 @@ final class NativePreviewBuild {
         }
 
         func linkedInputs(in rawCommand: [String]? = nil) throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)],
-                                      libraries: [(framework: Bool, name: String, file: URL?)]) {
-            let command = linkArguments(in: rawCommand ?? linkCommandLine).map(\.value)
+                                      libraries: [(framework: Bool, name: String, file: URL?)], arguments: [(value: String, forwarded: Bool)]) {
+            let arguments = try linkArguments(in: rawCommand ?? linkCommandLine)
+            let command = arguments.map(\.value)
             var inputs = command.compactMap { url(for: $0) }
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
             var namedInputs: [(framework: Bool, name: String)] = []
@@ -99,10 +100,33 @@ final class NativePreviewBuild {
             }
             inputs += libraries.compactMap(\.file)
             var seen: Set<URL> = []
-            return (inputs.filter { seen.insert($0.resolvingSymlinksInPath()).inserted }, searchPaths, libraries)
+            return (inputs.filter { seen.insert($0.resolvingSymlinksInPath()).inserted }, searchPaths, libraries, arguments)
         }
 
-        func linkArguments(in command: [String]) -> [(value: String, forwarded: Bool)] {
+        private func linkArguments(in raw: [String]) throws -> [(value: String, forwarded: Bool)] {
+            let tool = raw.first.map { URL(filePath: $0).lastPathComponent }
+            let syntax: NativePreviewBuildInputs.ResponseFileSyntax = tool == "swiftc" || tool == "swift" ? .swiftDriver : .llvmGNU
+            func expand(_ arguments: [String], visiting: Set<URL> = []) throws -> [String] {
+                var expanded: [String] = []
+                for argument in arguments {
+                    // Install names such as @rpath/Foo are literal linker operands.
+                    guard argument.hasPrefix("@"), !argument.hasPrefix("@rpath/"),
+                          !argument.hasPrefix("@loader_path/"), !argument.hasPrefix("@executable_path/"),
+                          let file = url(for: String(argument.dropFirst())),
+                          FileManager.default.fileExists(atPath: file.path) else {
+                        expanded.append(argument)
+                        continue
+                    }
+                    let path = file.resolvingSymlinksInPath()
+                    guard !visiting.contains(path) else {
+                        throw NativeRuntimeError.invocation("Recursive linker response file: \(file.path)")
+                    }
+                    let nested = try NativePreviewBuildInputs.responseArguments(Data(contentsOf: file), syntax: syntax)
+                    expanded += try expand(nested, visiting: visiting.union([path]))
+                }
+                return expanded
+            }
+            let command = try expand(raw)
             var result: [(value: String, forwarded: Bool)] = []
             var index = 0
             while index < command.count {

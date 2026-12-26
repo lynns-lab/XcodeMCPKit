@@ -58,6 +58,9 @@ struct NativeCodeSnippet: Decodable {
         let kind: String
         let start: Int
         let end: Int
+        let module: String?
+        let access: String?
+        let keyword: Int?
     }
 
     // Use the selected toolchain's parser. Only file-scope items and #if branches
@@ -78,8 +81,17 @@ struct NativeCodeSnippet: Decodable {
                         if case .statements(let items) = clause.elements { classify(items) }
                     }
                 } else {
-                    spans.append(["kind": item.item.is(ImportDeclSyntax.self) ? "import" : item.item.is(VariableDeclSyntax.self) ? "binding" : "body",
-                                  "start": item.positionAfterSkippingLeadingTrivia.utf8Offset, "end": item.endPositionBeforeTrailingTrivia.utf8Offset])
+                    var span: [String: Any] = ["start": item.positionAfterSkippingLeadingTrivia.utf8Offset,
+                                               "end": item.endPositionBeforeTrailingTrivia.utf8Offset]
+                    if let decl = item.item.as(ImportDeclSyntax.self) {
+                        span["kind"] = "import"
+                        span["module"] = decl.path.first?.name.text
+                        span["access"] = decl.modifiers.first?.name.text
+                        span["keyword"] = decl.importKeyword.positionAfterSkippingLeadingTrivia.utf8Offset
+                    } else {
+                        span["kind"] = item.item.is(VariableDeclSyntax.self) ? "binding" : "body"
+                    }
+                    spans.append(span)
                 }
             }
         }
@@ -102,8 +114,11 @@ struct NativeCodeSnippet: Decodable {
         var imports = ""
         var body = codeSnippet
         if codeSnippet.contains("import") {
-            var statements = Data(codeSnippet.utf8)
-            let items = try await sourceItems(statements, compiler: compiler, directory: directory, process: process)
+            var statements = Data((original + "\n\n").utf8)
+            let offset = statements.count
+            statements.append(contentsOf: codeSnippet.utf8)
+            let source = try await sourceItems(statements, compiler: compiler, directory: directory, process: process)
+            let items = source.filter { $0.start >= offset }
             if items.contains(where: { $0.kind == "import" }) {
                 // Keep directives and newlines in both copies, including a conditional
                 // compilation block that mixes imports and executable statements.
@@ -114,8 +129,16 @@ struct NativeCodeSnippet: Decodable {
                         else { declarations[index] = 32 }
                     }
                 }
-                imports = String(decoding: declarations, as: UTF8.self)
-                body = String(decoding: statements, as: UTF8.self)
+                // Swift 6 diagnoses an implicit import if the file already imports
+                // the same module at a different access level, even for a single type.
+                for item in items.reversed() where item.access == nil {
+                    if let module = item.module, let keyword = item.keyword, (item.start..<item.end).contains(keyword),
+                       let access = source.first(where: { $0.start < offset && $0.module == module && $0.access != nil })?.access {
+                        declarations.insert(contentsOf: (access + " ").utf8, at: keyword)
+                    }
+                }
+                imports = String(decoding: declarations[offset...], as: UTF8.self)
+                body = String(decoding: statements[offset...], as: UTF8.self)
             }
         }
         return """
@@ -221,24 +244,29 @@ struct NativeCodeSnippet: Decodable {
             }
         }
         let workingDirectory = target.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) }
-        func compileFiles() async throws {
+        let arguments = directory.appendingPathComponent("Snippet.rsp")
+        let flags = command.dropFirst().map { argument in
+            "\"" + argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        try flags.joined(separator: "\n").write(to: arguments, atomically: true, encoding: .utf8)
+        let main = script.flatMap { _ in command.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" } }
+        var scriptInput = main == primaryPath ? replacement : script
+        while true {
             try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": roots]).write(to: mapping)
-            _ = try await process.run(command[0], Array(command.dropFirst()), directory: workingDirectory)
-        }
-        do {
-            try await compileFiles()
-        } catch NativeRuntimeError.invocation(let diagnostic) where script != nil {
-            guard let script,
-                  let index = command.firstIndex(where: { $0.hasSuffix("/main.swift") || $0 == "main.swift" }) else {
-                throw NativeRuntimeError.invocation(diagnostic)
+            do {
+                _ = try await process.run(command[0], ["@" + arguments.path], directory: workingDirectory)
+                return retained + [object]
+            } catch NativeRuntimeError.invocation(let diagnostic) {
+                guard let input = scriptInput, let main else {
+                    throw NativeRuntimeError.invocation(diagnostic)
+                }
+                let copy = try await isolatedScript(diagnostic, compiler: command[0],
+                    input: input, directory: directory, process: process)
+                scriptInput = copy
+                roots.removeAll { $0["name"] == main }
+                roots.append(["type": "file", "name": main, "external-contents": copy.path])
             }
-            let copy = try await isolatedScript(diagnostic, compiler: command[0],
-                input: command[index] == primaryPath ? replacement : script, directory: directory, process: process)
-            roots.removeAll { $0["name"] == command[index] }
-            roots.append(["type": "file", "name": command[index], "external-contents": copy.path])
-            try await compileFiles()
         }
-        return retained + [object]
     }
 
     // Only script globals have implicit main-actor isolation. Applying -default-isolation
@@ -255,11 +283,15 @@ struct NativeCodeSnippet: Decodable {
         }
         guard !locations.isEmpty else { throw NativeRuntimeError.invocation(diagnostic) }
         let items = try await sourceItems(bytes, compiler: compiler, directory: directory, process: process)
+        // Isolating a binding can expose another initializer that reads it.
+        // Each compile must isolate at least one previously unannotated binding.
+        let annotation = "@_Concurrency.MainActor ".utf8
         let globals = items.filter { item in
-            item.kind == "binding" && locations.contains(where: { item.start <= $0 && $0 < item.end })
+            item.kind == "binding" && !bytes[item.start...].starts(with: annotation)
+                && locations.contains(where: { item.start <= $0 && $0 < item.end })
         }
         guard !globals.isEmpty else { throw NativeRuntimeError.invocation(diagnostic) }
-        for item in globals.reversed() { bytes.insert(contentsOf: "@_Concurrency.MainActor ".utf8, at: item.start) }
+        for item in globals.reversed() { bytes.insert(contentsOf: annotation, at: item.start) }
         let copy = directory.appendingPathComponent("Script.swift")
         try bytes.write(to: copy)
         return copy
@@ -305,7 +337,9 @@ struct NativeCodeSnippet: Decodable {
             "-parse-as-library", "-module-name", entry, driver.path, "-lc++"]
         arguments += NativePreviewStaging.sanitizerArguments(for: [target] + target.dependencies)
         if compiler.contains("-profile-generate") { arguments.append("-profile-generate") }
-        arguments += objects.map(\.path)
+        let fileList = driver.deletingLastPathComponent().appendingPathComponent("Snippet.LinkFileList")
+        try objects.map(\.path).joined(separator: "\n").write(to: fileList, atomically: true, encoding: .utf8)
+        arguments += ["-Xlinker", "-filelist", "-Xlinker", fileList.path]
         let inputs = try target.linkedInputs()
         let dependencies = try NativePreviewStaging.staticLinkInputs(for: target.dependencies)
         var linked = dependencies.merged.union(target.objectFiles.map { $0.resolvingSymlinksInPath() })
@@ -314,7 +348,7 @@ struct NativeCodeSnippet: Decodable {
         func addRunPath(_ path: String) {
             if runPaths.insert(path).inserted { arguments += ["-Xlinker", "-rpath", "-Xlinker", path] }
         }
-        let flags = target.linkArguments(in: target.linkCommandLine).map(\.value)
+        let flags = inputs.arguments.map(\.value)
         for (index, flag) in flags.enumerated() {
             if ["-ObjC", "-all_load", "-noall_load"].contains(flag) {
                 arguments += ["-Xlinker", flag]

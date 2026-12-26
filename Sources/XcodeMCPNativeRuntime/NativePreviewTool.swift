@@ -146,6 +146,8 @@ final class NativePreviewTool {
     private func run(_ snippet: NativeCodeSnippet, context: NativeToolContext) async throws -> JSONValue {
         let workspace = try await workspace(snippet.workspaceIdentifier)
         try await NativeWorkspaceRegistry.waitForSourcePackages(in: workspace)
+        try await projectInputs.synchronizeProjectContainers(in: workspace)
+        try await NativeWorkspaceRegistry.waitForSourcePackages(in: workspace)
         let source = try await definitions.sourceURL(snippet.sourceFilePath, workspace: workspace)
         let destination = try destinations.activeRunDestination(workspace: workspace)
         guard let platform = destination.platform,
