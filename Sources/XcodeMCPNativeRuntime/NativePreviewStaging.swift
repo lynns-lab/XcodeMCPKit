@@ -646,8 +646,13 @@ enum NativePreviewStaging {
         // different destination. Edit their original slots before re-encoding.
         let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver([executable]) == .swiftDriver
         var staged = original.map(Optional.some)
-        var pendingObject = replacement.flatMap { $0.archive ? nil : $0.file }
-        var hasPositionalInput = false
+        struct ObjectSlot {
+            let input: Int
+            let option: Int?
+            let list: (index: Int, offset: Int)?
+        }
+        var removed: [Int: ObjectSlot] = [:]
+        var lists: [(file: URL, entries: [String])] = []
         var remaining: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
         var options: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
         for index in original.indices.dropFirst() {
@@ -658,14 +663,12 @@ enum NativePreviewStaging {
             // by the driver itself never supply operands to linker options.
             let bare = (destination == .clang || destination == .driver) && !value.hasPrefix("-")
                 && options[destination] == nil && remaining[destination, default: 0] == 0
-            func stagedInput(_ path: String) -> String? {
-                if let file = transformFile(path) { return file }
-                // Keep the Swift input slot and its link order. A scoped
-                // argument can refer to the same product before its files.
-                guard !swift || original[index].afterSwiftSeparator || (bare && destination == .driver),
-                      let file = pendingObject else { return nil }
-                pendingObject = nil
-                return file.path
+            func stagedInput(_ path: String, option: Int? = nil, list: (index: Int, offset: Int)? = nil) -> String? {
+                let file = transformFile(path)
+                if file == nil && replacement?.archive == false && removed[index] == nil {
+                    removed[index] = ObjectSlot(input: index, option: option, list: list)
+                }
+                return file
             }
             let layer: NativePreviewBuild.Target.LinkDestination =
                 bare || destination == .clangLinker || destination == .architectureLinker ? .linker : destination
@@ -687,12 +690,15 @@ enum NativePreviewStaging {
                     staged[index]?.value = path
                     if bare && !positional { staged[index]?.destination = original[start].destination }
                 } else if option == "-filelist" {
-                    let entries = try target.fileListEntries(value).compactMap(stagedInput)
+                    var entries: [String] = []
+                    for path in try target.fileListEntries(value) {
+                        if let entry = stagedInput(path, list: (lists.count, entries.count)) { entries.append(entry) }
+                    }
                     let copy = directory.appendingPathComponent("PreviewLinkFileList-\(start).txt")
-                    try (entries.joined(separator: "\n") + "\n").write(to: copy, atomically: true, encoding: .utf8)
+                    lists.append((copy, entries))
                     staged[index]?.value = copy.path
                 } else if NativePreviewBuild.Target.fileOptions.contains(option) {
-                    if let replacement = stagedInput(value) { staged[index]?.value = replacement }
+                    if let replacement = stagedInput(value, option: start) { staged[index]?.value = replacement }
                     else { staged[index] = nil; staged[start] = nil }
                 } else if excludingLibrary(NativePreviewBuild.Target.frameworkOptions.contains(option), value) {
                     staged[start] = nil
@@ -710,10 +716,29 @@ enum NativePreviewStaging {
                 else if let replacement = stagedInput(value) { staged[index]?.value = replacement }
                 else { staged[index] = nil }
             }
-            if bare && destination == .driver && staged[index] != nil { hasPositionalInput = true }
         }
         if let index = options.values.first(where: { NativePreviewBuild.Target.linkOutputOptions.contains(original[$0].value) }) {
             throw NativeRuntimeError.unsupportedContract("Could not identify the output path for \(original[index].value) in \(target.buildableName).")
+        }
+        // Decide after removing complete option/operand pairs. Use the first
+        // slot seen by ld unless Swift would otherwise lose its only input.
+        let needsSwiftInput = swift && !staged.contains { $0?.swiftInput != nil }
+        var pendingObject = replacement.flatMap { $0.archive ? nil : $0.file }
+        if let file = pendingObject,
+           let slot = NativePreviewBuild.Target.linkerOrder(original).lazy.compactMap({ removed[$0] }).first(where: { slot in
+               !needsSwiftInput || original[slot.input].swiftInput != nil || slot.option.flatMap { original[$0].swiftInput } != nil
+           }) {
+            if let list = slot.list {
+                lists[list.index].entries.insert(file.path, at: list.offset)
+            } else {
+                if let option = slot.option { staged[option] = original[option] }
+                staged[slot.input] = original[slot.input]
+                staged[slot.input]?.value = file.path
+            }
+            pendingObject = nil
+        }
+        for list in lists {
+            try (list.entries.joined(separator: "\n") + "\n").write(to: list.file, atomically: true, encoding: .utf8)
         }
         var scoped: [String] = []
         var scopedAfterSeparator = false
@@ -734,18 +759,18 @@ enum NativePreviewStaging {
             let value = argument.value
             switch argument.destination {
             case .driver, .compiler:
-                if argument.afterSwiftSeparator {
+                if argument.swiftInput == .afterSeparator {
                     try flushLinkerInputs()
                     swiftInputs.append(value)
                 } else { result.append(value) }
             case .linker:
-                if argument.afterSwiftSeparator { pendingLinkerInputs.append(value) }
+                if argument.swiftInput == .afterSeparator { pendingLinkerInputs.append(value) }
                 else { result += ["-Xlinker", value] }
             case .clang, .clangCompiler: result += ["-Xclang-linker", value]
             case .clangLinker: result += ["-Xclang-linker", "-Xlinker", "-Xclang-linker", value]
             case .architectureLinker:
                 scoped.append(value)
-                if argument.afterSwiftSeparator { scopedAfterSeparator = true }
+                if argument.swiftInput == .afterSeparator { scopedAfterSeparator = true }
             }
         }
         try flushLinkerInputs()
@@ -762,7 +787,7 @@ enum NativePreviewStaging {
             result += [path.argument == "-L" ? "-L" : "-F", path.url.path]
         }
         if let replacement, replacement.archive {
-            if swift && !hasPositionalInput && swiftInputs.isEmpty { result.append(replacement.file.path) }
+            if needsSwiftInput { result.append(replacement.file.path) }
             appendLinkerArguments(["-force_load", replacement.file.path], to: &result)
         } else if let pendingObject {
             // With a surviving file list after --, adding a positional input

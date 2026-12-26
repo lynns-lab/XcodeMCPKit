@@ -252,7 +252,7 @@ final class NativePreviewBuild {
 
         func linkedInputs(in rawCommand: [String]? = nil) throws -> LinkInputs {
             let driverArguments = try linkArguments(in: rawCommand ?? linkCommandLine)
-            let arguments = Self.linkerOrder(driverArguments)
+            let arguments = Self.linkerOrder(driverArguments).map { driverArguments[$0] }
             let command = arguments.map(\.value)
             var items: [LinkInput] = []
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
@@ -347,12 +347,13 @@ final class NativePreviewBuild {
         struct LinkArgument {
             var value: String
             var destination: LinkDestination
-            let afterSwiftSeparator: Bool
+            enum SwiftInput { case positional, afterSeparator }
+            let swiftInput: SwiftInput?
 
-            init(_ value: String, _ destination: LinkDestination, afterSwiftSeparator: Bool = false) {
+            init(_ value: String, _ destination: LinkDestination, swiftInput: SwiftInput? = nil) {
                 self.value = value
                 self.destination = destination
-                self.afterSwiftSeparator = afterSwiftSeparator
+                self.swiftInput = swiftInput
             }
         }
 
@@ -397,11 +398,11 @@ final class NativePreviewBuild {
                     // With a working directory Swift makes every input absolute
                     // before Clang can interpret a leading dash as an option.
                     if workingDirectory != nil {
-                        swift += arguments.map { LinkArgument($0, .driver, afterSwiftSeparator: true) }
+                        swift += arguments.map { LinkArgument($0, .driver, swiftInput: .afterSeparator) }
                     } else {
                         let tail = try clangLinkArguments(Array(arguments)[...], forwarded: false)
-                        scopedInputs = tail.scoped.map { LinkArgument($0.value, $0.destination, afterSwiftSeparator: true) }
-                        swift += tail.ordinary.map { LinkArgument($0.value, $0.destination, afterSwiftSeparator: true) }
+                        scopedInputs = tail.scoped.map { LinkArgument($0.value, $0.destination, swiftInput: .afterSeparator) }
+                        swift += tail.ordinary.map { LinkArgument($0.value, $0.destination, swiftInput: .afterSeparator) }
                     }
                     break parse
                 case "-Xlinker": linker.append(.init(try operand(for: argument), .linker))
@@ -417,8 +418,8 @@ final class NativePreviewBuild {
                         libraries.append(.init(argument, .driver))
                     } else if argument.hasPrefix("-F") || argument.hasPrefix("-L") {
                         pathsAndFrameworks.append(.init(argument, .driver))
-                    } else if !argument.hasPrefix("-") {
-                        swift.append(.init(argument, .driver))
+                    } else if argument == "-" || !argument.hasPrefix("-") {
+                        swift.append(.init(argument, .driver, swiftInput: .positional))
                     } else {
                         swift.append(.init(argument, .compiler))
                         let count = swiftLinkOptions.operands[argument] ?? (Self.driverOptions.contains(argument) ? 1 : 0)
@@ -429,7 +430,7 @@ final class NativePreviewBuild {
             if let workingDirectory {
                 for index in swift.indices where swift[index].destination == .driver {
                     let input = swift[index]
-                    if input.value != "-", input.afterSwiftSeparator || !input.value.hasPrefix("-") {
+                    if input.value != "-", input.swiftInput == .afterSeparator || !input.value.hasPrefix("-") {
                         swift[index].value = commandURL(input.value, relativeTo: workingDirectory).path
                     }
                 }
@@ -491,36 +492,37 @@ final class NativePreviewBuild {
         // Keep the driver command intact for replay. When we construct a link
         // directly, Darwin Clang sends -force_load and -L before -Xarch inputs.
         // Explicit -Xlinker operands stay in the ordinary input sequence.
-        private static func linkerOrder(_ command: [LinkArgument]) -> [LinkArgument] {
-            guard let driver = command.first, !linkTools.contains(URL(filePath: driver.value).lastPathComponent) else { return command }
-            var forced: [LinkArgument] = []
-            var paths: [LinkArgument] = []
-            var remaining: [LinkArgument] = []
+        static func linkerOrder(_ command: [LinkArgument]) -> [Int] {
+            guard let driver = command.first, !linkTools.contains(URL(filePath: driver.value).lastPathComponent) else { return Array(command.indices) }
+            var forced: [Int] = []
+            var paths: [Int] = []
+            var remaining: [Int] = []
             var operands: [LinkDestination: String] = [:]
-            for argument in command.dropFirst() {
+            for index in command.indices.dropFirst() {
+                let argument = command[index]
                 switch argument.destination {
                 case .compiler, .clangCompiler: continue
-                case .linker, .clangLinker, .architectureLinker: remaining.append(argument)
+                case .linker, .clangLinker, .architectureLinker: remaining.append(index)
                 case .driver, .clang:
                     if let option = operands.removeValue(forKey: argument.destination) {
-                        if option == "-force_load" { forced.append(argument) }
-                        else if option == "-L" { paths.append(argument) }
+                        if option == "-force_load" { forced.append(index) }
+                        else if option == "-L" { paths.append(index) }
                     } else if driverOptions.contains(argument.value) || argument.value == "-o" {
                         // These values are consumed by the driver before ld
                         // binds a scoped option to its first positional input.
                         operands[argument.destination] = argument.value
                     } else if argument.value == "-force_load" {
-                        forced.append(argument)
+                        forced.append(index)
                         operands[argument.destination] = argument.value
                     } else if argument.value.hasPrefix("-L") {
-                        paths.append(argument)
+                        paths.append(index)
                         if argument.value == "-L" { operands[argument.destination] = argument.value }
                     } else {
-                        remaining.append(argument)
+                        remaining.append(index)
                     }
                 }
             }
-            return [driver] + forced + paths + remaining
+            return [command.startIndex] + forced + paths + remaining
         }
 
         var compilerSearchPaths: [(argument: String, url: URL)] {

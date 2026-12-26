@@ -642,7 +642,8 @@ struct NativePreviewToolTests {
         #expect(try Data(contentsOf: operand) == original)
     }
 
-    @Test(arguments: ["archive", "forwarded", "object", "filelist", "working", "joined", "scoped", "tilde", "stdin", "ordered"])
+    @Test(arguments: ["archive", "forwarded", "object", "filelist", "working", "joined", "scoped", "tilde", "stdin",
+                      "ordered", "orderedLinker", "orderedClang", "orderedScoped", "scopedForceLoad", "scopedList", "orderedForceLoad"])
     func swiftPreviewHostReplacesItsStaticInputs(kind: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let app = root.appendingPathComponent("Staged/Preview.app")
@@ -675,19 +676,40 @@ struct NativePreviewToolTests {
         case "joined": inputs = ["-working-directory=Input", "--", object.lastPathComponent]
         case "tilde": inputs = ["-working-directory", "~/Input", "--", "~/Source.o"]
         case "stdin": inputs = ["-working-directory", root.path, "--", "-", object.path]
-        case "ordered":
+        case "ordered", "orderedLinker", "orderedClang", "orderedScoped":
             let main = root.appendingPathComponent("Main.o")
             let other = root.appendingPathComponent("Other.o")
             _ = try await process.xcrun(["--sdk", "macosx", "clang", "-c", "-x", "c", "/dev/null", "-o", main.path])
             try FileManager.default.copyItem(at: main, to: other)
-            inputs = ["-Xlinker", other.path, "--", main.path, object.path]
-        case "scoped":
+            inputs = switch kind {
+            case "orderedLinker": ["-Xlinker", object.path, "-Xlinker", other.path, "--", main.path]
+            case "orderedClang": [main.path, "-Xclang-linker", "-Wl," + object.path + "," + other.path]
+            case "orderedScoped": [main.path, "-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl," + object.path + "," + other.path]
+            default: ["-Xlinker", other.path, "--", main.path, object.path]
+            }
+        case "scoped", "scopedForceLoad", "scopedList", "orderedForceLoad":
             let extra = root.appendingPathComponent("Extra.o")
             let combined = root.appendingPathComponent("Combined.o")
             _ = try await process.xcrun(["--sdk", "macosx", "clang", "-c", "-x", "c", "/dev/null", "-o", extra.path])
             sourceCommand = ["clang", "-r", "-nostdlib", extra.path, object.path, "-o", combined.path]
             _ = try await process.xcrun(["--sdk", "macosx"] + sourceCommand)
-            inputs = ["-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl," + extra.path, object.path]
+            let scoped = ["-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl," + extra.path]
+            if kind == "orderedForceLoad" {
+                let other = root.appendingPathComponent("Other.o")
+                let main = root.appendingPathComponent("Main.o")
+                try FileManager.default.copyItem(at: extra, to: other)
+                try FileManager.default.copyItem(at: extra, to: main)
+                inputs = ["-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl," + other.path + "," + extra.path,
+                          "--", "-force_load", object.path, main.path]
+            } else if kind == "scopedList" {
+                let list = root.appendingPathComponent("Host.LinkFileList")
+                try Data((extra.path + "\n").utf8).write(to: list)
+                inputs = ["-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl,-filelist," + list.path, object.path]
+            } else if kind == "scopedForceLoad" {
+                inputs = scoped + ["--", "-Wl,-force_load," + object.path]
+            } else {
+                inputs = scoped + [object.path]
+            }
         case "filelist":
             let list = root.appendingPathComponent("Host.LinkFileList")
             try Data((object.path + "\n").utf8).write(to: list)
@@ -705,7 +727,11 @@ struct NativePreviewToolTests {
         #expect(try host.linksProduct(at: input))
         let linked = try await NativePreviewStaging.linkStaticProduct(source, host: host, in: app, products: products, platform: .macOS,
             process: process)
-        if kind == "ordered" {
+        if kind == "orderedForceLoad" {
+            #expect(linked.linkInputs.map(\.lastPathComponent) == ["Combined.o", "Other.o", "Main.o"])
+        } else if kind == "orderedScoped" {
+            #expect(linked.linkInputs.map(\.lastPathComponent) == ["Source.o", "Other.o", "Main.o"])
+        } else if kind.hasPrefix("ordered") {
             #expect(linked.linkInputs.map(\.lastPathComponent) == ["Main.o", "Source.o", "Other.o"])
         }
         let symbols = try await process.xcrun(["nm", "-gUj", linked.url.path])
