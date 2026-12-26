@@ -273,11 +273,38 @@ struct NativeCodeSnippet: Decodable {
             files = Dictionary(uniqueKeysWithValues: originals.map { ($0, object) })
         }
 
+        // Keep -l and -framework references by name: ld deduplicates them
+        // with autolink directives, but not with absolute paths under -all_load.
+        // A partial link can also look up an individual object with -lName.o.
         @MainActor
-        func archiveSearchFlags(aliases: Set<URL>, paths: [(framework: Bool, url: URL)], dylibsFirst: Bool) throws -> [String] {
-            try archives.values.flatMap {
-                try $0.stageNames(aliases.union([$0.original]), in: paths, dylibsFirst: dylibsFirst)
+        func namedInputSearchFlags(aliases: Set<URL>, paths: [(framework: Bool, url: URL)], dylibsFirst: Bool) throws -> [String] {
+            let root = object.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+            var staged: Set<URL> = []
+            var options: Set<String> = []
+            for product in aliases.union(archives.keys) {
+                let original = product.resolvingSymlinksInPath()
+                guard let file = files[original] else { continue }
+                let framework = NativePreviewStaging.frameworkBundle(containing: product)
+                let name: String
+                let alias: URL
+                if let framework {
+                    name = framework.deletingPathExtension().lastPathComponent
+                    alias = root.appendingPathComponent(framework.lastPathComponent).appendingPathComponent(name)
+                } else {
+                    if product.pathExtension == "a", product.lastPathComponent.hasPrefix("lib") {
+                        name = String(product.deletingPathExtension().lastPathComponent.dropFirst(3))
+                    } else if product.pathExtension == "o" { name = product.lastPathComponent }
+                    else { continue }
+                    alias = root.appendingPathComponent(product.lastPathComponent)
+                }
+                guard NativePreviewBuild.Target.libraryFile(name: name, framework: framework != nil, in: paths,
+                    dylibsFirst: dylibsFirst)?.resolvingSymlinksInPath() == original, staged.insert(alias).inserted else { continue }
+                try FileManager.default.createDirectory(at: alias.deletingLastPathComponent(), withIntermediateDirectories: true)
+                // Link traces use the resolved path to identify loaded archive members.
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: file)
+                options.insert(framework == nil ? "-L" : "-F")
             }
+            return options.sorted().flatMap { [$0, root.path] }
         }
     }
 
@@ -551,7 +578,7 @@ struct NativeCodeSnippet: Decodable {
                     guard case .library(let library) = item else { return nil }
                     return library.file
                 }
-                let aliases = try replacement.archiveSearchFlags(aliases: Set(names), paths: paths,
+                let aliases = try replacement.namedInputSearchFlags(aliases: Set(names), paths: paths,
                     dylibsFirst: mode == "-search_dylibs_first")
                 command.insert(contentsOf: aliases, at: 1)
                 if !inserted && !inputs.files.contains(where: { replacement.files[$0.resolvingSymlinksInPath()] != nil }) {
@@ -637,40 +664,6 @@ struct NativeCodeSnippet: Decodable {
         let file: URL?
         let members: [URL]
         let restored: [URL: URL]
-
-        // Keep -l and -framework references by name: ld deduplicates them
-        // with autolink directives, but not with absolute paths under -all_load.
-        // Only expose names that resolve to this archive in the original search order.
-        @MainActor
-        func stageNames(_ products: Set<URL>, in paths: [(framework: Bool, url: URL)], dylibsFirst: Bool) throws -> [String] {
-            guard let file else { return [] }
-            let root = file.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
-            var staged: Set<URL> = []
-            var options: Set<String> = []
-            for product in products {
-                let framework = NativePreviewStaging.frameworkBundle(containing: product)
-                let name: String
-                let alias: URL
-                if let framework {
-                    name = framework.deletingPathExtension().lastPathComponent
-                    alias = root.appendingPathComponent(framework.lastPathComponent).appendingPathComponent(name)
-                } else {
-                    if product.pathExtension == "a", product.lastPathComponent.hasPrefix("lib") {
-                        name = String(product.deletingPathExtension().lastPathComponent.dropFirst(3))
-                    } else if product.pathExtension == "o" { name = product.lastPathComponent }
-                    else { continue }
-                    alias = root.appendingPathComponent(product.lastPathComponent)
-                }
-                guard staged.insert(alias).inserted,
-                      NativePreviewBuild.Target.libraryFile(name: name, framework: framework != nil,
-                        in: paths, dylibsFirst: dylibsFirst)?.resolvingSymlinksInPath() == original else { continue }
-                try FileManager.default.createDirectory(at: alias.deletingLastPathComponent(), withIntermediateDirectories: true)
-                // Link traces use the resolved path to identify loaded archive members.
-                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: file)
-                options.insert(framework == nil ? "-L" : "-F")
-            }
-            return options.sorted().flatMap { [$0, root.path] }
-        }
     }
 
     // Keep unreferenced members lazy unless the host explicitly loads them.
@@ -1270,7 +1263,7 @@ struct NativeCodeSnippet: Decodable {
         driverArguments += ["-Xclang-linker", "-Wl,@" + response.lastPathComponent, "-o", executable.path]
         let mode = arguments.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
         while true {
-            let prefix = try replacement.archiveSearchFlags(aliases: archiveNames, paths: imagePaths, dylibsFirst: mode == "-search_dylibs_first")
+            let prefix = try replacement.namedInputSearchFlags(aliases: archiveNames, paths: imagePaths, dylibsFirst: mode == "-search_dylibs_first")
             try NativePreviewBuildInputs.writeResponseArguments(prefix + arguments, to: response, syntax: .llvmGNU)
             var command = driverArguments
             if !sanitizers.isEmpty {

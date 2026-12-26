@@ -175,7 +175,7 @@ final class NativePreviewBuild {
         }
 
         static let linkOutputOptions: Set<String> = [
-            "-o", "-install_name", "-dependency_info", "-object_path_lto", "-map", "-trace_symbol_layout_file",
+            "-o", "-install_name", "-dependency_info", "-object_path_lto", "-map", "-trace_symbol_layout_file", "-dot",
         ]
         static let driverOptions: Set<String> = [
             "-target", "-target-variant", "-arch", "-isysroot", "--sysroot", "-sdk", "-module-name", "-resource-dir",
@@ -185,7 +185,7 @@ final class NativePreviewBuild {
             "-D", "-U", "-include-pch", "-imacros", "-idirafter", "-iprefix",
             "-iwithprefix", "-iwithprefixbefore", "-iwithsysroot", "-isystem-after", "-cxx-isystem", "-stdlib++-isystem",
             "-ivfsoverlay", "-ivfsstatcache", "-vfsoverlay", "-working-directory", "-index-unit-output-path",
-            "-B", "-x", "-mllvm", "-mmlir", "-Xanalyzer", "-Xassembler", "-Xclangas", "-Xpreprocessor",
+            "-B", "-x", "-mllvm", "-mmlir", "-Xanalyzer", "-Xassembler", "-Xclangas",
         ]
         private static let linkTools: Set<String> = ["ld", "ld-classic", "libtool"]
         private static let noStandardLibraries: Set<String> = ["-nostdlib", "-nostdlib++", "-nodefaultlibs"]
@@ -195,9 +195,15 @@ final class NativePreviewBuild {
             return switch option {
             case "-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
                  "-u", "-U", "-undefined", "-mllvm", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
-                 "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant", "-add_ast_path": 1
-            case "-alias": 2
-            case "-sectcreate", "-sectalign": 3
+                 "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant", "-add_ast_path", "-e", "-init",
+                 "-compatibility_version", "-current_version", "-dylib_compatibility_version", "-dylib_current_version",
+                 "-macos_version_min", "-ios_version_min", "-macosx_version_min", "-iphoneos_version_min",
+                 "-headerpad", "-stack_size", "-stack_addr", "-image_base", "-pagezero_size", "-segalign", "-order_file",
+                 "-segment_order", "-final_output", "-objc_abi_version", "-why_live", "-trace_implicit_library": 1
+            case "-alias", "-rename_segment", "-add_empty_section", "-section_order", "-segaddr", "-seg_page_size",
+                 "-move_to_ro_segment", "-move_to_rw_segment": 2
+            case "-sectcreate", "-sectalign", "-platform_version", "-segprot", "-sectorder": 3
+            case "-rename_section": 4
             default: 0
             }
         }
@@ -529,7 +535,9 @@ final class NativePreviewBuild {
             let linker: LinkDestination = forwarded ? .clangLinker : .linker
             var priority: [LinkArgument] = []
             var result: [LinkArgument] = []
-            var skipFrontendOperand = false
+            var frontend = NativePreviewBuildInputs.ClangForwardedArguments()
+            var preprocessor = NativePreviewBuildInputs.ClangForwardedArguments()
+            let compiler: LinkDestination = forwarded ? .clangCompiler : .compiler
             var arguments = command.makeIterator()
             while var argument = arguments.next() {
                 // A selector applies to a single Clang argument, before
@@ -545,8 +553,7 @@ final class NativePreviewBuild {
                     guard operand.hasPrefix("-") else { continue }
                     // Clang translates -lstdc++ before expanding these selectors.
                     if Self.noStandardLibraries.contains(operand) {
-                        let destination: LinkDestination = forwarded ? .clangCompiler : .compiler
-                        result += [.init(argument, destination), .init(operand, destination)]
+                        result += [.init(argument, compiler), .init(operand, compiler)]
                         continue
                     }
                     if let option = Self.libraryOption(for: operand), ["-l", "-weak-l", "-reexport-l"].contains(option) {
@@ -558,14 +565,16 @@ final class NativePreviewBuild {
                 // Clang can remove these files even when only printing jobs.
                 if let count = NativePreviewBuildInputs.clangAuxiliaryOutputOperands(argument) {
                     for _ in 0..<count { _ = arguments.next() }
-                } else if argument == "-Xclang" || argument.hasPrefix("-Xclang=") {
-                    guard let operand = argument == "-Xclang" ? arguments.next() : String(argument.dropFirst("-Xclang=".count)) else {
+                } else if argument.hasPrefix("-Wp,") {
+                    if let flags = preprocessor.preprocessorOptions(argument) { result.append(.init(flags, compiler)) }
+                } else if argument == "-Xpreprocessor" || argument == "-Xclang" || argument.hasPrefix("-Xclang=") {
+                    guard let operand = argument.hasPrefix("-Xclang=") ? String(argument.dropFirst("-Xclang=".count)) : arguments.next() else {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
                     }
-                    if skipFrontendOperand { skipFrontendOperand = false; continue }
-                    if let count = NativePreviewBuildInputs.clangAuxiliaryOutputOperands(operand) { skipFrontendOperand = count > 0; continue }
-                    let destination: LinkDestination = forwarded ? .clangCompiler : .compiler
-                    result += [.init("-Xclang", destination), .init(operand, destination)]
+                    let option = argument == "-Xpreprocessor" ? argument : "-Xclang"
+                    if option == "-Xpreprocessor" ? preprocessor.keep(operand) : frontend.keep(operand) {
+                        result += [.init(option, compiler), .init(operand, compiler)]
+                    }
                 } else if Self.clangCompilerOptions.contains(argument) || Self.driverOptions.contains(argument) {
                     guard let operand = arguments.next() else {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
@@ -574,12 +583,11 @@ final class NativePreviewBuild {
                         workingDirectory = commandURL(operand, relativeTo: driverDirectory, hint: .isDirectory)
                     }
                     // Clang's -x takes a language, while ld's -x has no operand.
-                    let destination: LinkDestination = forwarded ? .clangCompiler : .compiler
-                    result += [.init(argument, destination), .init(operand, destination)]
+                    result += [.init(argument, compiler), .init(operand, compiler)]
                 } else if argument.hasPrefix("-working-directory=") {
                     let path = String(argument.dropFirst("-working-directory=".count))
                     workingDirectory = commandURL(path, relativeTo: driverDirectory, hint: .isDirectory)
-                    result.append(.init(argument, forwarded ? .clangCompiler : .compiler))
+                    result.append(.init(argument, compiler))
                 } else if argument == "-Xlinker" {
                     guard let operand = arguments.next() else {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")

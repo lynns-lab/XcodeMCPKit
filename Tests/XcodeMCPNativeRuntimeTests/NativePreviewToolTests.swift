@@ -215,7 +215,8 @@ struct NativePreviewToolTests {
             try #""-Wl,@Link Flags.rsp" -o "\#(product.path)""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
             let generated = root.appendingPathComponent("Generated Link.cpp")
             try #"extern "C" int linkedValue() { return LINK_SETTING; }"#.write(to: generated, atomically: true, encoding: .utf8)
-            link += ["-iframework", vendor.path, "-DLINK_SETTING=7", "-MMD", "-MF", dependenciesFile.path,
+            link += ["-iframework", vendor.path, "-Wp,-dependency-file," + dependenciesFile.path + ",-MT,Link,-DLINK_SETTING=7",
+                     "-MMD", "-MF", dependenciesFile.path,
                      "-MJ", references.path, "--serialize-diagnostics", diagnostics.path, "-ftime-trace=" + optimizationRecord.path,
                      "-Xclang", "-header-include-file", "-Xclang", strings.path,
                      "-fprofile-arcs", "-ftest-coverage", "-Xclang", "-coverage-notes-file=" + notes.path,
@@ -583,6 +584,7 @@ struct NativePreviewToolTests {
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.o", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang", "-F", "Driver", "-Wl,-F,Forwarded", "Main.o", "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
+                "-Wl,-platform_version,macos,15.4,27.3,-headerpad,0x2000,-compatibility_version,1.0,-current_version,1.1",
                 "-Xarch_arm64", "Omitted.o", "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a", "-o", "Host.o"],
             linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false)
         let inputs = try target.linkedInputs()
@@ -1043,6 +1045,7 @@ struct NativePreviewToolTests {
         let ltoOutput = root.appendingPathComponent("Host_lto.o")
         let linkMap = root.appendingPathComponent("Host.map")
         let layout = root.appendingPathComponent("Host Layout.txt")
+        let graph = root.appendingPathComponent("Host.dot")
         try FileManager.default.copyItem(at: mergedArchive, to: root.appendingPathComponent("libSupport.a"))
         var appCommand = [compiler, "-D", "DEBUG", "-U", "RELEASE", "-Xlinker", linkMap.path,
             "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk, "-dynamiclib", "-fobjc-link-runtime",
@@ -1054,6 +1057,7 @@ struct NativePreviewToolTests {
             "-Xlinker", "___debug_main_executable_dylib_entry_point", "-install_name", "@rpath/Host.debug.dylib",
             "-Xlinker", "-dependency_info", "-Xlinker", dependencyInfo.path, "-Xlinker", "-object_path_lto", "-Xlinker", ltoOutput.path,
             "-Xlinker", "-trace_symbol_layout_file", "-Xlinker", layout.path,
+            "-Xlinker", "-dot", "-Xlinker", graph.path,
             "-Xlinker", "-headerpad", "-Xlinker", "0x2000",
             "-Xlinker", "-no_adhoc_codesign", "-o", appImage.path]
         if forceLoad {
@@ -1083,7 +1087,7 @@ struct NativePreviewToolTests {
         #expect(appSymbols.contains("_static_preview_value") == forceLoad)
         #expect(!NativePreviewStaging.registryNames(in: appSymbols).isEmpty == forceLoad)
         try Data(contentsOf: packageObject).write(to: ltoOutput)
-        let protectedFiles = [binary, support, appImage, fileList, dependencyInfo, mergedArchive, ltoOutput, linkMap, layout, marker]
+        let protectedFiles = [binary, support, appImage, fileList, dependencyInfo, mergedArchive, ltoOutput, linkMap, layout, graph, marker]
         let originals = try protectedFiles.map { try Data(contentsOf: $0) }
         let app = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: appCommand,
@@ -1852,7 +1856,11 @@ struct NativePreviewToolTests {
             var merged = host
             merged.linkCommandLine = command.flatMap { $0 == linked.path ? [baseSource.path, wrapper.path] : [$0] } + ["-u", "_linked_value"]
             var partial = dependency
-            partial.linkCommandLine = dependencyCommand + ["-Xclang-linker", "-Xlinker", "-Xclang-linker", linked.path]
+            partial.linkCommandLine = dependencyCommand.map {
+                if $0 == "-filelist" { return dependencyObject.path }
+                if $0 == dependencyInputs.path { return "-lReadSource.o" }
+                return $0
+            } + ["-Xclang-linker", "-Xlinker", "-Xclang-linker", linked.path]
             try await partial.resolveLinkCommand(swiftOptions: { try SwiftLinkOptions.read(from: installation) }) { nil }
             var partialHost = host
             partialHost.linkCommandLine.removeAll { $0 == linked.path }
@@ -1865,6 +1873,7 @@ struct NativePreviewToolTests {
             let generated = root.appendingPathComponent("Generated.cppm")
             let existingModule = root.appendingPathComponent("Existing.pcm")
             let existingCoverage = root.appendingPathComponent("Existing-Generated.gcno")
+            let preprocessorDependencies = root.appendingPathComponent("FromPreprocessor.d")
             try Data("export module Generated;\nexport int generated() { return 1; }".utf8).write(to: generated)
             let statistics = root.appendingPathComponent("Statistics.txt")
             try Data("prior map".utf8).write(to: existingMap)
@@ -1874,13 +1883,14 @@ struct NativePreviewToolTests {
                 "-serialize-diagnostics", existingDiagnostics.path, "-Xarch_arm64", "-MJ" + existingDatabase.path,
                 generated.path, "-std=c++20", "-fcxx-modules", "-fmodule-output=" + existingModule.path,
                 "-ftest-coverage", "-dumpdir", root.appendingPathComponent("Existing-").path,
-                "-MMD", "-MF", existingDependencies.path, "-fsave-optimization-record",
+                "-MMD", "-MF", existingDependencies.path, "-Wp,-MMD," + preprocessorDependencies.path, "-fsave-optimization-record",
                 "-foptimization-record-file=" + existingOptimizations.path,
                 "-o", existing.path]
             _ = try await process.run(compiler, Array(existingCommand.dropFirst()))
             try Data("prior diagnostics".utf8).write(to: existingDiagnostics)
             try Data("prior database".utf8).write(to: existingDatabase)
             try Data("prior dependencies".utf8).write(to: existingDependencies)
+            try Data("prior preprocessor output".utf8).write(to: preprocessorDependencies)
             try Data("prior optimizations".utf8).write(to: existingOptimizations)
             try Data("prior module".utf8).write(to: existingModule)
             try Data("prior coverage".utf8).write(to: existingCoverage)
@@ -1917,7 +1927,7 @@ struct NativePreviewToolTests {
             usingJoined.linkCommandLine = command.filter { $0 != linked.path }.map { $0 == sourceOutput.path ? joined.path : $0 }
             let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, dependencyInfo, hostOutput, existing, existingMap,
                                   existingDiagnostics, existingDatabase, existingDependencies, existingOptimizations,
-                                  existingModule, existingCoverage, statistics, retained]
+                                  existingModule, existingCoverage, preprocessorDependencies, statistics, retained]
             let originals = try protectedFiles.map { try Data(contentsOf: $0) }
             for (context, code, expected) in [
                 (selection, "import Extra\nprint(readSource(), additional_value(), linked_value())", "11 19 6"),

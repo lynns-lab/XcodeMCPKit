@@ -87,32 +87,58 @@ struct NativePreviewBuildInputs {
         }
     }
 
+    // Clang collects preprocessor and frontend arguments in separate passes.
+    // A file option and its operand can span multiple forwarding options.
+    struct ClangForwardedArguments {
+        private var skipOperand = false
+
+        mutating func keep(_ value: String) -> Bool {
+            if skipOperand { skipOperand = false; return false }
+            guard let count = clangAuxiliaryOutputOperands(value) else { return true }
+            skipOperand = count > 0
+            return false
+        }
+
+        mutating func preprocessorOptions(_ argument: String) -> String? {
+            let values = argument.dropFirst("-Wp,".count).split(separator: ",", omittingEmptySubsequences: false)
+            // Clang handles a leading -MD or -MMD as a driver request for a
+            // dependency file. Other -Wp values go to the preprocessor verbatim.
+            if values.first == "-MD" || values.first == "-MMD" { return nil }
+            let kept = values.filter { keep(String($0)) }
+            return kept.isEmpty ? nil : "-Wp," + kept.joined(separator: ",")
+        }
+    }
+
     // Swift's importer receives the -Xcc values as one Clang command.
-    // Its -Xclang values form a separate sequence of frontend arguments.
     static func removeImporterOutputs(from command: inout [String]) {
         var removed = IndexSet()
-        var forwarding: Range<Int>?
+        var forwarding: (option: String, slots: Range<Int>)?
         var skipDriverOperand = false
-        var skipFrontendOperand = false
+        var frontend = ClangForwardedArguments()
+        var preprocessor = ClangForwardedArguments()
         for i in command.indices where command[i] == "-Xcc" {
             let wrapped = i > 0 && command[i - 1] == "-Xfrontend"
             let value = i + (wrapped ? 2 : 1)
             guard command.indices.contains(value) else { continue }
             let slots = (wrapped ? i - 1 : i)..<(value + 1)
             let argument = command[value]
-            if argument == "-Xclang" {
-                forwarding = slots
+            if argument == "-Xclang" || argument == "-Xpreprocessor" {
+                forwarding = (argument, slots)
                 continue
             }
             defer { forwarding = nil }
             let joined = argument.hasPrefix("-Xclang=")
             if forwarding != nil || joined {
                 let option = joined ? String(argument.dropFirst("-Xclang=".count)) : argument
-                if skipFrontendOperand { skipFrontendOperand = false }
-                else if let count = clangAuxiliaryOutputOperands(option) { skipFrontendOperand = count > 0 }
-                else { continue }
-                if let forwarding { removed.insert(integersIn: forwarding) }
+                if forwarding?.option == "-Xpreprocessor" ? preprocessor.keep(option) : frontend.keep(option) { continue }
+                if let forwarding { removed.insert(integersIn: forwarding.slots) }
             } else if skipDriverOperand { skipDriverOperand = false }
+            else if argument.hasPrefix("-Wp,") {
+                if let flags = preprocessor.preprocessorOptions(argument) {
+                    command[value] = flags
+                    continue
+                }
+            }
             else if let count = clangAuxiliaryOutputOperands(argument) { skipDriverOperand = count > 0 }
             else { continue }
             removed.insert(integersIn: slots)
