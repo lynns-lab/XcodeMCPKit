@@ -29,11 +29,12 @@ final class NativePreviewProcess {
     }
 
     func run(_ executable: String, _ arguments: [String], environment launchEnvironment: [String: String] = [:],
-             directory: URL? = nil, outputLog: URL? = nil, retainingLargeLogsIn destination: URL? = nil) async throws -> String {
+             directory: URL? = nil, outputLog: URL? = nil, errorLog: URL? = nil,
+             retainingLargeLogsIn destination: URL? = nil) async throws -> String {
         try Task.checkCancellation()
         let logURL = outputLog ?? artifacts.appendingPathComponent("process-\(UUID().uuidString).log")
         try Data().write(to: logURL)
-        let errorURL = logURL.appendingPathExtension("stderr")
+        let errorURL = errorLog ?? logURL.appendingPathExtension("stderr")
         try Data().write(to: errorURL)
         let output = try FileHandle(forWritingTo: logURL)
         let errors = try FileHandle(forWritingTo: errorURL)
@@ -136,7 +137,7 @@ final class NativePreviewProcess {
 
     // Process limits the number of arguments even when they fit in ARG_MAX.
     // Swift must also use a response file when it starts Clang for the final link.
-    func runCompiler(_ command: [String], responseFile: URL, sdk: String? = nil, directory: URL? = nil) async throws {
+    func runCompiler(_ command: [String], responseFile: URL, sdk: String? = nil, directory: URL? = nil, errorLog: URL? = nil) async throws {
         // swiftc checks its first argument before expanding any response files.
         let frontend = command.dropFirst().first == "-frontend"
         let syntax = NativePreviewBuildInputs.ResponseFileSyntax.driver(command)
@@ -145,9 +146,9 @@ final class NativePreviewProcess {
         if syntax == .swiftDriver { flags.append("-driver-force-response-files") }
         flags.append("@" + responseFile.path)
         if let sdk {
-            _ = try await run("/usr/bin/xcrun", ["--sdk", sdk, command[0]] + flags, directory: directory)
+            _ = try await run("/usr/bin/xcrun", ["--sdk", sdk, command[0]] + flags, directory: directory, errorLog: errorLog)
         } else {
-            _ = try await run(command[0], flags, directory: directory)
+            _ = try await run(command[0], flags, directory: directory, errorLog: errorLog)
         }
     }
 

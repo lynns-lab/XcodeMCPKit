@@ -55,7 +55,8 @@ struct NativeCodeSnippet: Decodable {
         // Nested response files can name the original build's diagnostics and
         // dependency outputs. Filter the expanded command before compiling.
         target.compilerCommand.arguments = try target.expandedCommand(target.compilerCommand.arguments, in: target.compilerCommand.workingDirectory)
-        let selection = NativePreviewStaging.Selection(source: target, host: selection.host, dependencyTargets: selection.dependencyTargets)
+        let selection = NativePreviewStaging.Selection(source: target, host: selection.host,
+            dependencyTargets: selection.dependencyTargets, archiveSearchPaths: selection.archiveSearchPaths)
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let paths = CompilerPaths(target.compilerCommand.arguments)
         var replacement = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
@@ -69,16 +70,15 @@ struct NativeCodeSnippet: Decodable {
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
         let archive = try await makeArchive(for: selection, replacement: replacement, directory: directory, sdk: platform.sdk, process: process)
-        let link = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
-            replacement: replacement, archive: archive, executable: executable, paths: paths)
-        _ = try await process.run("/usr/bin/xcrun", link.arguments, directory: directory)
+        let image = try await linkExecutable(selection: selection, platform: platform, entry: entry, driver: driver,
+            replacement: replacement, archive: archive, executable: executable, paths: paths, process: process)
         if let output = target.outputURL {
             // Resolve the load commands of the finished executable. Its direct
             // inputs can load more libraries from other targets' build directories.
             let app = NativePreviewStaging.productBundle(containing: executable) ?? directory
             let dependencies = try NativePreviewStaging.frameworkDependencies(for: [target],
                 targets: selection.dependencyTargets, platform: platform, in: app,
-                linkedImages: [output.resolvingSymlinksInPath(): link.image], nativeApp: app,
+                linkedImages: [output.resolvingSymlinksInPath(): image], nativeApp: app,
                 originalExecutableDirectory: selection.host.outputURL?.deletingLastPathComponent())
             try NativePreviewStaging.copyFrameworkDependencies(dependencies, into: app)
             let entitlements = platform.isSimulator ? nil : try NativePreviewEntitlements.executableEntitlements(for: selection.host)
@@ -239,7 +239,7 @@ struct NativeCodeSnippet: Decodable {
     private struct Replacement {
         let object: URL
         let originals: Set<URL>
-        var isPartialLink = false
+        var partialLinkTrace: String?
     }
 
     @MainActor
@@ -499,15 +499,21 @@ struct NativeCodeSnippet: Decodable {
         guard inserted else {
             throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
         }
-        try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Partial.rsp"), sdk: sdk,
-            directory: target.linkerDirectory)
-        return Replacement(object: file, originals: [output.resolvingSymlinksInPath()], isPartialLink: true)
+        // Once the linker has folded an archive member into Partial.o, the
+        // final link no longer reports the archive that supplied that code.
+        let trace = directory.appendingPathComponent("Partial.log")
+        let linker = URL(filePath: command[0]).lastPathComponent
+        let options = linker == "ld" ? ["-why_load"] : ["-Xlinker", "-why_load"]
+        try await process.runCompiler(command + options, responseFile: directory.appendingPathComponent("Partial.rsp"), sdk: sdk,
+            directory: target.linkerDirectory, errorLog: trace)
+        return Replacement(object: file, originals: [output.resolvingSymlinksInPath()],
+            partialLinkTrace: String(decoding: try Data(contentsOf: trace), as: UTF8.self))
     }
 
     private struct Archive {
         let original: URL
         let file: URL
-        let members: Set<URL>
+        let members: [URL]
         let searchPath: (argument: String, url: URL)
     }
 
@@ -562,14 +568,104 @@ struct NativeCodeSnippet: Decodable {
         command += inputs + ["-o", file.path]
         try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Archive.rsp"), sdk: sdk,
             directory: target.linkerDirectory)
-        return Archive(original: output.resolvingSymlinksInPath(), file: file, members: Set(members),
+        return Archive(original: output.resolvingSymlinksInPath(), file: file, members: members,
             searchPath: (framework == nil ? "-L" : "-F", root))
     }
 
+    // ld can load an archive through an autolink directive in the replacement
+    // object. Only the linker knows which of these references it followed.
     @MainActor
-    private func linkCommand(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
-                             entry: String, driver: URL, replacement: Replacement, archive: Archive?, executable: URL,
-                             paths: CompilerPaths) throws -> (arguments: [String], image: NativePreviewStaging.LinkedPreviewImage) {
+    private func linkedSettings(for files: [URL], in selection: NativePreviewStaging.Selection, archive: Archive?, diagnostic: String) async throws
+        -> (targets: [NativePreviewBuild.Target], paths: [(argument: String, url: URL)]) {
+        let source = selection.source
+        let candidates = source.dependencies + selection.dependencyTargets
+        var products: [URL: Int] = [:]
+        var providers: [URL: [Int]] = [:]
+        var seen = Set([selection.host, source].compactMap { $0.outputURL?.resolvingSymlinksInPath() })
+        for (index, target) in candidates.enumerated() {
+            guard target.architecture == source.architecture, target.sdkRoot == source.sdkRoot, target.sdkVariant == source.sdkVariant,
+                  let output = target.outputURL?.resolvingSymlinksInPath(), seen.insert(output).inserted else { continue }
+            products[output] = index
+            for file in target.objectFiles { providers[file.resolvingSymlinksInPath(), default: []].append(index) }
+        }
+        // A product can also appear as an input in other targets' object lists.
+        for (file, index) in products { providers[file] = [index] }
+        var targets: [NativePreviewBuild.Target] = []
+        var paths: [(argument: String, url: URL)] = []
+        var visited: Set<Int> = []
+        var loaded: [URL: Set<Int>] = [:]
+        var missing: [(framework: Bool, name: String)] = []
+        // -why_load spells paths physically (e.g. /private/var instead
+        // of /var). Resolve both sides before looking up the product.
+        var pending = files
+        for line in diagnostic.split(whereSeparator: \.isNewline) {
+            if let match = line.firstMatch(of: #/auto-linked (library|framework) '(.+)': .+ not found/#) {
+                missing.append((match.1 == "framework", String(match.2)))
+            }
+            guard let load = line.range(of: " caused load of ") else { continue }
+            let member = line[load.upperBound...]
+            guard let match = member.firstMatch(of: #/\[([0-9]+)\]\(/#), let index = Int(match.1) else { continue }
+            let file = URL(filePath: String(member[..<match.range.lowerBound])).resolvingSymlinksInPath()
+            if loaded[file] == nil { pending.append(file) }
+            loaded[file, default: []].insert(index)
+        }
+        func activeInputs(of file: URL, inputs: [URL]) throws -> [URL] {
+            guard let members = loaded[file] else { return inputs }
+            let built = inputs.map { $0.resolvingSymlinksInPath() }.filter { products[$0] != nil }
+            let merged = try NativePreviewBinary.mergedMembers(in: file, loaded: members, inputs: built, architecture: source.architecture)
+            for (input, indices) in merged.archives { loaded[input, default: []].formUnion(indices) }
+            return built.filter { merged.objects.contains($0) || merged.archives[$0] != nil }
+        }
+        if let archive {
+            let file = archive.file.resolvingSymlinksInPath()
+            if loaded[file] != nil { pending += try activeInputs(of: file, inputs: archive.members) }
+        }
+        var cursor = 0
+        while cursor < pending.count {
+            let file = pending[cursor].resolvingSymlinksInPath()
+            cursor += 1
+            for index in providers[file, default: []] where !visited.contains(index) {
+                let target = candidates[index]
+                guard let output = target.outputURL,
+                      try NativePreviewBinary.isStaticLibrary(at: output, architecture: target.architecture) else { continue }
+                if products[file] == index, loaded[file] == nil,
+                   try NativePreviewBinary.isStaticArchive(at: file, architecture: target.architecture) { continue }
+                let inputs = try target.linkedInputs()
+                guard products[file] == index || inputs.files.contains(where: { $0.resolvingSymlinksInPath() == file }) else { continue }
+                visited.insert(index)
+                if products[file] == index { pending += try activeInputs(of: file, inputs: inputs.files) }
+                targets.append(target)
+                paths += target.searchPaths(in: inputs.arguments.map(\.value))
+                if let resolve = selection.archiveSearchPaths {
+                    paths += try await resolve(target)
+                } else {
+                    paths += target.compilerSearchPaths
+                }
+            }
+        }
+        // The first link cannot report a loaded member if the named library
+        // itself was missing. Only expose its directory for a unique match.
+        for reference in missing {
+            let directories = Set(products.keys.compactMap { output -> URL? in
+                if reference.framework {
+                    guard let framework = NativePreviewStaging.frameworkBundle(containing: output),
+                          framework.lastPathComponent == reference.name + ".framework" else { return nil }
+                    return framework.deletingLastPathComponent()
+                }
+                guard ["lib\(reference.name).a", "lib\(reference.name).dylib"].contains(output.lastPathComponent) else { return nil }
+                return output.deletingLastPathComponent()
+            })
+            if directories.count == 1, let directory = directories.first {
+                paths.append((reference.framework ? "-F" : "-L", directory))
+            }
+        }
+        return (targets, paths)
+    }
+
+    @MainActor
+    private func linkExecutable(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
+                                entry: String, driver: URL, replacement: Replacement, archive: Archive?, executable: URL,
+                                paths: CompilerPaths, process: NativePreviewProcess) async throws -> NativePreviewStaging.LinkedPreviewImage {
         let target = selection.source
         let compiler = target.compilerCommand.arguments
         guard let index = compiler.firstIndex(of: "-target"), compiler.indices.contains(index + 1),
@@ -578,12 +674,16 @@ struct NativeCodeSnippet: Decodable {
         }
         var driverArguments = ["--sdk", platform.sdk, "swiftc", "-target", compiler[index + 1], "-sdk", paths.physical(compiler[sdk + 1]),
             "-parse-as-library", "-module-name", entry, driver.path, "-lc++"]
-        // A static target's consumer supplies its final link.
-        let owners = selection.host.outputURL == target.outputURL ? [target] : [selection.host, target]
-        driverArguments += NativePreviewStaging.sanitizerArguments(for: owners + target.dependencies)
+        // A consumer's link command distinguishes linked products from targets
+        // built only for ordering. Only standalone targets need a synthetic link.
+        let hosted = selection.host.outputURL != target.outputURL
+        let owners = hosted ? [selection.host, target] : [target]
+        let supplemental = hosted ? [] : target.dependencies
+        let runtimeIndex = driverArguments.endIndex
+        var sanitizers = NativePreviewStaging.sanitizers(for: owners)
+        var inputsInOrder: [URL] = []
         if compiler.contains("-profile-generate") { driverArguments.append("-profile-generate") }
-        let staticTargets = replacement.isPartialLink ? [target] + target.dependencies : target.dependencies
-        let dependencies = try NativePreviewStaging.staticLinkInputs(for: staticTargets)
+        let dependencies = try NativePreviewStaging.staticLinkInputs(for: supplemental)
         var linked = dependencies.merged.union(replacement.originals)
         // Object descriptions include constituents of relocatable products.
         // Replay only direct inputs, substituting the new object once.
@@ -600,14 +700,14 @@ struct NativeCodeSnippet: Decodable {
         }
         var searchPaths: Set<String> = []
         var imagePaths: [(framework: Bool, url: URL)] = []
-        func addSearchPath(_ path: (argument: String, url: URL)) {
+        func addSearchPath(_ path: (argument: String, url: URL), stagingOnly: Bool = false) {
             let physical = paths.physical(path.url.path)
             let option = path.argument == "-L" ? "-L" : "-F"
             if searchPaths.insert(option + physical).inserted {
-                arguments += [option, physical]
                 imagePaths.append((option == "-F", URL(filePath: physical)))
+                if !stagingOnly { arguments += [option, physical] }
             }
-            addRunPath(physical)
+            if !stagingOnly { addRunPath(physical) }
         }
         var libraries: [URL] = []
         func locate(_ file: URL) throws {
@@ -625,14 +725,30 @@ struct NativeCodeSnippet: Decodable {
             simulatorSections = try NativePreviewEntitlements.simulatorSections(in: original, architecture: target.architecture)
         }
         for owner in owners {
-            if replacement.isPartialLink, owner.outputURL == target.outputURL { continue }
             let inputs = try owner.linkedInputs()
+            if archive == nil || owner.outputURL != target.outputURL { inputsInOrder += inputs.files }
             let flags = inputs.arguments.map(\.value)
+            if replacement.partialLinkTrace != nil, owner.outputURL == target.outputURL {
+                // Autolink directives in the combined object still need the
+                // source target's search paths at the final link.
+                for path in owner.searchPaths(in: flags) { addSearchPath(path) }
+                continue
+            }
             if flags.contains("-link-objc-runtime") || flags.contains("-fobjc-link-runtime") {
                 driverArguments += ["-Xclang-linker", "-fobjc-link-runtime"]
             }
             for (index, flag) in flags.enumerated() {
-                if ["-ObjC", "-all_load", "-noall_load", "-dead_strip", "-dead_strip_dylibs",
+                if index > 0, ["-Xcc", "-Xfrontend", "-Xllvm"].contains(flags[index - 1]) { continue }
+                // OTHER_LDFLAGS can select a runtime independently of the
+                // scheme. Preserve driver options in order, including opt-outs.
+                if inputs.arguments[index].forwardingOption != "-Xlinker",
+                   flag.hasPrefix("-fsanitize=") || flag.hasPrefix("-fno-sanitize=")
+                    || ["-fsanitize-link-runtime", "-fno-sanitize-link-runtime", "-fsanitize-minimal-runtime",
+                        "-fno-sanitize-minimal-runtime", "-shared-libsan", "-static-libsan"].contains(flag) {
+                    driverArguments += ["-Xclang-linker", flag]
+                } else if inputs.arguments[index].forwardingOption == nil, flag.hasPrefix("-sanitize=") {
+                    driverArguments += ["-Xclang-linker", "-f" + flag.dropFirst()]
+                } else if ["-ObjC", "-all_load", "-noall_load", "-dead_strip", "-dead_strip_dylibs",
                     "-search_dylibs_first", "-search_paths_first", "-export_dynamic", "-no_exported_symbols"].contains(flag) {
                     arguments += [flag]
                 } else if flag == "-rdynamic" {
@@ -727,14 +843,57 @@ struct NativeCodeSnippet: Decodable {
             arguments += [file.path]
             try locate(file)
         }
-        for file in target.dependencies.compactMap(\.outputURL) + dependencies.files { try link(file) }
+        for file in supplemental.compactMap(\.outputURL) + dependencies.files {
+            inputsInOrder.append(file)
+            try link(file)
+        }
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
         arguments += ["-e", "_" + entry, "-headerpad_max_install_names"]
         // Swift expands its response files before starting Clang. Pass the file
         // through both drivers so only ld expands the full list of inputs.
-        let response = driver.deletingLastPathComponent().appendingPathComponent("Link.rsp")
-        try NativePreviewBuildInputs.writeResponseArguments(arguments, to: response, syntax: .llvmGNU)
+        let directory = driver.deletingLastPathComponent()
+        let response = directory.appendingPathComponent("Link.rsp")
+        let trace = directory.appendingPathComponent("Link.log")
+        let hasDependencies = !target.dependencies.isEmpty || selection.dependencyTargets.contains { candidate in
+            candidate.outputURL != target.outputURL && candidate.outputURL != selection.host.outputURL
+        }
+        if hasDependencies { arguments.append("-why_load") }
+        let earlierLoads = replacement.partialLinkTrace.map { $0 + "\n" } ?? ""
         driverArguments += ["-Xclang-linker", "-Wl,@" + response.lastPathComponent, "-o", executable.path]
-        return (driverArguments, .init(url: executable, searchPaths: imagePaths, linkInputs: libraries))
+        while true {
+            try NativePreviewBuildInputs.writeResponseArguments(arguments, to: response, syntax: .llvmGNU)
+            var command = driverArguments
+            if !sanitizers.isEmpty {
+                // Only the selected code needs instrumentation. Ask Clang to link
+                // its runtimes before applying the app's explicit overrides.
+                command.insert(contentsOf: ["-Xclang-linker", "-fsanitize=" + sanitizers.joined(separator: ",")], at: runtimeIndex)
+            }
+            do {
+                _ = try await process.run("/usr/bin/xcrun", command, directory: directory, errorLog: trace)
+                // A prebuilt dylib may need another library at launch even if
+                // the first link could resolve all its direct inputs.
+                if hasDependencies {
+                    let settings = try await linkedSettings(for: inputsInOrder, in: selection, archive: archive,
+                        diagnostic: earlierLoads + String(decoding: Data(contentsOf: trace), as: UTF8.self))
+                    for path in settings.paths { addSearchPath(path, stagingOnly: true) }
+                }
+                return .init(url: executable, searchPaths: imagePaths, linkInputs: libraries)
+            } catch NativeRuntimeError.invocation(let diagnostic) {
+                // A snippet can be the first caller of an archive member. Only
+                // retry this link if it needs additional settings from its inputs.
+                guard hasDependencies, diagnostic.contains("Undefined symbols") || diagnostic.contains("auto-linked") else {
+                    throw NativeRuntimeError.invocation(diagnostic)
+                }
+                let settings = try await linkedSettings(for: inputsInOrder, in: selection, archive: archive, diagnostic: earlierLoads + diagnostic)
+                let previous = (searchPaths.count, sanitizers.count)
+                if diagnostic.contains("auto-linked") {
+                    for path in settings.paths { addSearchPath(path) }
+                }
+                for runtime in NativePreviewStaging.sanitizers(for: settings.targets, requiredBy: diagnostic) where !sanitizers.contains(runtime) {
+                    sanitizers.append(runtime)
+                }
+                guard (searchPaths.count, sanitizers.count) != previous else { throw NativeRuntimeError.invocation(diagnostic) }
+            }
+        }
     }
 }

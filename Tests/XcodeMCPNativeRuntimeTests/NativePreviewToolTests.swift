@@ -779,6 +779,10 @@ struct NativePreviewToolTests {
         let frontend = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var snippetTarget = hosted.source
+        // Both consumers build this target, but only the app links it.
+        snippetTarget.dependencies = [.init(moduleName: "RuntimeOnly", buildableName: "libRuntimeOnly.a", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: ["libtool", "-static", runtimeObject.path, "-o", runtimeArchive.path],
+            linkerWorkingDirectory: root.path, objects: [(runtimeObject, [runtimeCode])], debugDylibEnabled: false, isRunnable: false)]
         snippetTarget.compilerCommand.arguments = [frontend, "-frontend", "-c", "-module-name", "FixtureKit", "-target",
             NativePreviewPlatform.macOS.triple, "-parse-as-library", "-sdk", sdk, "-primary-file", coreSource.path, "-o", core.path]
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: coreSource.lastPathComponent,
@@ -813,6 +817,7 @@ struct NativePreviewToolTests {
             return try await process.run(program.executable.path, [], directory: directory)
         }
         #expect(result.hasPrefix("22 "))
+        #expect(result.hasSuffix("\nloaded\nfalse\n"))
         let helper = root.appendingPathComponent("Helper")
         try FileManager.default.createDirectory(at: helper.appendingPathComponent("Frameworks"), withIntermediateDirectories: true)
         let loader = root.appendingPathComponent("Loader.m")
@@ -1157,6 +1162,8 @@ struct NativePreviewToolTests {
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: command,
             linkerWorkingDirectory: root.path, objects: [(object, [code])], debugDylibEnabled: false, isRunnable: false,
             compilerCommand: .init(arguments: compileCommand, workingDirectory: root), enableAddressSanitizer: true)
+        let additionalInputs = try NativePreviewStaging.staticLinkInputs(for: [target])
+        #expect(!additionalInputs.files.contains(staticArchive))
         let original = try Data(contentsOf: binary)
         let originalSupport = try Data(contentsOf: support)
         let originalDependency = try Data(contentsOf: dependencyBinary)
@@ -1322,9 +1329,13 @@ struct NativePreviewToolTests {
         var objects: [(file: URL, sources: Set<URL>)] = [(dependencyObject, [dependencyObject.appendingPathExtension("c")])]
         var compile: [String] = []
         if kind == .hostedObject {
+            try Data("int additional_value(void); int linked_value(void);".utf8).write(to: root.appendingPathComponent("Extra.h"))
+            try Data(#"module Extra { header "Extra.h" link "Extra" link "Linked" export * }"#.utf8)
+                .write(to: root.appendingPathComponent("module.modulemap"))
             for (library, body) in [
                 (registration, "extern int puts(const char *); __attribute__((constructor)) static void start(void) { puts(\"registered\"); }"),
                 (competing, "int base_dependency_value(void) { return 13; }"),
+                (root.appendingPathComponent("libExtra.a"), "int additional_value(void) { return 19; }"),
             ] {
                 let code = library.appendingPathExtension("c")
                 let member = library.appendingPathExtension("o")
@@ -1334,7 +1345,8 @@ struct NativePreviewToolTests {
                 try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", library.path])
             }
             dependencyCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple,
-                "-Xlinker", "-r", "-Xclang-linker", "-nostdlib", "-Xlinker", "-force_load", "-Xlinker", registration.path]
+                "-Xlinker", "-r", "-Xclang-linker", "-nostdlib", "-L", root.path,
+                "-Xlinker", "-force_load", "-Xlinker", registration.path]
             let object = root.appendingPathComponent("ReadSource.o")
             let compiler = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1342,7 +1354,7 @@ struct NativePreviewToolTests {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             try Data(#"@_silgen_name("source_value") func readSource() -> Int32"#.utf8).write(to: swift)
             compile = [compiler, "-frontend", "-c", "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk,
-                "-parse-as-library", "-module-name", "Dependency", "-primary-file", swift.path, "-o", object.path]
+                "-parse-as-library", "-module-name", "Dependency", "-I", root.path, "-primary-file", swift.path, "-o", object.path]
             try await previewBinaryOutput(compiler, Array(compile.dropFirst()))
             objects.append((object, [swift]))
         }
@@ -1387,27 +1399,110 @@ struct NativePreviewToolTests {
             try FileManager.default.createDirectory(at: hostObject.deletingLastPathComponent(), withIntermediateDirectories: true)
             let hostCompile = compile.dropLast() + [hostObject.path]
             _ = try await process.run(hostCompile[0], Array(hostCompile.dropFirst()))
+            let vendor = root.appendingPathComponent("Vendor")
+            try FileManager.default.createDirectory(at: vendor, withIntermediateDirectories: true)
+            let leaf = vendor.appendingPathComponent("libLeaf.a")
+            let leafSource = vendor.appendingPathComponent("Leaf.c")
+            let leafObject = vendor.appendingPathComponent("Leaf.o")
+            try Data("int leaf_value(void) { return 6; }".utf8).write(to: leafSource)
+            let clang = ["-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk, "-c"]
+            _ = try await process.run(compiler, clang + [leafSource.path, "-o", leafObject.path])
+            _ = try await process.xcrun(["libtool", "-static", leafObject.path, "-o", leaf.path])
+            let linked = root.appendingPathComponent("Libraries/libLinked.a")
+            try FileManager.default.createDirectory(at: linked.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let linkedSource = root.appendingPathComponent("Linked.c")
+            let linkedObject = root.appendingPathComponent("Linked.o")
+            try Data("extern int leaf_value(void); int linked_value(void) { return leaf_value(); }".utf8).write(to: linkedSource)
+            _ = try await process.run(compiler, clang + ["-fsanitize=address", "-Xclang", "--linker-option=-lLeaf",
+                linkedSource.path, "-o", linkedObject.path])
+            let linkedCommand = ["libtool", "-static", "-L" + vendor.path, linkedObject.path, "-o", linked.path]
+            _ = try await process.xcrun(linkedCommand)
+            let linkedTarget = NativePreviewBuild.Target(moduleName: "Linked", buildableName: "libLinked.a", sdkRoot: "macosx",
+                sdkVariant: nil, architecture: "arm64", linkCommandLine: linkedCommand, linkerWorkingDirectory: root.path,
+                objects: [(linkedObject, [linkedSource])], debugDylibEnabled: false, isRunnable: false, enableAddressSanitizer: true)
             let command = [compiler, "-dynamiclib", "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk,
-                hostObject.path, sourceOutput.path, registration.path, competing.path, dependencyOutput.path, archive.path, "-o", hostOutput.path]
+                hostObject.path, sourceOutput.path, registration.path, competing.path, dependencyOutput.path, linked.path,
+                archive.path, "-o", hostOutput.path]
             _ = try await process.run(command[0], Array(command.dropFirst()))
             let host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: command, linkerWorkingDirectory: root.path,
                 objects: [(sourceObject, []), (hostObject, [swift])], debugDylibEnabled: true, isRunnable: true,
                 compilerCommand: .init(arguments: Array(hostCompile), workingDirectory: root))
-            let selection = try NativePreviewStaging.selectTarget([dependency, host], source: dependencyObject.appendingPathExtension("c"), platform: .macOS)
+            var selection = try NativePreviewStaging.selectTarget([dependency, host], source: dependencyObject.appendingPathExtension("c"), platform: .macOS)
+            let fallback = root.appendingPathComponent("Fallback")
+            try FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: archive, to: fallback.appendingPathComponent("libLeaf.a"))
+            var later = base
+            later.linkCommandLine += ["-L" + fallback.path]
+            var unused = later
+            unused.linkCommandLine = ["libtool", "-static", "-L" + fallback.path, competing.appendingPathExtension("o").path,
+                "-o", competing.path]
+            selection.dependencyTargets = [later, unused, linkedTarget]
             #expect(selection.source.outputURL == dependencyOutput)
             #expect(selection.host.outputURL == hostOutput)
-            let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: swift.lastPathComponent,
-                codeSnippet: "print(readSource())", purpose: "Use the host's relocatable object", timeout: nil)
+            // A Clang-instrumented library can leave the sanitizer runtime to
+            // the app's explicit driver flags instead of Xcode's scheme settings.
+            var explicitHost = host
+            explicitHost.linkCommandLine += ["-fsanitize=address", "-u", "_linked_value"]
+            var instrumented = linkedTarget
+            instrumented.enableAddressSanitizer = false
+            var implicit = host
+            implicit.linkCommandLine.removeAll { $0 == linked.path }
+            implicit.linkCommandLine += ["-L", root.path]
+            var optedOut = host
+            optedOut.linkCommandLine.append("-fno-sanitize=address")
+            // A second product describes the same object. Its settings must
+            // not replace the provider when the host links that object directly.
+            var direct = host
+            direct.linkCommandLine = command.map { $0 == linked.path ? linkedObject.path : $0 }
+            var other = instrumented
+            other.linkCommandLine = ["libtool", "-static", linkedObject.path, "-o", root.appendingPathComponent("Other.a").path]
+            _ = try await process.xcrun(other.linkCommandLine)
+            let dormant = root.appendingPathComponent("Dormant.o")
+            let dormantCommand = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-r", "-nostdlib",
+                "-L", fallback.path, competing.appendingPathExtension("o").path, "-o", dormant.path]
+            _ = try await process.run(compiler, Array(dormantCommand.dropFirst()))
+            let dormantTarget = NativePreviewBuild.Target(moduleName: "Dormant", buildableName: "Dormant.o", sdkRoot: "macosx",
+                sdkVariant: nil, architecture: "arm64", linkCommandLine: dormantCommand, linkerWorkingDirectory: root.path,
+                objects: [], debugDylibEnabled: false, isRunnable: false)
+            let wrapper = root.appendingPathComponent("Wrapper.a")
+            let wrapperCommand = ["libtool", "-static", dormant.path, linked.path, "-o", wrapper.path]
+            _ = try await process.xcrun(wrapperCommand)
+            let wrapperTarget = NativePreviewBuild.Target(moduleName: "Wrapper", buildableName: "Wrapper.a", sdkRoot: "macosx",
+                sdkVariant: nil, architecture: "arm64", linkCommandLine: wrapperCommand, linkerWorkingDirectory: root.path,
+                objects: [], debugDylibEnabled: false, isRunnable: false)
+            var merged = host
+            merged.linkCommandLine = command.map { $0 == linked.path ? wrapper.path : $0 } + ["-u", "_linked_value"]
+            var partial = dependency
+            partial.linkCommandLine += ["-Xlinker", linked.path]
+            var partialHost = host
+            partialHost.linkCommandLine.removeAll { $0 == linked.path }
             let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, dependencyInfo, hostOutput]
             let originals = try protectedFiles.map { try Data(contentsOf: $0) }
-            for context in [selection, .init(source: host, host: host)] {
+            for (context, code, expected) in [
+                (selection, "import Extra\nprint(readSource(), additional_value(), linked_value())", "11 19 6"),
+                (NativePreviewStaging.Selection(source: explicitHost, host: explicitHost, dependencyTargets: [instrumented]),
+                    "print(readSource())", "11"),
+                (NativePreviewStaging.Selection(source: implicit, host: implicit, dependencyTargets: [linkedTarget]),
+                    "import Extra\nprint(readSource(), linked_value())", "11 6"),
+                (NativePreviewStaging.Selection(source: optedOut, host: optedOut, dependencyTargets: [linkedTarget]),
+                    "print(readSource())", "11"),
+                (NativePreviewStaging.Selection(source: direct, host: direct, dependencyTargets: [linkedTarget, other]),
+                    "print(readSource())", "11"),
+                (NativePreviewStaging.Selection(source: partial, host: partialHost, dependencyTargets: [linkedTarget]),
+                    "import Extra\nprint(readSource(), linked_value())", "11 6"),
+                (NativePreviewStaging.Selection(source: merged, host: merged, dependencyTargets: [linkedTarget, dormantTarget, wrapperTarget]),
+                    "print(readSource())", "11"),
+                (NativePreviewStaging.Selection(source: host, host: host), "print(readSource())", "11"),
+            ] {
+                let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: swift.lastPathComponent,
+                    codeSnippet: code, purpose: "Use the host's relocatable object", timeout: nil)
                 let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
                     let program = try await snippet.build(source: swift, selection: context,
                         platform: .macOS, directory: directory, process: process)
                     return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
                 }
-                #expect(output == "registered\n11\n")
+                #expect(output == "registered\n\(expected)\n")
             }
             for (file, original) in zip(protectedFiles, originals) { #expect(try Data(contentsOf: file) == original, "\(file.path)") }
             selectedSource = selection.source

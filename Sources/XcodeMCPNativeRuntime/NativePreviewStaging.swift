@@ -14,6 +14,7 @@ enum NativePreviewStaging {
         let source: NativePreviewBuild.Target
         let host: NativePreviewBuild.Target
         var dependencyTargets: [NativePreviewBuild.Target] = []
+        var archiveSearchPaths: (@MainActor (NativePreviewBuild.Target) async throws -> [(argument: String, url: URL)])?
     }
 
     static func selectTarget(_ targets: [NativePreviewBuild.Target], source: URL, platform: NativePreviewPlatform,
@@ -401,11 +402,11 @@ enum NativePreviewStaging {
         return images
     }
 
-    static func sanitizerArguments(for targets: [NativePreviewBuild.Target]) -> [String] {
-        let sanitizers = [(targets.contains(where: \.enableAddressSanitizer), "address"),
-                          (targets.contains(where: \.enableThreadSanitizer), "thread"),
-                          (targets.contains(where: \.enableUndefinedBehaviorSanitizer), "undefined")].filter(\.0).map(\.1)
-        return sanitizers.isEmpty ? [] : ["-sanitize=" + sanitizers.joined(separator: ",")]
+    static func sanitizers(for targets: [NativePreviewBuild.Target], requiredBy diagnostic: String? = nil) -> [String] {
+        [(targets.contains(where: \.enableAddressSanitizer), "address", "___asan_"),
+         (targets.contains(where: \.enableThreadSanitizer), "thread", "___tsan_"),
+         (targets.contains(where: \.enableUndefinedBehaviorSanitizer), "undefined", "___ubsan_")]
+            .filter { $0.0 && diagnostic?.contains($0.2) != false }.map(\.1)
     }
 
     struct StaticLinkInputs {
@@ -439,8 +440,9 @@ enum NativePreviewStaging {
                 }
                 let file = linkedImages[path]?.url ?? input
                 var directory: ObjCBool = false
+                // libtool also incorporates archives that have no build target.
                 if unsafe FileManager.default.fileExists(atPath: file.path, isDirectory: &directory), !directory.boolValue,
-                   try file.pathExtension == "tbd" || NativePreviewBinary.isStaticArchive(at: file, architecture: architecture)
+                   try file.pathExtension == "tbd" || (!archive && NativePreviewBinary.isStaticArchive(at: file, architecture: architecture))
                     || NativePreviewBinary.isDynamicLibrary(at: file, architecture: architecture) {
                     result.files.append(input)
                 }
@@ -484,7 +486,8 @@ enum NativePreviewStaging {
         let targets = [source] + source.dependencies.filter { dependency in
             dependency.outputURL.flatMap { linkedImages[$0.resolvingSymlinksInPath()] } == nil
         }
-        arguments += sanitizerArguments(for: targets)
+        let runtimes = sanitizers(for: targets)
+        if !runtimes.isEmpty { arguments.append("-sanitize=" + runtimes.joined(separator: ",")) }
         let inputs = try staticLinkInputs(for: targets, linkedImages: linkedImages)
         var linked = inputs.merged.union([output.resolvingSymlinksInPath()])
         for dependency in source.dependencies {

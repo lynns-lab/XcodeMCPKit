@@ -278,7 +278,7 @@ final class NativePreviewBuild {
             searchPaths(in: command, relativeTo: linkerDirectory)
         }
 
-        private func searchPaths(in command: [String], relativeTo directory: URL?) -> [(argument: String, url: URL)] {
+        func searchPaths(in command: [String], relativeTo directory: URL?) -> [(argument: String, url: URL)] {
             var paths: [(argument: String, url: URL)] = []
             var systemFrameworks: [(argument: String, url: URL)] = []
             for index in command.indices {
@@ -434,22 +434,38 @@ final class NativePreviewBuild {
         var target = record.target
         target.compilerCommand = try await compilerCommand(for: record, priorBuild: build.operation,
             workspace: workspace, source: source, image: image)
-        var dependencyTargets = targets
+        var host: Target?
+        var dependencyRecords = records.filter {
+            $0.target.architecture == target.architecture && $0.target.sdkRoot == target.sdkRoot && $0.target.sdkVariant == target.sdkVariant
+        }
         // Apps carry their package resources inside the bundle. Executables and
         // libraries can instead have resource products alongside the linked image.
         if let output = target.outputURL, NativePreviewStaging.productBundle(containing: output) == nil {
             let graph = try await dependencies(for: record, records: records, buildables: build.buildables, image: image,
                 priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination, forSnippet: true)
             target.resourceURLs = graph.resources
-            dependencyTargets = graph.targets
+            // The consuming app can link peers outside the selected library's
+            // dependency graph. Retain their per-architecture build settings.
+            let known = Set(graph.records.compactMap { $0.target.outputURL?.resolvingSymlinksInPath() })
+            dependencyRecords = graph.records + dependencyRecords.filter { record in
+                record.target.outputURL.map { !known.contains($0.resolvingSymlinksInPath()) } == true
+            }
             if try NativePreviewBinary.isStaticLibrary(at: output, architecture: target.architecture) {
                 target.dependencies = graph.linkDependencies
-                let selection = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform,
-                    architecture: target.architecture, forSnippet: true)
-                return .init(source: target, host: selection.host, dependencyTargets: dependencyTargets)
+                host = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform,
+                    architecture: target.architecture, forSnippet: true).host
             }
         }
-        return .init(source: target, host: target, dependencyTargets: dependencyTargets)
+        // The selected file needs Xcode's preview command. A linked archive
+        // only needs the search paths from its original build settings.
+        let priorBuild = build.operation
+        return .init(source: target, host: host ?? target, dependencyTargets: dependencyRecords.map(\.target)) { [self, dependencyRecords] peer in
+            guard peer.sourceFiles.contains(where: { $0.pathExtension == "swift" }),
+                  let record = dependencyRecords.first(where: { $0.target.outputURL == peer.outputURL }) else {
+                return peer.compilerSearchPaths
+            }
+            return try await archiveSearchPaths(for: record, priorBuild: priorBuild, workspace: workspace)
+        }
     }
 
     func build(workspace: AnyObject, destination selection: NativePreviewDestinations.Selection, source: URL) async throws -> Result {
@@ -600,7 +616,8 @@ final class NativePreviewBuild {
                     previewRoots = dependencies.roots
                     result[index].dependencies = dependencies.linkDependencies
                     result[index].resourceURLs = dependencies.resources
-                    for dependency in dependencies.targets {
+                    for record in dependencies.records {
+                        let dependency = record.target
                         if let existing = result.firstIndex(where: {
                             $0.outputURL == dependency.outputURL && $0.sdkRoot == dependency.sdkRoot
                                 && $0.sdkVariant == dependency.sdkVariant && $0.architecture == dependency.architecture
@@ -717,6 +734,15 @@ final class NativePreviewBuild {
                 .method(
                     "evaluateMacroExpressionAsString(_: Swift.String, level: __C.IDEMacroEvaluation_Level, buildParameters: __C.IDEBuildParameters?, overrides: [Swift.String : Swift.String]?) async throws -> Swift.String",
                     as: (@concurrent (String, AnyObject, AnyObject?, NativePreviewMacroOverrides) async throws -> String).self)))
+    }
+
+    private func expressionListEvaluator(_ serviceType: NativeSwiftType) async throws ->
+        NativeSwiftMethod<@concurrent (String, AnyObject, AnyObject?, NativePreviewMacroOverrides) async throws -> [String]> {
+        try await serviceType.resolve(
+            .swift(
+                .method(
+                    "evaluateMacroExpressionAsStringList(_: Swift.String, level: __C.IDEMacroEvaluation_Level, buildParameters: __C.IDEBuildParameters?, overrides: [Swift.String : Swift.String]?) async throws -> [Swift.String]",
+                    as: (@concurrent (String, AnyObject, AnyObject?, NativePreviewMacroOverrides) async throws -> [String]).self)))
     }
 
     private func executableDirectory(for buildable: NSObject, workspace: AnyObject, priorBuild: AnyObject) async throws -> URL {
@@ -926,7 +952,7 @@ final class NativePreviewBuild {
 
     private func dependencies(for source: TargetRecord, records: [TargetRecord], buildables: NativeSwiftValue, image: URL, priorBuild: AnyObject,
                               workspace: AnyObject, scheme: AnyObject, destination: AnyObject, forSnippet: Bool = false) async throws ->
-        (targets: [Target], roots: [Target], linkDependencies: [Target], resources: [URL]) {
+        (records: [TargetRecord], roots: [Target], linkDependencies: [Target], resources: [URL]) {
         let (graph, canonicalBuildables) = try await dependencyGraph(for: buildables, workspace: workspace, priorBuild: priorBuild)
         let canonicalSource = try canonicalBuildable(source.buildable)
         let directDependencies = try await runtime.object(graph).resolve(
@@ -1036,7 +1062,7 @@ final class NativePreviewBuild {
         }
         let reachableBuildables = reachable(from: rootBuildables, through: edges, excluding: unavailableRoots)
         let code = reachable(from: rootBuildables, through: codeEdges, excluding: unavailableRoots)
-        var targets: [Target] = []
+        var dependencies: [TargetRecord] = []
         var targetsByBuildable: [ObjectIdentifier: Target] = [:]
         for buildable in code {
             // A package product can contribute graph edges without producing its own linked artifact.
@@ -1048,7 +1074,7 @@ final class NativePreviewBuild {
                 throw NativeRuntimeError.unsupportedContract("Native dependency \(record.target.buildableName) has no linked product")
             }
             var target = record.target
-            if target.compilerCommand.arguments.isEmpty, try NativePreviewBinary.isStaticArchive(at: output, architecture: target.architecture),
+            if !forSnippet, target.compilerCommand.arguments.isEmpty, try NativePreviewBinary.isStaticArchive(at: output, architecture: target.architecture),
                let sourceFile = target.sourceFiles.filter({ $0.pathExtension == "swift" }).sorted(by: { $0.path < $1.path }).first {
                 target.compilerCommand = try await compilerCommand(for: record, priorBuild: priorBuild,
                     workspace: workspace, source: sourceFile, image: image)
@@ -1056,7 +1082,7 @@ final class NativePreviewBuild {
             if ObjectIdentifier(buildable) != ObjectIdentifier(canonicalSource) {
                 target.rendererEnvironment = try sanitizerEnvironment(for: buildable, priorBuild: priorBuild, scheme: scheme, destination: destination)
             }
-            targets.append(target)
+            dependencies.append((record.buildable, record.native, target))
             targetsByBuildable[ObjectIdentifier(buildable)] = target
         }
         var resources: [URL] = []
@@ -1086,7 +1112,7 @@ final class NativePreviewBuild {
         }
         let linkDependencies = try Self.linkDependencies(for: canonicalSource, dependencies: codeEdges, jitBuildables: jitBuildables,
             targets: targetsByBuildable, forSnippet: forSnippet)
-        return (targets, roots, linkDependencies, resources)
+        return (dependencies, roots, linkDependencies, resources)
     }
 
     static func linkDependencies(for source: NSObject, dependencies: [ObjectIdentifier: [NSObject]],
@@ -1187,6 +1213,28 @@ final class NativePreviewBuild {
             throw NativeRuntimeError.unsupportedContract("The native resource product path is not absolute: \(path)")
         }
         return URL(filePath: path).resolvingSymlinksInPath()
+    }
+
+    private func archiveSearchPaths(for record: TargetRecord, priorBuild: AnyObject, workspace: AnyObject) async throws
+        -> [(argument: String, url: URL)] {
+        guard let blueprint = try NativeObjCGetters.object(record.buildable, selector: "blueprint") as? NSObject else {
+            throw NativeRuntimeError.unsupportedContract("The linked target has no build settings")
+        }
+        let (service, type, context) = try await macroEvaluation(workspace: workspace, priorBuild: priorBuild)
+        let (parameters, level) = try context(record.buildable, blueprint)
+        let evaluate = try await expressionEvaluator(type)
+        let directory = try await compilerWorkingDirectory { macro in
+            try unsafe await evaluate.unsafeInvoke(on: service, "$(\(macro))", level, parameters, NativePreviewMacroOverrides(value: nil))
+        }
+        let list = try await expressionListEvaluator(type)
+        func values(_ macro: String) async throws -> [String] {
+            try unsafe await list.unsafeInvoke(on: service, "$(\(macro))", level, parameters, NativePreviewMacroOverrides(value: nil))
+        }
+        var arguments = try await values("FRAMEWORK_SEARCH_PATHS").flatMap { ["-F", $0] }
+        arguments += try await values("SYSTEM_FRAMEWORK_SEARCH_PATHS").flatMap { ["-Fsystem", $0] }
+        let flags = try await values("OTHER_SWIFT_FLAGS")
+        arguments += try record.target.expandedCommand(["swiftc"] + flags, in: directory).filter { $0 != "-Xcc" }
+        return record.target.searchPaths(in: arguments, relativeTo: directory)
     }
 
     private func compilerCommand(for record: TargetRecord, priorBuild: AnyObject, workspace: AnyObject,

@@ -1,4 +1,5 @@
 import Foundation
+import MachOArchiveKit
 import MachOKit
 
 @safe
@@ -38,6 +39,46 @@ enum NativePreviewBinary {
         try header(at: url, architecture: architecture)?.bytes == Data("!<arch>\n".utf8)
     }
 
+    // libtool flattens nested archives. ld reports one-based member indices
+    // in the outer archive, and distinct input objects can have the same name.
+    static func mergedMembers(in output: URL, loaded: Set<Int>, inputs: [URL], architecture: String) throws
+        -> (objects: Set<URL>, archives: [URL: Set<Int>]) {
+        func objects(in file: URL, including: (Int, String) -> Bool) throws -> [(index: Int, name: String, data: Data)] {
+            guard let header = try header(at: file, architecture: architecture), header.bytes == Data("!<arch>\n".utf8) else { return [] }
+            let archive = try ArchiveFile(url: file, headerStartOffset: header.offset, size: header.size)
+            let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
+            return try archive.members.enumerated().compactMap { index, member in
+                let name = member.name(in: archive)
+                guard including(index + 1, name) else { return nil }
+                guard let start = member.dataOffset(in: archive) else { throw ObjectArchiveKitError.invalidHeader }
+                let end = member.offset + ArchiveMemberHeader.layoutSize + member.header.size
+                guard start <= end, end <= bytes.count - header.offset else { throw ObjectArchiveKitError.invalidHeader }
+                return (index + 1, name, bytes[(header.offset + start)..<(header.offset + end)])
+            }
+        }
+        guard !inputs.isEmpty else { return ([], [:]) }
+        let active = try objects(in: output) { index, _ in loaded.contains(index) }
+        let byName = Dictionary(grouping: active, by: \.name)
+        var files = Set<URL>()
+        var archives: [URL: Set<Int>] = [:]
+        for input in inputs {
+            if let matches = byName[input.lastPathComponent],
+               let header = try header(at: input, architecture: architecture), header.bytes != Data("!<arch>\n".utf8) {
+                let bytes = try Data(contentsOf: input, options: .mappedIfSafe)
+                let size = header.size ?? bytes.count
+                guard size <= bytes.count - header.offset else { throw ObjectArchiveKitError.invalidHeader }
+                let object = bytes[header.offset..<(header.offset + size)]
+                if matches.contains(where: { $0.data == object }) { files.insert(input) }
+                continue
+            }
+            let candidates = try objects(in: input) { _, name in byName[name] != nil }
+            for object in candidates where byName[object.name]?.contains(where: { $0.data == object.data }) == true {
+                archives[input, default: []].insert(object.index)
+            }
+        }
+        return (files, archives)
+    }
+
     static func isStaticLibrary(at url: URL, architecture: String = "arm64", includingArchives: Bool = true) throws -> Bool {
         guard let header = try header(at: url, architecture: architecture) else { return false }
         if header.bytes == Data("!<arch>\n".utf8) { return includingArchives }
@@ -74,7 +115,9 @@ enum NativePreviewBinary {
         return try file(at: url, header: header)
     }
 
-    private static func file(at url: URL, header: (bytes: Data, offset: Int, cpu: CPUType)) throws -> MachOFile? {
+    private typealias Header = (bytes: Data, offset: Int, cpu: CPUType, size: Int?)
+
+    private static func file(at url: URL, header: Header) throws -> MachOFile? {
         guard magic(of: header.bytes.prefix(4))?.is64BitMach == true else { return nil }
         let file = try MachOFile(url: url, headerStartOffset: header.offset)
         guard file.header.cpuType == header.cpu else { return nil }
@@ -83,22 +126,22 @@ enum NativePreviewBinary {
 
     // A universal container can hold archives or Mach-O images. Inspect the
     // selected slice before passing any payload to the Mach-O reader.
-    private static func header(at url: URL, architecture: String) throws -> (bytes: Data, offset: Int, cpu: CPUType)? {
+    private static func header(at url: URL, architecture: String) throws -> Header? {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         guard let bytes = try handle.read(upToCount: 8), bytes.count == 8 else { return nil }
         let cpu: CPUType = architecture.hasPrefix("x86_64") ? .x86_64 : .arm64
         guard magic(of: bytes.prefix(4))?.isFat == true else {
-            return (bytes, 0, cpu)
+            return (bytes, 0, cpu, nil)
         }
         guard case .fat(let universal) = try MachOKit.loadFromFile(url: url) else { return nil }
         let slices = universal.arches
         let subtype: CPUSubType = cpu == .x86_64 ? .x86(.x86_64_all) : .arm64(.arm64_all)
         guard let slice = slices.first(where: { $0.cpuSubType == subtype }) ?? slices.first(where: { $0.cpuType == cpu }),
-              let offset = Int(exactly: slice.offset), slice.size >= 8 else { return nil }
+              let offset = Int(exactly: slice.offset), let size = Int(exactly: slice.size), size >= 8 else { return nil }
         try handle.seek(toOffset: slice.offset)
         guard let data = try handle.read(upToCount: 8), data.count == 8 else { return nil }
-        return (data, offset, cpu)
+        return (data, offset, cpu, size)
     }
 
     /// The magic in a file's first four bytes, read as a little-endian word like the Mach-O loader does.
