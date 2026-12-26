@@ -39,7 +39,12 @@ struct NativePreviewToolTests {
         let remap = ["type": "directory-remap", "name": "/^source", "external-contents": root.path]
         let overlayData = try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [remap]])
         try overlayData.write(to: overlay)
-        let product = root.appendingPathComponent("App")
+        let app = root.appendingPathComponent("App.app")
+        let product = app.appendingPathComponent("Contents/MacOS/App")
+        try FileManager.default.createDirectory(at: product.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "dev.lynnswap.App",
+            "CFBundleExecutable": "App", "CFBundlePackageType": "APPL"], format: .binary, options: 0)
+            .write(to: app.appendingPathComponent("Contents/Info.plist"))
         var objects = script ? [object, root.appendingPathComponent("main.o")] : [object]
         let products = objects + [diagnostics, dependenciesFile, references, optimizationRecord, product]
         for file in products { try Data("original".utf8).write(to: file) }
@@ -97,10 +102,15 @@ struct NativePreviewToolTests {
             let vendor = root.appendingPathComponent("Vendor")
             let library = vendor.appendingPathComponent("Marker.framework/Marker")
             try FileManager.default.createDirectory(at: library.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let inner = app.appendingPathComponent("Contents/Frameworks/libInner.dylib")
+            try FileManager.default.createDirectory(at: inner.deletingLastPathComponent(), withIntermediateDirectories: true)
             let marker = root.appendingPathComponent("Marker.c")
-            try #"const char *marker(void) { return "42"; }"#.write(to: marker, atomically: true, encoding: .utf8)
+            try #"const char *inner(void) { return "42"; }"#.write(to: marker, atomically: true, encoding: .utf8)
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-dynamiclib",
-                "-install_name", "@loader_path/Libraries/Marker.framework/Marker", marker.path, "-o", library.path])
+                "-install_name", "@executable_path/../Frameworks/libInner.dylib", marker.path, "-o", inner.path])
+            try "const char *inner(void); const char *marker(void) { return inner(); }".write(to: marker, atomically: true, encoding: .utf8)
+            try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-dynamiclib",
+                "-install_name", "@loader_path/Libraries/Marker.framework/Marker", marker.path, inner.path, "-o", library.path])
             let code = root.appendingPathComponent("Registration.mm")
             let member = root.appendingPathComponent("Registration.o")
             let archive = root.appendingPathComponent("Registration.a")
@@ -120,7 +130,7 @@ struct NativePreviewToolTests {
             inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-sanitize=address", "/^source/Helper.swift"]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
-            -force_load "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
+            -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
             """.write(to: flags, atomically: true, encoding: .utf8)
             try #""-Wl,@Link Flags.rsp""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
             link.append("@Outer.rsp")

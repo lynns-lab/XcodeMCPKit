@@ -368,8 +368,27 @@ struct NativeCodeSnippet: Decodable {
         }
         let name = product.deletingPathExtension().lastPathComponent
         let staged = directory.appendingPathComponent(name + ".app", isDirectory: true)
+        let executableDirectory = platform.executableDirectory(in: staged)
+        try files.createDirectory(at: executableDirectory, withIntermediateDirectories: true)
+        if product.pathExtension != "framework" {
+            // Dependencies of linked libraries can use @executable_path. Preserve
+            // the app's layout around a new executable, including embedded libraries.
+            let executable = bundle.executableURL?.lastPathComponent ?? name
+            let binaries = platform.executableDirectory(in: product)
+            func copyContents(from original: URL, to copy: URL, excluding omitted: String) throws {
+                for item in try files.contentsOfDirectory(at: original, includingPropertiesForKeys: nil)
+                    where item.lastPathComponent != omitted && item.lastPathComponent != "_CodeSignature" {
+                    try files.copyItem(at: item, to: copy.appendingPathComponent(item.lastPathComponent))
+                }
+            }
+            if !platform.isSimulator {
+                try copyContents(from: binaries.deletingLastPathComponent(), to: executableDirectory.deletingLastPathComponent(),
+                    excluding: binaries.lastPathComponent)
+            }
+            try copyContents(from: binaries, to: executableDirectory, excluding: executable)
+            return executableDirectory.appendingPathComponent(executable)
+        }
         let stagedResources = platform.resourcesDirectory(in: staged)
-        try files.createDirectory(at: platform.executableDirectory(in: staged), withIntermediateDirectories: true)
         try files.createDirectory(at: stagedResources, withIntermediateDirectories: true)
         if files.fileExists(atPath: resources.path) {
             for item in try files.contentsOfDirectory(at: resources, includingPropertiesForKeys: nil) {
@@ -378,12 +397,11 @@ struct NativeCodeSnippet: Decodable {
                 try files.copyItem(at: item, to: stagedResources.appendingPathComponent(item.lastPathComponent))
             }
         }
-        let info = product.pathExtension == "framework" ? resources.appendingPathComponent("Info.plist") : platform.infoURL(in: product)
-        do { try files.copyItem(at: info, to: platform.infoURL(in: staged)) }
-        catch CocoaError.fileReadNoSuchFile where product.pathExtension == "framework" {
+        do { try files.copyItem(at: resources.appendingPathComponent("Info.plist"), to: platform.infoURL(in: staged)) }
+        catch CocoaError.fileReadNoSuchFile {
             // A static framework can consist of just its archive and module.
         }
-        return platform.executableDirectory(in: staged).appendingPathComponent(name)
+        return executableDirectory.appendingPathComponent(name)
     }
 
     @MainActor
@@ -454,6 +472,8 @@ struct NativeCodeSnippet: Decodable {
             for (index, flag) in flags.enumerated() {
                 if ["-ObjC", "-all_load", "-noall_load"].contains(flag) {
                     arguments += ["-Xlinker", flag]
+                } else if flag == "-u", flags.indices.contains(index + 1) {
+                    arguments += ["-Xlinker", flag, "-Xlinker", flags[index + 1]]
                 } else if flag == "-rpath", flags.indices.contains(index + 1) {
                     let path = paths.physical(flags[index + 1])
                     addRunPath(path)
