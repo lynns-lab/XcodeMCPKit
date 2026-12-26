@@ -492,13 +492,15 @@ struct NativeCodeSnippet: Decodable {
     @MainActor
     private func partialLink(_ target: NativePreviewBuild.Target, replacing replacement: Replacement? = nil,
                              directory: URL, sdk: String, process: NativePreviewProcess) async throws -> (object: URL, trace: String) {
-        let file = directory.appendingPathComponent("Partial.o")
+        let inputs = try target.linkedInputs()
+        let file = try NativePreviewStaging.stagedOutput(for: target, inputs: inputs, in: directory,
+            fallback: directory.appendingPathComponent("Partial.o"))
         // Once the linker has folded an archive member into Partial.o, the
         // final link no longer reports the archive that supplied that code.
         let trace = directory.appendingPathComponent("Partial.log")
         try await NativePreviewStaging.withLinkFiles(in: directory) { auxiliary in
             var inserted = false
-            let command = try NativePreviewStaging.stagedLinkCommand(target, arguments: target.linkedInputs().driverArguments,
+            let command = try NativePreviewStaging.stagedLinkCommand(target, arguments: inputs.driverArguments,
                 output: file, directory: auxiliary, linkerArguments: ["-why_load"]) { path in
                 guard let replacement, let original = target.url(for: path), replacement.originals.contains(original.resolvingSymlinksInPath()) else {
                     return path
@@ -784,8 +786,8 @@ struct NativeCodeSnippet: Decodable {
         let clangDrivers: Set<String> = ["clang", "clang++", "cc", "c++"]
         guard swift || clangDrivers.contains(URL(filePath: driver).lastPathComponent) else { return [:] }
         let sources = inputs.driverArguments.compactMap { argument -> URL? in
-            guard swift, argument.swiftInput != nil, argument.destination == .driver, argument.value.hasSuffix(".swift") else { return nil }
-            return owner.url(for: argument.value)?.resolvingSymlinksInPath()
+            guard argument.isSwiftSource else { return nil }
+            return owner.url(for: argument.value, swiftSource: true)?.resolvingSymlinksInPath()
         }
         let files = Set(inputs.files)
         let explicitLanguage = inputs.driverArguments.contains {
@@ -801,8 +803,10 @@ struct NativeCodeSnippet: Decodable {
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         // Even a dry run can remove diagnostics and checks whether the
         // original object (which the snippet replaces) is still on disk.
+        let product = try NativePreviewStaging.stagedOutput(for: owner, inputs: inputs, in: scratch,
+            fallback: scratch.appendingPathComponent("Product"))
         let staged = try NativePreviewStaging.stagedLinkCommand(owner, arguments: inputs.driverArguments,
-            output: scratch.appendingPathComponent("Product"), directory: scratch) { path in
+            output: product, directory: scratch) { path in
             guard let url = owner.url(for: path) else { return path }
             return objectsByPath[url.resolvingSymlinksInPath()]?.path ?? path
         }
@@ -812,13 +816,13 @@ struct NativeCodeSnippet: Decodable {
         let jobs = try await process.compilerJobs(staged, sdk: sdk, directory: owner.driverDirectory, scratch: scratch)
         for (index, job) in jobs.enumerated() where job.dropFirst().first == "-frontend" {
             let response = scratch.appendingPathComponent("Swift-\(index).rsp")
-            var compiler = try owner.expandedCommand(job, in: owner.linkerDirectory)
+            var compiler = try owner.expandedCommand(job, in: owner.driverDirectory)
             guard compiler.dropFirst(2).first == "-c" || compiler.dropFirst(2).first == "-emit-bc" else { continue }
             removeAuxiliaryOutputs(from: &compiler)
             let outputs = compiler.indices.filter { compiler[$0] == "-o" && compiler.indices.contains($0 + 1) }
             let primaries = compiler.indices.compactMap { i -> URL? in
                 guard compiler[i] == "-primary-file", compiler.indices.contains(i + 1) else { return nil }
-                return owner.url(for: compiler[i + 1])?.resolvingSymlinksInPath()
+                return owner.url(for: compiler[i + 1], swiftSource: true)?.resolvingSymlinksInPath()
             }
             // Whole-module jobs have no primary file and can produce one object
             // for all inputs or one for each input when multithreaded.
@@ -833,7 +837,7 @@ struct NativeCodeSnippet: Decodable {
             for (offset, source) in files.enumerated() {
                 objects[source] = outputFiles[outputFiles.count == 1 ? 0 : offset]
             }
-            try await process.runCompiler(compiler, responseFile: response, directory: owner.linkerDirectory)
+            try await process.runCompiler(compiler, responseFile: response, directory: owner.driverDirectory)
         }
         guard sources.allSatisfy({ objects[$0] != nil }) else { throw unavailable }
         guard needsClang else { return objects }

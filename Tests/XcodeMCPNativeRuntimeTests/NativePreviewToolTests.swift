@@ -19,7 +19,10 @@ struct NativePreviewToolTests {
         let compilerDirectory = root.appendingPathComponent("Swift Inputs", isDirectory: true)
         try FileManager.default.createDirectory(at: compilerDirectory, withIntermediateDirectories: true)
         let source = root.appendingPathComponent("App.swift")
-        let original = "fileprivate let base = 40\n" + (script ? "fileprivate import Foundation" : """
+        let original = "fileprivate let base = 40\n" + (script ? """
+        fileprivate import Foundation
+        @_silgen_name("base") fileprivate func linkedBase() -> Int32
+        """ : """
         #if os(iOS)
         private import Foundation
         #else
@@ -96,7 +99,7 @@ struct NativePreviewToolTests {
             try """
             @_cdecl("generated_value") public func linkedValue() -> Int32 {
             #if LINK_SETTING
-                extraValue()
+                #fileID.hasPrefix("Tool/") ? extraValue() : 13
             #else
                 13
             #endif
@@ -125,7 +128,7 @@ struct NativePreviewToolTests {
             try await previewBinaryOutput(compiler, ["-frontend", "-c", "-module-name", "App", "-target",
                 NativePreviewPlatform.macOS.triple, "-sdk", sdk, main.path, "-primary-file", helper.path, "-o", caller.path])
             objects.append((caller, [helper]))
-            expression = "indirect()"
+            expression = "indirect() + Int(linkedBase())"
             let fileList = compilerDirectory.appendingPathComponent("Source Files.SwiftFileList")
             try "\(primary)\n/^source/main.swift\n/^source/Helper.swift\n"
                 .write(to: fileList, atomically: true, encoding: .utf8)
@@ -590,13 +593,15 @@ struct NativePreviewToolTests {
 
     @Test func swiftForwardsDirectLinkerInputsBeforeClangArguments() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let clang = root.appendingPathComponent("Link Inputs")
+        try FileManager.default.createDirectory(at: clang, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        try Data("Tail.o\n".utf8).write(to: root.appendingPathComponent("Tail.LinkFileList"))
+        try Data("Tail.o\n".utf8).write(to: clang.appendingPathComponent("Tail.LinkFileList"))
         var host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["swiftc", "-target", NativePreviewPlatform.macOS.triple, "-module-name", "Host", "Sample.a", "Main.o",
                 "-Xlinker", "-x", "-Xlinker", "-map", "-Xlinker", "/build/Host.map",
+                "-Xclang-linker", "-working-directory", "-Xclang-linker", "Link Inputs",
                 "-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl,-force_load",
                 "-Xclang-linker", "Source.a", "-Xclang-linker", "-Xlinker",
                 "-Xcc", "-DFIXTURE", "-Xclang-linker", "Nested.a", "-Xlinker", "Direct.a", "-Xlinker", "-force_load", "-o", "Host",
@@ -605,6 +610,7 @@ struct NativePreviewToolTests {
         try await host.resolveLinkCommand(swiftOptions: { try await SwiftLinkOptions.read(from: previewInstallation()) }) { nil }
         let inputs = try host.linkedInputs()
         #expect(inputs.files.map(\.lastPathComponent) == ["Sample.a", "Main.o", "Tail.o", "Direct.a", "Source.a", "Nested.a"])
+        #expect(inputs.files.allSatisfy { $0.deletingLastPathComponent().path == clang.path })
         let command = try NativePreviewStaging.stagedLinkCommand(host, arguments: inputs.driverArguments,
             output: root.appendingPathComponent("Staged"), directory: root) { $0 == "Source.a" ? nil : $0 }
         let staged = try host.linkedInputs(in: command)
@@ -723,7 +729,7 @@ struct NativePreviewToolTests {
             try "public func linked() -> Int { 13 }".write(to: extra, atomically: true, encoding: .utf8)
             try Data("original".utf8).write(to: module)
             try Data("scan".utf8).write(to: scanDiagnostics)
-            inputs = ["-parse-as-library", "-module-name", "Linked", "-emit-module-path", module.path,
+            inputs = ["-parse-as-library", "-emit-module-path", module.path, "-ir-output-dir", root.path, "-sil-output-dir", root.path,
                       "-explicit-module-build", "-dependency-scan-serialize-diagnostics-path", scanDiagnostics.path, extra.path, input.path]
         case "forwarded": inputs = ["--", "-Wl,-force_load," + input.path]
         case "working": inputs = ["-working-directory", object.deletingLastPathComponent().path, "--", object.lastPathComponent]
@@ -790,6 +796,12 @@ struct NativePreviewToolTests {
         if kind == "module" {
             #expect(try Data(contentsOf: module) == Data("original".utf8))
             #expect(try Data(contentsOf: scanDiagnostics) == Data("scan".utf8))
+            for name in ["Linked.ll", "Linked.sil"] {
+                #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path))
+            }
+            let symbols = try await process.xcrun(["nm", "-gUj", linked.url.path])
+            let names = try await process.xcrun(["swift-demangle"] + symbols.split(separator: "\n").map(String.init))
+            #expect(names.contains("Host.linked()"))
         }
         if kind == "orderedForceLoad" {
             #expect(linked.linkInputs.map(\.lastPathComponent) == ["Combined.o", "Other.o", "Main.o"])

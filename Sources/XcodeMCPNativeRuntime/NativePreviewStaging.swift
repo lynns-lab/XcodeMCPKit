@@ -530,13 +530,16 @@ enum NativePreviewStaging {
             ? "PreviewSource.a" : output.lastPathComponent)
         try copyReplacingItem(output, to: input)
         return try await withLinkFiles(in: directory) { auxiliary in
-            let command = try hostedStaticProductCommand(source: source, host: host, product: input, image: image,
+            let inputs = try host.linkedInputs()
+            let linked = try stagedOutput(for: host, inputs: inputs, in: auxiliary, fallback: image)
+            let command = try hostedStaticProductCommand(source: source, host: host, inputs: inputs, product: input, image: linked,
                 directory: auxiliary.appendingPathComponent("PreviewLink", isDirectory: true), installName: installName)
             try await process.runCompiler(command, responseFile: auxiliary.appendingPathComponent("HostLink.rsp"),
                 directory: host.driverDirectory)
+            if linked != image { try copyReplacingItem(linked, to: image) }
             _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", image.path])
-            let inputs = try host.linkedInputs(in: command)
-            return LinkedPreviewImage(url: image, searchPaths: inputs.searchPaths, linkInputs: inputs.files)
+            let staged = try host.linkedInputs(in: command)
+            return LinkedPreviewImage(url: image, searchPaths: staged.searchPaths, linkInputs: staged.files)
         }
     }
 
@@ -596,10 +599,21 @@ enum NativePreviewStaging {
         return try await NativePreviewTool.withStagedDirectory(in: parent, operation: operation)
     }
 
+    // swiftc infers the module name of link-time sources from the output
+    // basename. Keep it even when the renderer needs a different final name.
+    static func stagedOutput(for target: NativePreviewBuild.Target, inputs: NativePreviewBuild.Target.LinkInputs,
+                             in directory: URL, fallback: URL) throws -> URL {
+        guard inputs.driverArguments.contains(where: \.isSwiftSource), let product = target.outputURL,
+              product.lastPathComponent != fallback.lastPathComponent else { return fallback }
+        let stage = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        return stage.appendingPathComponent(product.lastPathComponent)
+    }
+
     private static func hostedStaticProductCommand(source: NativePreviewBuild.Target, host: NativePreviewBuild.Target,
+                                                   inputs: NativePreviewBuild.Target.LinkInputs,
                                                    product: URL, image: URL, directory: URL, installName: String?) throws -> [String] {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let inputs = try host.linkedInputs()
         let mergesArchives = try NativePreviewBinary.isStaticArchive(at: product)
         var owned = Set((source.objectFiles + [source.outputURL].compactMap { $0 }).map { $0.resolvingSymlinksInPath() })
         // A relocatable link can leave archive members for the host's final link.

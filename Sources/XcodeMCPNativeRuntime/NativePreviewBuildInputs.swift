@@ -52,6 +52,7 @@ struct NativePreviewBuildInputs {
         case "-serialize-diagnostics-path", "-dependency-scan-serialize-diagnostics-path", "-supplementary-output-file-map",
              "-output-file-map", "-index-store-path",
              "-index-unit-output-path", "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path",
+             "-ir-output-dir", "-sil-output-dir", "-serialize-breaking-changes-path", "-dependency-scan-cache-path",
              "-stats-output-dir", "-scanner-output-dir", "-save-optimization-record-path", "-save-optimization-record-passes",
              "-dump-api-path", "-dump-migration-states-dir", "-pch-output-dir":
             return 1
