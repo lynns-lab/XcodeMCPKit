@@ -467,16 +467,15 @@ struct NativeCodeSnippet: Decodable {
             }
             return true
         }
-        var files: [URL] = []
         for owner in owners {
             let inputs = try owner.linkedInputs()
-            files += inputs.files
             let flags = inputs.arguments.map(\.value)
             if flags.contains("-link-objc-runtime") || flags.contains("-fobjc-link-runtime") {
                 driverArguments += ["-Xclang-linker", "-fobjc-link-runtime"]
             }
             for (index, flag) in flags.enumerated() {
-                if ["-ObjC", "-all_load", "-noall_load", "-dead_strip", "-dead_strip_dylibs"].contains(flag) {
+                if ["-ObjC", "-all_load", "-noall_load", "-dead_strip", "-dead_strip_dylibs",
+                    "-search_dylibs_first", "-search_paths_first"].contains(flag) {
                     arguments += [flag]
                 } else if flag == "-u", flags.indices.contains(index + 1) {
                     arguments += [flag, flags[index + 1]]
@@ -495,25 +494,36 @@ struct NativeCodeSnippet: Decodable {
                         let relative = path.drop(while: { $0 != "/" }).dropFirst()
                         addRunPath(output.deletingLastPathComponent().appendingPathComponent(String(relative)).standardizedFileURL.path)
                     }
-                } else if NativePreviewBuild.Target.fileOptions.contains(flag),
-                          flags.indices.contains(index + 1), let file = owner.url(for: flags[index + 1]) {
-                    let path = file.resolvingSymlinksInPath()
-                    if flag == "-force_load", try loadReplacedArchive(path) { continue }
-                    if linked.insert(path).inserted {
-                        arguments += [flag, file.path]
-                        try locate(file)
-                    }
                 }
             }
             for path in owner.searchPaths(in: flags) { addSearchPath(path) }
-            for library in inputs.libraries {
-                if let file = library.file {
-                    let path = file.resolvingSymlinksInPath()
-                    if library.option == "-force-l", try loadReplacedArchive(path) { continue }
-                    guard linked.insert(path).inserted else { continue }
-                    try locate(file)
+            // Exclude replaced products and inputs contributed by a previous target.
+            // Leave repeated references within the original command for ld to resolve.
+            let previouslyLinked = linked
+            for item in inputs.items {
+                let operands: [String]
+                let forceLoad: Bool
+                switch item {
+                case .file(let file, let option):
+                    forceLoad = option == "-force_load"
+                    if let option { operands = [option, file.path] }
+                    else {
+                        guard ["o", "a", "dylib", "tbd"].contains(file.pathExtension)
+                            || NativePreviewStaging.frameworkBundle(containing: file)?.deletingPathExtension().lastPathComponent == file.lastPathComponent,
+                            FileManager.default.fileExists(atPath: file.path) else { continue }
+                        operands = [file.path]
+                    }
+                case .library(let library):
+                    forceLoad = library.option == "-force-l"
+                    operands = library.linkerArguments
                 }
-                arguments += library.linkerArguments
+                if let file = item.file {
+                    let path = file.resolvingSymlinksInPath()
+                    if forceLoad, try loadReplacedArchive(path) { continue }
+                    guard !previouslyLinked.contains(path) else { continue }
+                    if linked.insert(path).inserted { try locate(file) }
+                }
+                arguments += operands
             }
         }
         for owner in owners {
@@ -527,12 +537,6 @@ struct NativeCodeSnippet: Decodable {
             try locate(file)
         }
         for file in target.dependencies.compactMap(\.outputURL) + dependencies.files { try link(file) }
-        for file in files {
-            guard ["o", "a", "dylib", "tbd"].contains(file.pathExtension)
-                || NativePreviewStaging.frameworkBundle(containing: file)?.deletingPathExtension().lastPathComponent == file.lastPathComponent,
-                FileManager.default.fileExists(atPath: file.path) else { continue }
-            try link(file)
-        }
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
         arguments += ["-e", "_" + entry]
         if !staged.relocations.isEmpty { arguments.append("-headerpad_max_install_names") }

@@ -24,6 +24,7 @@ struct NativePreviewToolTests {
         struct CoreFoundation {}
         @_cdecl("sourceValue") func sourceValue() -> Int32 { Int32(App.addition) }
         @_silgen_name("aliasedValue") func aliasValue() -> Int32
+        @_silgen_name("selectedValue") func selectedValue() -> Int32
         @main struct App {
             static let addition: Increment = 2
             static func main() { print("app entry point") }
@@ -138,17 +139,25 @@ struct NativePreviewToolTests {
             """.write(to: code, atomically: true, encoding: .utf8)
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", code.path, "-o", member.path])
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
+            for (name, value) in [("First", 0), ("Second", 10)] {
+                let library = vendor.appendingPathComponent("lib\(name).a")
+                let object = library.deletingPathExtension().appendingPathExtension("o")
+                try "int selectedValue(void) { return \(value); }".write(to: marker, atomically: true, encoding: .utf8)
+                try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", marker.path, "-o", object.path])
+                try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", object.path, "-o", library.path])
+            }
             try "private import Dispatch\ntypealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-disable-implicit-concurrency-module-import",
                 "-sanitize=address", "-F", root.path, "/^source/Helper.swift"]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
             -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
+            -L "\(vendor.path)" "\(vendor.path)/libFirst.a" -lSecond
             -alias _sourceValue _aliasedValue -dead_strip
             """.write(to: flags, atomically: true, encoding: .utf8)
             try #""-Wl,@Link Flags.rsp""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
             link.append("@Outer.rsp")
-            expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue())"#
+            expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue())"#
         }
         let target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
@@ -657,7 +666,7 @@ struct NativePreviewToolTests {
         """.utf8).write(to: categoryCode)
         let runtimeCode = root.appendingPathComponent("RuntimeOnly.m")
         let runtimeObject = root.appendingPathComponent("RuntimeOnly.o")
-        let runtimeArchive = root.appendingPathComponent("RuntimeOnly.a")
+        let runtimeArchive = root.appendingPathComponent("libRuntimeOnly.a")
         try Data("""
         #import <Foundation/Foundation.h>
         @interface PreviewRuntimeOnly : NSObject
@@ -678,11 +687,13 @@ struct NativePreviewToolTests {
         let swiftLibraries = URL(filePath: compiler).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("lib/swift/macosx")
         let dependencyInfo = root.appendingPathComponent("Host_dependency_info.dat")
         let ltoOutput = root.appendingPathComponent("Host_lto.o")
+        try FileManager.default.copyItem(at: mergedArchive, to: root.appendingPathComponent("libSupport.a"))
         var appCommand = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk, "-dynamiclib", "-fobjc-link-runtime",
-            "-filelist", fileList.path, "-F", root.path, "-L", support.deletingLastPathComponent().path,
+            "-filelist", forceLoad ? fileList.path + "," + root.path : fileList.path,
+            "-F", root.path, "-L", root.path, "-L", support.deletingLastPathComponent().path, "-Wl,-search_dylibs_first",
             "-lSupport", "-lz", "-L" + swiftLibraries.path, "-L/usr/lib/swift", "-framework", "Foundation",
             "-Xlinker", "-load_hidden", "-Xlinker", categoryArchive.path,
-            "-Xlinker", "-force_load", "-Xlinker", runtimeArchive.path, "-Xlinker", "-alias", "-Xlinker", "_main",
+            "-lRuntimeOnly", "-Wl,-force-lRuntimeOnly", "-Xlinker", "-alias", "-Xlinker", "_main",
             "-Xlinker", "___debug_main_executable_dylib_entry_point", "-install_name", "@rpath/Host.debug.dylib",
             "-Xlinker", "-dependency_info", "-Xlinker", dependencyInfo.path, "-Xlinker", "-object_path_lto", "-Xlinker", ltoOutput.path,
             "-Xlinker", "-no_adhoc_codesign", "-o", appImage.path]
@@ -719,6 +730,7 @@ struct NativePreviewToolTests {
             codeSnippet: """
             print(previewValue(), Bundle(for: HostedStaticResourceToken.self).bundleIdentifier ?? "missing")
             print(ProcessInfo.processInfo.environment["SNIPPET_MERGED_MEMBER"] ?? "missing")
+            print(NSClassFromString("PreviewRuntimeOnly") != nil)
             """,
             purpose: "Read a value that uses libraries provided by the host", timeout: nil)
         let snippetOutput = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
@@ -726,7 +738,7 @@ struct NativePreviewToolTests {
                 platform: .macOS, directory: directory, process: process)
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
-        #expect(snippetOutput == "22 dev.lynnswap.StaticHost\nloaded\n")
+        #expect(snippetOutput == "22 dev.lynnswap.StaticHost\nloaded\ntrue\n")
         let helper = root.appendingPathComponent("Helper")
         try FileManager.default.createDirectory(at: helper.appendingPathComponent("Frameworks"), withIntermediateDirectories: true)
         let loader = root.appendingPathComponent("Loader.m")

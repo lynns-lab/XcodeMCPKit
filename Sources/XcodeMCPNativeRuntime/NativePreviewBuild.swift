@@ -86,6 +86,20 @@ final class NativePreviewBuild {
             }
         }
 
+        // Replay explicit and named inputs in the same order. Two archives
+        // can define the same symbol, and a later reference can force-load one.
+        enum LinkInput {
+            case file(URL, option: String? = nil)
+            case library(LinkedLibrary)
+
+            var file: URL? {
+                switch self {
+                case .file(let url, _): url
+                case .library(let library): library.file
+                }
+            }
+        }
+
         static let frameworkOptions: Set<String> = [
             "-framework", "-weak_framework", "-assert_weak_framework", "-needed_framework", "-reexport_framework",
             "-upward_framework", "-delay_framework", "-merge_framework",
@@ -104,42 +118,71 @@ final class NativePreviewBuild {
                 "-assert-weak-l", "-delay-l", "-merge-l"].first { argument.hasPrefix($0) }
         }
 
+        func fileListEntries(_ operand: String) throws -> [String] {
+            var file = url(for: operand) ?? URL(filePath: operand)
+            var prefix = ""
+            // ld prefers an existing filename containing a comma over file[,dirname].
+            if let comma = operand.lastIndex(of: ","), !FileManager.default.fileExists(atPath: file.path) {
+                let path = String(operand[..<comma])
+                file = url(for: path) ?? URL(filePath: path)
+                prefix = String(operand[operand.index(after: comma)...]) + "/"
+            }
+            return try String(contentsOf: file, encoding: .utf8).split(whereSeparator: \.isNewline).map { prefix + $0 }
+        }
+
         func linkedInputs(in rawCommand: [String]? = nil) throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)],
-                                      libraries: [LinkedLibrary], arguments: [(value: String, forwarded: Bool)]) {
+                                      items: [LinkInput], arguments: [(value: String, forwarded: Bool)]) {
             let arguments = try linkArguments(in: rawCommand ?? linkCommandLine)
             let command = arguments.map(\.value)
-            var inputs: [URL] = []
+            var items: [LinkInput] = []
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
-            var namedInputs: [(option: String, name: String)] = []
-            for index in command.indices.dropFirst() {
+            let searchMode = command.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
+            func library(_ option: String, _ name: String) -> LinkInput {
+                let framework = Self.frameworkOptions.contains(option)
+                let paths = searchPaths.lazy.filter { $0.framework == framework }
+                let groups: [[String]]
+                if framework { groups = [["\(name).framework/\(name)"]] }
+                else if name.hasSuffix(".o") { groups = [[name]] }
+                else if searchMode == "-search_dylibs_first" { groups = [["lib\(name).dylib"], ["lib\(name).a"]] }
+                else { groups = [["lib\(name).dylib", "lib\(name).a"]] }
+                let candidates = groups.lazy.flatMap { names in
+                    paths.flatMap { path in names.map { path.url.appendingPathComponent($0) } }
+                }
+                return .library(LinkedLibrary(option: option, name: name,
+                    file: candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) })))
+            }
+            var index = 1
+            while index < command.count {
                 let argument = command[index]
-                if Self.linkOutputOptions.contains(command[index - 1]) || command[index - 1] == "-lto_library" { continue }
                 let next = command.indices.contains(index + 1) ? command[index + 1] : nil
-                if argument == "-filelist", let fileList = next.flatMap({ url(for: $0) }) {
-                    let paths = try String(contentsOf: fileList, encoding: .utf8).split(whereSeparator: \.isNewline)
-                    inputs += paths.compactMap { url(for: String($0)) }
+                index += 1
+                if Self.linkOutputOptions.contains(argument) || ["-lto_library", "-L", "-F", "-Fsystem", "-rpath", "-alias_list"].contains(argument) {
+                    index += 1
+                } else if argument == "-alias" {
+                    index += 2
+                } else if argument == "-filelist", let next {
+                    for entry in try fileListEntries(next) {
+                        if let file = url(for: entry) { items.append(.file(file)) }
+                    }
+                    index += 1
+                } else if Self.fileOptions.contains(argument), let next {
+                    if let file = url(for: next) { items.append(.file(file, option: argument)) }
+                    index += 1
                 } else if Self.frameworkOptions.contains(argument), let next {
-                    namedInputs.append((argument, next))
+                    items.append(library(argument, next))
+                    index += 1
                 } else if let option = Self.libraryOption(for: argument) {
                     if let name = argument == option ? next : String(argument.dropFirst(option.count)) {
-                        namedInputs.append((option, name))
+                        items.append(library(option, name))
+                        if argument == option { index += 1 }
                     }
                 } else if !argument.hasPrefix("-"), let file = url(for: argument) {
-                    inputs.append(file)
+                    items.append(.file(file))
                 }
             }
-            let libraries = namedInputs.map { input in
-                let framework = Self.frameworkOptions.contains(input.option)
-                let names = framework ? ["\(input.name).framework/\(input.name)"] : ["lib\(input.name).dylib", "lib\(input.name).a"]
-                let candidates = searchPaths.filter { $0.framework == framework }.flatMap { path in
-                    names.map { path.url.appendingPathComponent($0) }
-                }
-                return LinkedLibrary(option: input.option, name: input.name,
-                    file: candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }))
-            }
-            inputs += libraries.compactMap(\.file)
             var seen: Set<URL> = []
-            return (inputs.filter { seen.insert($0.resolvingSymlinksInPath()).inserted }, searchPaths, libraries, arguments)
+            let files = items.compactMap(\.file).filter { seen.insert($0.resolvingSymlinksInPath()).inserted }
+            return (files, searchPaths, items, arguments)
         }
 
         private func linkArguments(in raw: [String]) throws -> [(value: String, forwarded: Bool)] {

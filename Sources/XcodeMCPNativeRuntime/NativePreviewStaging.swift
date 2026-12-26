@@ -405,7 +405,7 @@ enum NativePreviewStaging {
                     result.files.append(input)
                 }
             }
-            for library in inputs.libraries where library.file == nil {
+            for case .library(let library) in inputs.items where library.file == nil {
                 result.libraries.append(library)
             }
         }
@@ -561,8 +561,11 @@ enum NativePreviewStaging {
             host.url(for: path).map { owned.contains($0.resolvingSymlinksInPath()) } ?? false
         }
         func ownsLibrary(framework: Bool, name: String) -> Bool {
-            inputs.libraries.contains { $0.framework == framework && $0.name == name
-                && $0.file.map { owned.contains($0.resolvingSymlinksInPath()) } == true }
+            inputs.items.contains { item in
+                guard case .library(let library) = item, library.framework == framework, library.name == name,
+                      let file = library.file else { return false }
+                return owned.contains(file.resolvingSymlinksInPath())
+            }
         }
         func encode(_ argument: (value: String, forwarded: Bool), replacing value: String? = nil) -> [String] {
             let value = value ?? argument.value
@@ -579,8 +582,8 @@ enum NativePreviewStaging {
                     : directory.appendingPathComponent(URL(filePath: next.value).lastPathComponent).path
                 result += encode(argument) + encode(next, replacing: value)
                 index += 2
-            } else if argument.value == "-filelist", let next, let path = host.url(for: next.value) {
-                let entries = try String(contentsOf: path, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+            } else if argument.value == "-filelist", let next {
+                let entries = try host.fileListEntries(next.value)
                 let copy = directory.appendingPathComponent("PreviewLinkFileList-\(index).txt")
                 try (entries.filter { !owns($0) }.joined(separator: "\n") + "\n").write(to: copy, atomically: true, encoding: .utf8)
                 result += encode(argument) + encode(next, replacing: copy.path)
