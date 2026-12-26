@@ -56,7 +56,7 @@ struct NativePreviewBuildInputs {
     }
 
     struct CompilerCommand {
-        let arguments: [String]
+        var arguments: [String]
         let workingDirectory: URL?
         var responseFileSyntax: ResponseFileSyntax? = nil
     }

@@ -78,7 +78,7 @@ struct NativePreviewProductSignature: Equatable, Sendable {
                 String(target.isRunnable), String(target.enableAddressSanitizer), String(target.enableThreadSanitizer),
                 String(target.enableUndefinedBehaviorSanitizer), String(target.isDynamicPackageProduct),
                 String(target.containsPreviewSource), String(target.linkCommandLine.count)] + target.linkCommandLine
-            result += [String(target.compileCommandLine.count)] + target.compileCommandLine
+            result += [target.compilerCommand.workingDirectory?.path ?? "", String(target.compilerCommand.arguments.count)] + target.compilerCommand.arguments
             result += target.rendererEnvironment.keys.sorted().flatMap { [$0, target.rendererEnvironment[$0]!] }
             return result + target.dependencies.reversed().flatMap { targetConfiguration($0) }
         }

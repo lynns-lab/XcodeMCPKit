@@ -427,7 +427,7 @@ enum NativePreviewStaging {
             let archive = try NativePreviewBinary.isStaticArchive(at: output, architecture: architecture)
             guard try archive || NativePreviewBinary.isStaticLibrary(at: output, architecture: architecture) else { continue }
             let inputs = try target.linkedInputs()
-            result.searchPaths += target.searchPaths(in: inputs.arguments.map(\.value)) + target.searchPaths(in: target.compileCommandLine)
+            result.searchPaths += target.searchPaths(in: inputs.arguments.map(\.value)) + target.compilerSearchPaths
             for input in inputs.files {
                 let path = input.resolvingSymlinksInPath()
                 if outputs.contains(path) {
@@ -602,7 +602,7 @@ enum NativePreviewStaging {
         var result = try stagedLinkCommand(host, arguments: inputs.arguments, output: image, directory: directory,
             installName: installName, excludingLibrary: ownsLibrary) { owns($0) ? nil : $0 }
         let sourceFlags = try source.linkedInputs().arguments.map(\.value)
-        for path in source.searchPaths(in: sourceFlags) + source.searchPaths(in: source.compileCommandLine) {
+        for path in source.searchPaths(in: sourceFlags) + source.compilerSearchPaths {
             result += [path.argument == "-L" ? "-L" : "-F", path.url.path]
         }
         let sourceArguments = mergesArchives
@@ -612,16 +612,16 @@ enum NativePreviewStaging {
 
     // Keep the driver's argument order and redirect its auxiliary outputs and
     // file lists away from Xcode's build directory.
-    static func stagedLinkCommand(_ target: NativePreviewBuild.Target, arguments original: [(value: String, forwarded: Bool)],
+    static func stagedLinkCommand(_ target: NativePreviewBuild.Target, arguments original: [NativePreviewBuild.Target.LinkArgument],
                                   output: URL, directory: URL, installName: String? = nil,
                                   excludingLibrary: (Bool, String) -> Bool = { _, _ in false },
                                   transformFile: (String) -> String?) throws -> [String] {
         guard let executable = original.first?.value else {
             throw NativeRuntimeError.unsupportedContract("The target has no link command")
         }
-        func encode(_ argument: (value: String, forwarded: Bool), replacing value: String? = nil) -> [String] {
+        func encode(_ argument: NativePreviewBuild.Target.LinkArgument, replacing value: String? = nil) -> [String] {
             let value = value ?? argument.value
-            return argument.forwarded ? ["-Xlinker", value] : [value]
+            return argument.forwardingOption.map { [$0, value] } ?? [value]
         }
         let arguments = Array(original.dropFirst())
         var result = [executable]

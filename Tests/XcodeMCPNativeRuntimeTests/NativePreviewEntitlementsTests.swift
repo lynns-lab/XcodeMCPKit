@@ -56,8 +56,8 @@ struct NativePreviewEntitlementsTests {
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang", object.path, "-o", platform.executableDirectory(in: product.bundle).appendingPathComponent("Original").path],
             linkerWorkingDirectory: product.root.path, objects: [(object, [source])], debugDylibEnabled: false, isRunnable: true,
-            compileCommandLine: [frontend, "-frontend", "-c", "-parse-as-library", "-module-name", "Fixture",
-                "-primary-file", source.path, "-sdk", sdk, "-target", platform.triple, "-o", object.path])
+            compilerCommand: .init(arguments: [frontend, "-frontend", "-c", "-parse-as-library", "-module-name", "Fixture",
+                "-primary-file", source.path, "-sdk", sdk, "-target", platform.triple, "-o", object.path], workingDirectory: product.root))
         let snippet = NativeCodeSnippet(workspaceIdentifier: "fixture", sourceFilePath: source.lastPathComponent,
             codeSnippet: "print(value)", purpose: "Check host capabilities", timeout: nil)
         let developer = try await previewBinaryOutput("/usr/bin/xcode-select", ["-p"]).trimmingCharacters(in: .whitespacesAndNewlines)

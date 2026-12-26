@@ -54,10 +54,10 @@ struct NativeCodeSnippet: Decodable {
         var target = selection.source
         // Nested response files can name the original build's diagnostics and
         // dependency outputs. Filter the expanded command before compiling.
-        target.compileCommandLine = try target.expandedCommand(target.compileCommandLine)
+        target.compilerCommand.arguments = try target.expandedCommand(target.compilerCommand.arguments, in: target.compilerCommand.workingDirectory)
         let selection = NativePreviewStaging.Selection(source: target, host: selection.host, dependencyTargets: selection.dependencyTargets)
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
-        let paths = CompilerPaths(target.compileCommandLine)
+        let paths = CompilerPaths(target.compilerCommand.arguments)
         var replacement = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
         if let output = target.outputURL, selection.host.outputURL != output,
            try NativePreviewBinary.file(at: output, architecture: target.architecture)?.header.fileType == .object,
@@ -245,10 +245,11 @@ struct NativeCodeSnippet: Decodable {
     @MainActor
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
                          paths: CompilerPaths, process: NativePreviewProcess) async throws -> Replacement {
-        var command = target.compileCommandLine
+        var command = target.compilerCommand.arguments
+        let workingDirectory = target.compilerCommand.workingDirectory
         func fileList(_ operand: String) throws -> [String] {
             let physical = paths.physical(operand)
-            let url = target.url(for: physical) ?? URL(filePath: physical)
+            let url = URL(filePath: physical, relativeTo: workingDirectory)
             return try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
         }
         // Preview commands can also write dependency files and other outputs for
@@ -287,15 +288,14 @@ struct NativeCodeSnippet: Decodable {
         guard !command.contains("-primary-filelist"),
               let primary = command.firstIndex(of: "-primary-file"), primary == command.lastIndex(of: "-primary-file"),
               command.indices.contains(primary + 1),
-              let file = target.url(for: paths.physical(command[primary + 1])),
-              file.resolvingSymlinksInPath() == source.resolvingSymlinksInPath(),
+              URL(filePath: paths.physical(command[primary + 1]), relativeTo: workingDirectory)
+                .resolvingSymlinksInPath() == source.resolvingSymlinksInPath(),
               let output = command.firstIndex(of: "-o"), output == command.lastIndex(of: "-o"), command.indices.contains(output + 1) else {
             throw NativePipelineRequired(reason: "Xcode did not provide a per-file Swift compilation command for \(source.lastPathComponent).")
         }
 
         let replacement = directory.appendingPathComponent("Snippet.swift")
         let mapping = directory.appendingPathComponent("Snippet.json")
-        let workingDirectory = target.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) }
         let primaryPath = command[primary + 1]
         // Override only the selected source. Xcode's overlays may also map the SDK
         // and other inputs, even when the command has just one overlay.
@@ -500,7 +500,7 @@ struct NativeCodeSnippet: Decodable {
             throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
         }
         try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Partial.rsp"), sdk: sdk,
-            directory: target.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) })
+            directory: target.linkerDirectory)
         return Replacement(object: file, originals: [output.resolvingSymlinksInPath()], isPartialLink: true)
     }
 
@@ -561,7 +561,7 @@ struct NativeCodeSnippet: Decodable {
         }
         command += inputs + ["-o", file.path]
         try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Archive.rsp"), sdk: sdk,
-            directory: target.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) })
+            directory: target.linkerDirectory)
         return Archive(original: output.resolvingSymlinksInPath(), file: file, members: Set(members),
             searchPath: (framework == nil ? "-L" : "-F", root))
     }
@@ -571,7 +571,7 @@ struct NativeCodeSnippet: Decodable {
                              entry: String, driver: URL, replacement: Replacement, archive: Archive?, executable: URL,
                              paths: CompilerPaths) throws -> (arguments: [String], image: NativePreviewStaging.LinkedPreviewImage) {
         let target = selection.source
-        let compiler = target.compileCommandLine
+        let compiler = target.compilerCommand.arguments
         guard let index = compiler.firstIndex(of: "-target"), compiler.indices.contains(index + 1),
               let sdk = compiler.firstIndex(of: "-sdk"), compiler.indices.contains(sdk + 1) else {
             throw NativePipelineRequired(reason: "The Swift compilation command did not specify a target and SDK for the snippet.")
@@ -718,7 +718,7 @@ struct NativeCodeSnippet: Decodable {
             arguments += ["-sectcreate", "__TEXT", name, section.path]
         }
         for owner in owners {
-            for path in owner.searchPaths(in: owner.compileCommandLine) { addSearchPath(path) }
+            for path in owner.compilerSearchPaths { addSearchPath(path) }
         }
         for path in dependencies.searchPaths { addSearchPath(path) }
         for library in dependencies.libraries { arguments += library.linkerArguments }

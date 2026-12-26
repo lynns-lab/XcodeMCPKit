@@ -43,7 +43,7 @@ final class NativePreviewBuild {
         let objects: [(file: URL, sources: Set<URL>)]
         let debugDylibEnabled: Bool
         let isRunnable: Bool
-        var compileCommandLine: [String] = []
+        var compilerCommand = NativePreviewBuildInputs.CompilerCommand(arguments: [], workingDirectory: nil)
         var enableAddressSanitizer = false
         var enableThreadSanitizer = false
         var enableUndefinedBehaviorSanitizer = false
@@ -70,7 +70,7 @@ final class NativePreviewBuild {
         mutating func resolveLinkCommand(productDirectory: () async throws -> URL?) async throws {
             // Resolve the output before target selection and bundle staging, even
             // when the compiler driver receives its arguments in a response file.
-            linkCommandLine = try expandedCommand(linkCommandLine)
+            linkCommandLine = try expandedCommand(linkCommandLine, in: linkerDirectory)
             guard let outputIndex, let output = outputURL else { return }
             // Universal links write each slice into <arch>/Binary before lipo
             // installs the product. Resolve it where the consuming target links it.
@@ -148,7 +148,7 @@ final class NativePreviewBuild {
         }
 
         func linkedInputs(in rawCommand: [String]? = nil) throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)],
-                                      items: [LinkInput], arguments: [(value: String, forwarded: Bool)]) {
+                                      items: [LinkInput], arguments: [LinkArgument]) {
             let arguments = try linkArguments(in: rawCommand ?? linkCommandLine)
             let command = arguments.map(\.value)
             var items: [LinkInput] = []
@@ -173,7 +173,7 @@ final class NativePreviewBuild {
                 let argument = command[index]
                 let next = command.indices.contains(index + 1) ? command[index + 1] : nil
                 index += 1
-                if Self.linkOutputOptions.contains(argument) || ["-lto_library", "-L", "-F", "-Fsystem", "-rpath", "-alias_list",
+                if Self.linkOutputOptions.contains(argument) || ["-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
                     "-u", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
                     "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant"].contains(argument) {
                     index += 1
@@ -206,11 +206,11 @@ final class NativePreviewBuild {
             return (files, searchPaths, items, arguments)
         }
 
-        func expandedCommand(_ command: [String]) throws -> [String] {
-            try expand(command, syntax: .driver(command))
+        func expandedCommand(_ command: [String], in directory: URL?) throws -> [String] {
+            try expand(command, syntax: .driver(command), in: directory)
         }
 
-        private func expand(_ arguments: [String], syntax: NativePreviewBuildInputs.ResponseFileSyntax,
+        private func expand(_ arguments: [String], syntax: NativePreviewBuildInputs.ResponseFileSyntax, in directory: URL?,
                             visiting: Set<URL> = []) throws -> [String] {
             var expanded: [String] = []
             for argument in arguments {
@@ -221,7 +221,7 @@ final class NativePreviewBuild {
                     continue
                 }
                 let operand = String(argument.dropFirst())
-                let file = url(for: operand) ?? URL(filePath: operand)
+                let file = URL(filePath: operand, relativeTo: directory).absoluteURL
                 guard FileManager.default.fileExists(atPath: file.path) else {
                     expanded.append(argument)
                     continue
@@ -231,49 +231,80 @@ final class NativePreviewBuild {
                     throw NativeRuntimeError.invocation("Recursive response file: \(file.path)")
                 }
                 let nested = try NativePreviewBuildInputs.responseArguments(Data(contentsOf: file), syntax: syntax)
-                expanded += try expand(nested, syntax: syntax, visiting: visiting.union([path]))
+                expanded += try expand(nested, syntax: syntax, in: directory, visiting: visiting.union([path]))
             }
             return expanded
         }
 
-        private func linkArguments(in raw: [String]) throws -> [(value: String, forwarded: Bool)] {
-            let command = try expandedCommand(raw)
-            var result: [(value: String, forwarded: Bool)] = []
+        typealias LinkArgument = (value: String, forwardingOption: String?)
+
+        private func linkArguments(in raw: [String]) throws -> [LinkArgument] {
+            let command = try expandedCommand(raw, in: linkerDirectory)
+            var result: [LinkArgument] = []
             var index = 0
             while index < command.count {
-                let argument = command[index]
-                if argument == "-Xlinker", command.indices.contains(index + 1) {
-                    result.append((command[index + 1], true))
-                    index += 2
+                var argument = command[index]
+                index += 1
+                // Swift can pass a Clang driver option or forward an ld option
+                // through Clang. Replay only the forwarding layer that remains.
+                if argument == "-Xclang-linker", index < command.count {
+                    argument = command[index]
+                    index += 1
+                    if argument == "-Xlinker", index + 1 < command.count, command[index] == "-Xclang-linker" {
+                        index += 1
+                    } else if !argument.hasPrefix("-Wl,") {
+                        result.append((argument, "-Xclang-linker"))
+                        continue
+                    }
+                }
+                if argument == "-Xlinker", index < command.count {
+                    result.append((command[index], "-Xlinker"))
+                    index += 1
                 } else if argument.hasPrefix("-Wl,") {
                     let forwarded = argument.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-                    result += try expand(forwarded, syntax: .llvmGNU).map { ($0, true) }
-                    index += 1
+                    result += try expand(forwarded, syntax: .llvmGNU, in: linkerDirectory).map { ($0, "-Xlinker") }
                 } else {
-                    result.append((argument, false))
-                    index += 1
+                    result.append((argument, nil))
                 }
             }
             return result
         }
 
+        var compilerSearchPaths: [(argument: String, url: URL)] {
+            searchPaths(in: compilerCommand.arguments.filter { $0 != "-Xcc" }, relativeTo: compilerCommand.workingDirectory)
+        }
+
         func searchPaths(in command: [String]) -> [(argument: String, url: URL)] {
-            command.indices.compactMap { index in
+            searchPaths(in: command, relativeTo: linkerDirectory)
+        }
+
+        private func searchPaths(in command: [String], relativeTo directory: URL?) -> [(argument: String, url: URL)] {
+            var paths: [(argument: String, url: URL)] = []
+            var systemFrameworks: [(argument: String, url: URL)] = []
+            for index in command.indices {
                 let argument = command[index]
-                guard let option = ["-Fsystem", "-F", "-L"].first(where: { argument.hasPrefix($0) }) else { return nil }
+                guard !argument.hasPrefix("-iframeworkwithsysroot"),
+                      let option = ["-Fsystem", "-F", "-L", "-iframework"].first(where: { argument.hasPrefix($0) }) else { continue }
                 let path: String
                 if argument == option {
-                    guard command.indices.contains(index + 1) else { return nil }
+                    guard command.indices.contains(index + 1) else { continue }
                     path = command[index + 1]
                 } else { path = String(argument.dropFirst(option.count)) }
-                return url(for: path).map { (option, $0) }
+                guard directory != nil || path.hasPrefix("/") else { continue }
+                let url = URL(filePath: path, relativeTo: directory).absoluteURL
+                // Clang passes -iframework paths after all regular -F paths to ld.
+                if option == "-iframework" { systemFrameworks.append(("-Fsystem", url)) }
+                else { paths.append((option, url)) }
             }
+            return paths + systemFrameworks
         }
+
+        var linkerDirectory: URL? { linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) } }
 
         func url(for path: String) -> URL? {
             if path.hasPrefix("/") { return URL(filePath: path) }
-            guard let linkerWorkingDirectory else { return nil }
-            return URL(filePath: path, relativeTo: URL(filePath: linkerWorkingDirectory, directoryHint: .isDirectory)).absoluteURL
+            guard let linkerDirectory else { return nil }
+            return URL(filePath: path, relativeTo: linkerDirectory).absoluteURL
         }
     }
 
@@ -401,7 +432,7 @@ final class NativePreviewBuild {
             architecture: NativeObjCGetters.optionalString(destination, selector: "targetArchitecture"))
         let record = records[index]
         var target = record.target
-        target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: build.operation,
+        target.compilerCommand = try await compilerCommand(for: record, priorBuild: build.operation,
             workspace: workspace, source: source, image: image)
         var dependencyTargets = targets
         // Apps carry their package resources inside the bundle. Executables and
@@ -440,10 +471,7 @@ final class NativePreviewBuild {
             var compilerCommands: [NativePreviewBuildInputs.CompilerCommand] = []
             var pendingInputs = result.targets + result.previewRoots
             while let target = pendingInputs.popLast() {
-                if !target.compileCommandLine.isEmpty {
-                    // The preview-info adapter exposes no compiler CWD; linker CWD is a separate contract.
-                    compilerCommands.append(.init(arguments: target.compileCommandLine, workingDirectory: nil))
-                }
+                if !target.compilerCommand.arguments.isEmpty { compilerCommands.append(target.compilerCommand) }
                 pendingInputs += target.dependencies
             }
             if let inputs = try await declaredInputs(for: build.buildables, workspace: workspace, priorBuild: build.operation,
@@ -562,7 +590,7 @@ final class NativePreviewBuild {
                        && $0.sdkVariant == selection.source.sdkVariant && $0.architecture == selection.source.architecture
                }) {
                 if try NativePreviewBinary.isStaticLibrary(at: output) {
-                    result[index].compileCommandLine = try await compileCommandLine(for: records[index], priorBuild: priorBuild,
+                    result[index].compilerCommand = try await compilerCommand(for: records[index], priorBuild: priorBuild,
                         workspace: workspace, source: source, image: image)
                 }
                 if let hostOutput = selection.host.outputURL, NativePreviewStaging.productBundle(containing: hostOutput) == nil {
@@ -577,7 +605,7 @@ final class NativePreviewBuild {
                             $0.outputURL == dependency.outputURL && $0.sdkRoot == dependency.sdkRoot
                                 && $0.sdkVariant == dependency.sdkVariant && $0.architecture == dependency.architecture
                         }) {
-                            result[existing].compileCommandLine = dependency.compileCommandLine
+                            result[existing].compilerCommand = dependency.compilerCommand
                             result[existing].rendererEnvironment = dependency.rendererEnvironment
                             result[existing].isDynamicPackageProduct = dependency.isDynamicPackageProduct
                         } else { result.append(dependency) }
@@ -706,6 +734,13 @@ final class NativePreviewBuild {
         return URL(filePath: path).deletingLastPathComponent()
     }
 
+    private func compilerWorkingDirectory(evaluate: @MainActor (String) async throws -> String) async throws -> URL? {
+        let override = try await evaluate("COMPILER_WORKING_DIRECTORY")
+        let directory = override.isEmpty ? try await evaluate("PROJECT_DIR") : override
+        guard directory.hasPrefix("/") else { return nil }
+        return URL(filePath: directory, directoryHint: .isDirectory).standardizedFileURL
+    }
+
     private func declaredInputs(for buildables: NativeSwiftValue, workspace: AnyObject, priorBuild: AnyObject,
                                 compilerCommands: [NativePreviewBuildInputs.CompilerCommand]) async throws ->
         (files: Set<URL>, missing: Set<URL>, products: Set<URL>, generated: Set<URL>, exclusions: Set<URL>,
@@ -750,18 +785,13 @@ final class NativePreviewBuild {
                 buildParameters, NativePreviewMacroOverrides(value: nil))
             if flags.contains(where: { $0.hasPrefix("@") }) {
                 guard !flags.contains("-frontend"), !flags.contains("-disallow-use-new-driver") else { return nil }
-                let workingDirectoryOverride = try unsafe await evaluateRoot.unsafeInvoke(on: service, "COMPILER_WORKING_DIRECTORY", level,
-                    buildParameters, NativePreviewMacroOverrides(value: nil))
-                let directory: String
-                if workingDirectoryOverride.isEmpty {
-                    directory = try unsafe await evaluateRoot.unsafeInvoke(on: service, "PROJECT_DIR", level,
-                        buildParameters, NativePreviewMacroOverrides(value: nil))
-                } else { directory = workingDirectoryOverride }
-                guard directory.hasPrefix("/") else { return nil }
                 // Relative @files use the compiler process CWD before -working-directory is parsed.
-                commands.append(.init(arguments: flags,
-                    workingDirectory: URL(filePath: directory, directoryHint: .isDirectory).standardizedFileURL,
-                    responseFileSyntax: .swiftDriver))
+                let directory = try await compilerWorkingDirectory { macro in
+                    try unsafe await evaluateRoot.unsafeInvoke(on: service, macro, level,
+                        buildParameters, NativePreviewMacroOverrides(value: nil))
+                }
+                guard let directory else { return nil }
+                commands.append(.init(arguments: flags, workingDirectory: directory, responseFileSyntax: .swiftDriver))
             }
             guard blueprint.responds(to: NSSelectorFromString("pbxTarget")) else { continue }
             guard let target = try NativeObjCGetters.object(blueprint, selector: "pbxTarget") else { return nil }
@@ -1018,9 +1048,9 @@ final class NativePreviewBuild {
                 throw NativeRuntimeError.unsupportedContract("Native dependency \(record.target.buildableName) has no linked product")
             }
             var target = record.target
-            if target.compileCommandLine.isEmpty, try NativePreviewBinary.isStaticArchive(at: output, architecture: target.architecture),
+            if target.compilerCommand.arguments.isEmpty, try NativePreviewBinary.isStaticArchive(at: output, architecture: target.architecture),
                let sourceFile = target.sourceFiles.filter({ $0.pathExtension == "swift" }).sorted(by: { $0.path < $1.path }).first {
-                target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: priorBuild,
+                target.compilerCommand = try await compilerCommand(for: record, priorBuild: priorBuild,
                     workspace: workspace, source: sourceFile, image: image)
             }
             if ObjectIdentifier(buildable) != ObjectIdentifier(canonicalSource) {
@@ -1159,11 +1189,11 @@ final class NativePreviewBuild {
         return URL(filePath: path).resolvingSymlinksInPath()
     }
 
-    private func compileCommandLine(for record: TargetRecord, priorBuild: AnyObject, workspace: AnyObject,
-                                    source: URL, image: URL) async throws -> [String] {
+    private func compilerCommand(for record: TargetRecord, priorBuild: AnyObject, workspace: AnyObject,
+                                 source: URL, image: URL) async throws -> NativePreviewBuildInputs.CompilerCommand {
         let type = try await runtime.resolve(.swift(.type("PreviewsIDEAPI.IDEBuiltTargetDescription")), in: .path(image))
         let buildVariant = try await type.resolve(.swift(.getter("buildVariant", as: (() -> String).self, receiverABI: .opaque(named: type.name))))
-        return try await compileCommandLine(for: record.target, buildable: record.buildable,
+        return try await compilerCommand(for: record.target, buildable: record.buildable,
             buildVariant: unsafe buildVariant.unsafeInvoke(on: record.native), priorBuild: priorBuild, workspace: workspace, source: source)
     }
 
@@ -1206,10 +1236,9 @@ final class NativePreviewBuild {
         return values
     }
 
-    private func compileCommandLine(for target: Target, buildable: AnyObject, buildVariant: String,
-                                    priorBuild: AnyObject, workspace: AnyObject, source: URL) async throws -> [String] {
-        guard let service = try NativeObjCGetters.object(workspace, selector: "buildSystemService"),
-              let blueprint = try NativeObjCGetters.object(buildable, selector: "blueprint"),
+    private func compilerCommand(for target: Target, buildable: NSObject, buildVariant: String,
+                                 priorBuild: AnyObject, workspace: AnyObject, source: URL) async throws -> NativePreviewBuildInputs.CompilerCommand {
+        guard let blueprint = try NativeObjCGetters.object(buildable, selector: "blueprint") as? NSObject,
               let parametersClass = NSClassFromString("IDEBuildParameters"),
               let pathClass = NSClassFromString("DVTFilePath") else {
             throw NativeRuntimeError.unsupportedContract("The native build has no preview compilation context")
@@ -1222,8 +1251,7 @@ final class NativePreviewBuild {
         let initialize = try await dictionary.resolve(
             .swift(.initializer("init(minimumCapacity: Swift.Int) -> [A : B]", as: ((Int) -> NativeSwiftValue).self, valueABIs: valueABIs)))
         let overrides = try unsafe initialize.unsafeInvoke(0)
-        let serviceType = try await runtime.resolve(
-            .swift(.type("IDEXCBuildSupportCore.IDEXCBuildSystemWorkspaceService")), in: .path(installation.framework("IDEXCBuildSupportCore", in: "PlugIns")))
+        let (service, serviceType, context) = try await macroEvaluation(workspace: workspace, priorBuild: priorBuild)
         let query = try await serviceType.resolve(
             .swift(
                 .method(
@@ -1238,7 +1266,7 @@ final class NativePreviewBuild {
         let suffix = "Preview_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let info = try unsafe await query.unsafeInvoke(on: service, priorBuild, blueprint, sourcePath, suffix, overrides)
         try Task.checkCancellation()
-        return try info.withCopy { value in
+        let arguments = try info.withCopy { value -> [String] in
             guard let outputs = value as? [AnyObject] else {
                 throw NativeRuntimeError.unsupportedContract("Native preview compilation information is not an array")
             }
@@ -1250,6 +1278,12 @@ final class NativePreviewBuild {
             }
             throw NativeRuntimeError.unsupportedContract("Xcode did not return compilation settings for the selected target, SDK, architecture and build variant")
         }
+        let (parameters, level) = try context(buildable, blueprint)
+        let evaluate = try await expressionEvaluator(serviceType)
+        let directory = try await compilerWorkingDirectory { macro in
+            try unsafe await evaluate.unsafeInvoke(on: service, "$(\(macro))", level, parameters, NativePreviewMacroOverrides(value: nil))
+        }
+        return .init(arguments: arguments, workingDirectory: directory)
     }
 
     @MainActor

@@ -11,6 +11,8 @@ struct NativePreviewToolTests {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Snippet \(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        let compilerDirectory = root.appendingPathComponent("Swift Inputs", isDirectory: true)
+        try FileManager.default.createDirectory(at: compilerDirectory, withIntermediateDirectories: true)
         let source = root.appendingPathComponent("App.swift")
         let original = "fileprivate let base = 40\n" + (script ? "fileprivate import Foundation" : """
         #if os(iOS)
@@ -100,11 +102,11 @@ struct NativePreviewToolTests {
                 NativePreviewPlatform.macOS.triple, "-sdk", sdk, main.path, "-primary-file", helper.path, "-o", caller.path])
             objects.append((caller, [helper]))
             expression = "indirect()"
-            let fileList = root.appendingPathComponent("Source Files.SwiftFileList")
+            let fileList = compilerDirectory.appendingPathComponent("Source Files.SwiftFileList")
             try "\(primary)\n/^source/main.swift\n/^source/Helper.swift\n"
                 .write(to: fileList, atomically: true, encoding: .utf8)
-            try primary.write(to: root.appendingPathComponent("Primary"), atomically: true, encoding: .utf8)
-            try object.path.write(to: root.appendingPathComponent("Outputs"), atomically: true, encoding: .utf8)
+            try primary.write(to: compilerDirectory.appendingPathComponent("Primary"), atomically: true, encoding: .utf8)
+            try object.path.write(to: compilerDirectory.appendingPathComponent("Outputs"), atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-require-explicit-availability=error", "-warnings-as-errors",
                 "-enable-upcoming-feature", "InternalImportsByDefault", "-filelist", fileList.lastPathComponent,
                 "-primary-filelist", "Primary", "-output-filelist", "Outputs"]
@@ -118,7 +120,8 @@ struct NativePreviewToolTests {
                 dependencies.append(.init(moduleName: name, buildableName: name, sdkRoot: "macosx", sdkVariant: nil,
                     architecture: "arm64", linkCommandLine: command, linkerWorkingDirectory: root.path,
                     objects: [], debugDylibEnabled: false, isRunnable: false,
-                    compileCommandLine: name == "Base" ? ["clang", "-L", support.deletingLastPathComponent().path] : []))
+                    compilerCommand: .init(arguments: name == "Base" ? ["clang", "-L", support.deletingLastPathComponent().path] : [],
+                        workingDirectory: root)))
             }
         } else {
             dependencies.append(.init(moduleName: nil, buildableName: "Support", sdkRoot: "macosx",
@@ -173,29 +176,29 @@ struct NativePreviewToolTests {
                 "-sanitize=address", "-F", root.path, "/^source/Helper.swift", "-primary-file", primary, "-o", object.path]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
-            -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
+            -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -needed_framework Marker
             -L "\(vendor.path)" "\(vendor.path)/libFirst.a" -lSecond
             -alias _sourceValue _aliasedValue -dead_strip -unexported_symbol _privateEntry
             """.write(to: flags, atomically: true, encoding: .utf8)
             try #""-Wl,@Link Flags.rsp" -o "\#(product.path)""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
-            link.append("@Outer.rsp")
+            link += ["-iframework", vendor.path, "@Outer.rsp"]
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue())"#
         }
-        try #""@Output Flags.rsp""#.write(to: root.appendingPathComponent("Compile.rsp"), atomically: true, encoding: .utf8)
+        try #""@Output Flags.rsp""#.write(to: compilerDirectory.appendingPathComponent("Compile.rsp"), atomically: true, encoding: .utf8)
         try """
         -emit-dependencies-path "\(dependenciesFile.path)" -serialize-diagnostics-path "\(diagnostics.path)"
-        """.write(to: root.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
+        """.write(to: compilerDirectory.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
         var target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
             linkerWorkingDirectory: root.path, objects: objects,
-            debugDylibEnabled: false, isRunnable: true, compileCommandLine: [compiler, "-frontend", "-c"] + inputs + [
+            debugDylibEnabled: false, isRunnable: true, compilerCommand: .init(arguments: [compiler, "-frontend", "-c"] + inputs + [
                 "-cache-replay-prefix-map", "/^source", root.path,
                 "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
                 "@Compile.rsp", "-emit-reference-dependencies-path", references.path,
                 "-save-optimization-record-path", optimizationRecord.path,
                 "-emit-localized-strings", "-emit-localized-strings-path", root.path,
-                "-vfsoverlay", overlay.path],
+                "-vfsoverlay", overlay.path], workingDirectory: compilerDirectory),
             enableAddressSanitizer: !script, dependencies: dependencies)
         try await target.resolveLinkCommand { nil }
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
@@ -683,7 +686,7 @@ struct NativePreviewToolTests {
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: archiveCommand,
             linkerWorkingDirectory: nil, objects: [(core, [coreSource]), (object, [source]), (previewObject, [previewCode])],
             debugDylibEnabled: false,
-            isRunnable: false, compileCommandLine: compileCommand)
+            isRunnable: false, compilerCommand: .init(arguments: compileCommand, workingDirectory: root))
         let standalone = try NativePreviewStaging.selectTarget([target], source: source, platform: .macOS)
         #expect(standalone.host.moduleName == "FixtureKit")
         let appURL = root.appendingPathComponent("Host.app")
@@ -776,7 +779,7 @@ struct NativePreviewToolTests {
         let frontend = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var snippetTarget = hosted.source
-        snippetTarget.compileCommandLine = [frontend, "-frontend", "-c", "-module-name", "FixtureKit", "-target",
+        snippetTarget.compilerCommand.arguments = [frontend, "-frontend", "-c", "-module-name", "FixtureKit", "-target",
             NativePreviewPlatform.macOS.triple, "-parse-as-library", "-sdk", sdk, "-primary-file", coreSource.path, "-o", core.path]
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: coreSource.lastPathComponent,
             codeSnippet: """
@@ -952,7 +955,7 @@ struct NativePreviewToolTests {
         let sourceTarget = NativePreviewBuild.Target(moduleName: "StaticWidget", buildableName: archive.lastPathComponent,
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: archiveCommand,
             linkerWorkingDirectory: root.path, objects: [(coreObject, []), (previewObject, []), (registryObject, [source])],
-            debugDylibEnabled: false, isRunnable: false, compileCommandLine: compileCommand)
+            debugDylibEnabled: false, isRunnable: false, compilerCommand: .init(arguments: compileCommand, workingDirectory: root))
         let hostCode = root.appendingPathComponent("Widget.m")
         let hostObject = root.appendingPathComponent("Widget.o")
         try Data("""
@@ -1153,7 +1156,7 @@ struct NativePreviewToolTests {
         let target = NativePreviewBuild.Target(moduleName: "FixtureKit", buildableName: "FixtureKit.framework",
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: command,
             linkerWorkingDirectory: root.path, objects: [(object, [code])], debugDylibEnabled: false, isRunnable: false,
-            compileCommandLine: compileCommand, enableAddressSanitizer: true)
+            compilerCommand: .init(arguments: compileCommand, workingDirectory: root), enableAddressSanitizer: true)
         let original = try Data(contentsOf: binary)
         let originalSupport = try Data(contentsOf: support)
         let originalDependency = try Data(contentsOf: dependencyBinary)
@@ -1330,7 +1333,8 @@ struct NativePreviewToolTests {
                     NativePreviewPlatform.macOS.triple, "-c", code.path, "-o", member.path])
                 try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", library.path])
             }
-            dependencyCommand += ["-Xlinker", "-force_load", "-Xlinker", registration.path]
+            dependencyCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple,
+                "-Xlinker", "-r", "-Xclang-linker", "-nostdlib", "-Xlinker", "-force_load", "-Xlinker", registration.path]
             let object = root.appendingPathComponent("ReadSource.o")
             let compiler = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1344,9 +1348,13 @@ struct NativePreviewToolTests {
         }
         let dependencyInputs = root.appendingPathComponent("Dependency.LinkFileList")
         let dependencyMap = root.appendingPathComponent("Dependency.map")
+        let dependencyInfo = root.appendingPathComponent("Dependency.dat")
         if kind == .hostedObject {
             try objects.map(\.file.path).joined(separator: "\n").write(to: dependencyInputs, atomically: true, encoding: .utf8)
-            dependencyCommand += ["-filelist", dependencyInputs.path, "-Xlinker", "-map", "-Xlinker", dependencyMap.path]
+            dependencyCommand += ["-Xlinker", "-filelist", "-Xlinker", dependencyInputs.path,
+                "-Xclang-linker", "-Wl,-map," + dependencyMap.path,
+                "-Xclang-linker", "-Xlinker", "-Xclang-linker", "-dependency_info",
+                "-Xclang-linker", "-Xlinker", "-Xclang-linker", dependencyInfo.path]
         } else {
             dependencyCommand += objects.map(\.file.path)
         }
@@ -1355,7 +1363,7 @@ struct NativePreviewToolTests {
         let dependency = NativePreviewBuild.Target(moduleName: "Dependency", buildableName: dependencyOutput.lastPathComponent,
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: dependencyCommand,
             linkerWorkingDirectory: root.path, objects: objects,
-            debugDylibEnabled: false, isRunnable: false, compileCommandLine: compile, dependencies: kind == .hostedObject ? [] : [base])
+            debugDylibEnabled: false, isRunnable: false, compilerCommand: .init(arguments: compile, workingDirectory: root), dependencies: kind == .hostedObject ? [] : [base])
         let sourceOutput = root.appendingPathComponent("Source.o")
         let fileList = root.appendingPathComponent("Source.LinkFileList")
         try (sourceObject.path + "\n").write(to: fileList, atomically: true, encoding: .utf8)
@@ -1385,13 +1393,13 @@ struct NativePreviewToolTests {
             let host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: command, linkerWorkingDirectory: root.path,
                 objects: [(sourceObject, []), (hostObject, [swift])], debugDylibEnabled: true, isRunnable: true,
-                compileCommandLine: Array(hostCompile))
+                compilerCommand: .init(arguments: Array(hostCompile), workingDirectory: root))
             let selection = try NativePreviewStaging.selectTarget([dependency, host], source: dependencyObject.appendingPathExtension("c"), platform: .macOS)
             #expect(selection.source.outputURL == dependencyOutput)
             #expect(selection.host.outputURL == hostOutput)
             let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: swift.lastPathComponent,
                 codeSnippet: "print(readSource())", purpose: "Use the host's relocatable object", timeout: nil)
-            let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, hostOutput]
+            let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, dependencyInfo, hostOutput]
             let originals = try protectedFiles.map { try Data(contentsOf: $0) }
             for context in [selection, .init(source: host, host: host)] {
                 let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
@@ -1492,7 +1500,7 @@ struct NativePreviewToolTests {
             targets.append(NativePreviewBuild.Target(moduleName: name, buildableName: name, sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: link, linkerWorkingDirectory: root.path,
                 objects: [(object, [source])], debugDylibEnabled: false, isRunnable: false,
-                compileCommandLine: compile, isDynamicPackageProduct: dynamic))
+                compilerCommand: .init(arguments: compile, workingDirectory: root), isDynamicPackageProduct: dynamic))
             let resource = nativeProducts.appendingPathComponent(name + "Resources.bundle")
             let resources = resource.appendingPathComponent("Contents/Resources")
             try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
@@ -1670,7 +1678,7 @@ struct NativePreviewToolTests {
         let target = NativePreviewBuild.Target(moduleName: "FixtureKit", buildableName: "FixtureKit.framework",
             sdkRoot: sdk, sdkVariant: "iosmac", architecture: "arm64", linkCommandLine: command,
             linkerWorkingDirectory: root.path, objects: [(object, [code])], debugDylibEnabled: false, isRunnable: false,
-            compileCommandLine: compileCommand)
+            compilerCommand: .init(arguments: compileCommand, workingDirectory: root))
         let original = try Data(contentsOf: binary)
         let products = root.appendingPathComponent("Staged/Products/Debug")
         try FileManager.default.createDirectory(at: products, withIntermediateDirectories: true)
@@ -1868,8 +1876,8 @@ struct NativePreviewToolTests {
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang"] + sourceLinkArguments + [object.path] + (kind == .absoluteBuilt ? [library.path] : []),
             linkerWorkingDirectory: root.path, objects: [(object, [swift])], debugDylibEnabled: false, isRunnable: false,
-            compileCommandLine: [frontend, "-frontend", "-c", "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk,
-                "-parse-as-library", "-module-name", "Feature", "-primary-file", swift.path, "-o", object.path])
+            compilerCommand: .init(arguments: [frontend, "-frontend", "-c", "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk,
+                "-parse-as-library", "-module-name", "Feature", "-primary-file", swift.path, "-o", object.path], workingDirectory: root))
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: swift.lastPathComponent,
             codeSnippet: "print(value())", purpose: "Load the framework's dependencies", timeout: nil)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
