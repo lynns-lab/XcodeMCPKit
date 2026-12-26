@@ -13,6 +13,7 @@ struct NativePreviewToolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("App.swift")
         let original = "fileprivate let base = 40\n" + (script ? "" : """
+        import Foundation
         struct Task {}
         @main struct App {
             static let addition = 2
@@ -20,13 +21,13 @@ struct NativePreviewToolTests {
         }
         """)
         let main = root.appendingPathComponent("main.swift")
-        if script { try "let addition = 2".write(to: main, atomically: true, encoding: .utf8) }
+        let helper = root.appendingPathComponent("Helper.swift")
         try original.write(to: source, atomically: true, encoding: .utf8)
         let object = root.appendingPathComponent("App.o")
         let diagnostics = root.appendingPathComponent("App.dia")
         let overlay = root.appendingPathComponent("App.json")
         let product = root.appendingPathComponent("App")
-        let objects = script ? [object, root.appendingPathComponent("main.o")] : [object]
+        var objects = script ? [object, root.appendingPathComponent("main.o")] : [object]
         let products = objects + [diagnostics, overlay, product]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
@@ -36,23 +37,47 @@ struct NativePreviewToolTests {
         let developer = try await previewBinaryOutput("/usr/bin/xcode-select", ["-p"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let installation = try NativeXcodeInstallation(developerDirectory: URL(filePath: developer))
         let primary = script ? "/^source/App.swift" : source.path
-        var inputs = ["-parse-as-library"]
+        var inputs: [String]
+        var link = ["clang", object.path, "-o", product.path]
+        let expression: String
         if script {
+            try #"let addition = Int("2") ?? 0"#.write(to: main, atomically: true, encoding: .utf8)
+            try "@MainActor func indirect() -> Int { addition }".write(to: helper, atomically: true, encoding: .utf8)
+            let caller = root.appendingPathComponent("Helper.o")
+            try await previewBinaryOutput(compiler, ["-frontend", "-c", "-module-name", "App", "-target",
+                NativePreviewPlatform.macOS.triple, "-sdk", sdk, main.path, "-primary-file", helper.path, "-o", caller.path])
+            objects.append(caller)
+            expression = "indirect()"
             let mapping = root.appendingPathComponent("prefix-map.json")
             let remap = ["type": "directory-remap", "name": "/^source", "external-contents": root.path]
             try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [remap]]).write(to: mapping)
-            inputs = ["/^source/main.swift", "-cache-replay-prefix-map", "/^source", root.path, "-vfsoverlay", mapping.path]
+            inputs = ["/^source/main.swift", "/^source/Helper.swift", "-cache-replay-prefix-map", "/^source",
+                root.path, "-vfsoverlay", mapping.path]
+        } else {
+            let code = root.appendingPathComponent("Registration.m")
+            let member = root.appendingPathComponent("Registration.o")
+            let archive = root.appendingPathComponent("Registration.a")
+            try """
+            #import <Foundation/Foundation.h>
+            @interface SnippetRegistration : NSObject @end
+            @implementation SnippetRegistration @end
+            """.write(to: code, atomically: true, encoding: .utf8)
+            try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-c", code.path, "-o", member.path])
+            try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
+            inputs = ["-parse-as-library", "-sanitize=address"]
+            link += ["-Xlinker", "-force_load", "-Xlinker", archive.path]
+            expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : App.addition"#
         }
         let target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
-            sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", object.path, "-o", product.path],
-            linkerWorkingDirectory: root.path, objectFiles: objects, sourceFiles: script ? [source, main] : [source],
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
+            linkerWorkingDirectory: root.path, objectFiles: objects, sourceFiles: script ? [source, main, helper] : [source],
             debugDylibEnabled: false, isRunnable: true, compileCommandLine: [compiler, "-frontend", "-c"] + inputs + [
                 "-primary-file", primary, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
-                "-serialize-diagnostics-path", diagnostics.path, "-o", object.path, "-vfsoverlay", overlay.path])
-        let addition = script ? "addition" : "App.addition"
+                "-serialize-diagnostics-path", diagnostics.path, "-o", object.path, "-vfsoverlay", overlay.path],
+            enableAddressSanitizer: !script)
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
-            codeSnippet: "await _Concurrency.Task.yield()\nprint(#filePath, base + \(addition))", purpose: "Read a file-private value", timeout: nil)
+            codeSnippet: "await _Concurrency.Task.yield()\nprint(#filePath, base + (\(expression)))", purpose: "Read a file-private value", timeout: nil)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let process = NativePreviewProcess(installation: installation, artifacts: directory)
             let program = try await snippet.build(source: source, target: target, platform: .macOS, directory: directory, process: process)

@@ -362,6 +362,13 @@ enum NativePreviewStaging {
         return images
     }
 
+    static func sanitizerArguments(for targets: [NativePreviewBuild.Target]) -> [String] {
+        let sanitizers = [(targets.contains(where: \.enableAddressSanitizer), "address"),
+                          (targets.contains(where: \.enableThreadSanitizer), "thread"),
+                          (targets.contains(where: \.enableUndefinedBehaviorSanitizer), "undefined")].filter(\.0).map(\.1)
+        return sanitizers.isEmpty ? [] : ["-sanitize=" + sanitizers.joined(separator: ",")]
+    }
+
     static func linkStaticProduct(_ source: NativePreviewBuild.Target, host: NativePreviewBuild.Target? = nil,
                                     in app: URL, products: URL, to image: URL? = nil,
                                     linkedImages: [URL: LinkedPreviewImage] = [:], platform: NativePreviewPlatform,
@@ -394,10 +401,7 @@ enum NativePreviewStaging {
         let targets = [source] + source.dependencies.filter { dependency in
             dependency.outputURL.flatMap { linkedImages[$0.resolvingSymlinksInPath()] } == nil
         }
-        let sanitizers = [(targets.contains(where: \.enableAddressSanitizer), "address"),
-                          (targets.contains(where: \.enableThreadSanitizer), "thread"),
-                          (targets.contains(where: \.enableUndefinedBehaviorSanitizer), "undefined")].filter(\.0).map(\.1)
-        if !sanitizers.isEmpty { arguments.append("-sanitize=" + sanitizers.joined(separator: ",")) }
+        arguments += sanitizerArguments(for: targets)
         let inputs = try targets.map { try $0.linkedInputs() }
         let outputs = Set(targets.compactMap { $0.outputURL?.resolvingSymlinksInPath() })
         var merged: Set<URL> = []

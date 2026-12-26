@@ -87,8 +87,9 @@ struct NativeCodeSnippet: Decodable {
               let file = target.url(for: paths.physical(command[primary + 1])),
               file.resolvingSymlinksInPath() == source.resolvingSymlinksInPath(),
               let output = command.lastIndex(of: "-o"), command.indices.contains(output + 1),
-              let overlay = command.lastIndex(of: "-vfsoverlay"), command.indices.contains(overlay + 1)
-        else { throw NativePipelineRequired() }
+              let overlay = command.lastIndex(of: "-vfsoverlay"), command.indices.contains(overlay + 1) else {
+            throw NativePipelineRequired(reason: "Xcode did not provide a per-file Swift compilation command for \(source.lastPathComponent).")
+        }
 
         let replacement = directory.appendingPathComponent("Snippet.swift")
         let mapping = directory.appendingPathComponent("Snippet.json")
@@ -97,20 +98,23 @@ struct NativeCodeSnippet: Decodable {
         let root = ["type": "file", "name": command[primary + 1], "external-contents": replacement.path]
         try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": [root]]).write(to: mapping)
         command[overlay + 1] = mapping.path
-        var objects = target.objectFiles
-        func stagedObject(for input: URL) throws -> URL {
-            let name = input.deletingPathExtension().appendingPathExtension("o").lastPathComponent
-            let matches = objects.indices.filter { objects[$0].lastPathComponent == name }
-            guard matches.count == 1, let index = matches.first else { throw NativePipelineRequired() }
-            objects[index] = directory.appendingPathComponent(name)
-            return objects[index]
+        // Script globals use a different access convention when compiled as a library.
+        // Every Swift caller must see it, including indirect callers in other source files.
+        let swiftFiles = target.sourceFiles.filter { $0.pathExtension == "swift" }
+        let script = !command.contains("-parse-as-library") && swiftFiles.contains { $0.lastPathComponent == "main.swift" }
+        let inputs = script ? Array(swiftFiles) : [source]
+        let names = Set(inputs.map { $0.deletingPathExtension().appendingPathExtension("o").lastPathComponent })
+        let retained = target.objectFiles.filter { !names.contains($0.lastPathComponent) }
+        guard target.objectFiles.count - retained.count == inputs.count else {
+            throw NativePipelineRequired(reason: "Xcode did not identify the compiled objects for \(source.lastPathComponent).")
         }
-        let object = try stagedObject(for: source)
+        let object = directory.appendingPathComponent("Snippet.o")
         command[output + 1] = object.path
-        let diagnostics = command.lastIndex(of: "-serialize-diagnostics-path")
-        if let diagnostics, command.indices.contains(diagnostics + 1) {
-            command[diagnostics + 1] = object.deletingPathExtension().appendingPathExtension("dia").path
+        if let index = command.lastIndex(of: "-serialize-diagnostics-path"), command.indices.contains(index + 1) {
+            command[index + 1] = directory.appendingPathComponent("Snippet.dia").path
         }
+        if script { command.remove(at: primary) }
+        if !command.contains("-parse-as-library") { command.append("-parse-as-library") }
         // Xcode computes the explicit module graph before the snippet is added. Keep its
         // resolved modules, but allow the entry point to import Darwin and CoreFoundation.
         for index in command.indices.reversed() {
@@ -121,22 +125,7 @@ struct NativeCodeSnippet: Decodable {
                 command.removeSubrange(index...index + 1)
             }
         }
-        // A script initializes its globals in main, which the snippet must not run. Compile
-        // main.swift with library semantics even when the selected file only references it.
-        if !command.contains("-parse-as-library") {
-            command.append("-parse-as-library")
-            if source.lastPathComponent != "main.swift",
-               let main = target.sourceFiles.first(where: { $0.lastPathComponent == "main.swift" }) {
-                guard let index = command.firstIndex(where: { paths.physical($0) == main.path }) else { throw NativePipelineRequired() }
-                let other = try stagedObject(for: main)
-                let path = command.remove(at: index)
-                command += ["-primary-file", path, "-o", other.path]
-                if diagnostics != nil {
-                    command += ["-serialize-diagnostics-path", other.deletingPathExtension().appendingPathExtension("dia").path]
-                }
-            }
-        }
-        return (command, objects)
+        return (command, retained + [object])
     }
 
     @MainActor
@@ -173,9 +162,10 @@ struct NativeCodeSnippet: Decodable {
         let compiler = target.compileCommandLine
         guard let index = compiler.firstIndex(of: "-target"), compiler.indices.contains(index + 1),
               let sdk = compiler.firstIndex(of: "-sdk"), compiler.indices.contains(sdk + 1) else {
-            throw NativePipelineRequired()
+            throw NativePipelineRequired(reason: "The Swift compilation command did not specify a target and SDK for the snippet.")
         }
         var arguments = ["--sdk", platform.sdk, "swiftc", "-target", compiler[index + 1], "-sdk", paths.physical(compiler[sdk + 1])]
+        arguments += NativePreviewStaging.sanitizerArguments(for: [target] + target.dependencies)
         if compiler.contains("-profile-generate") { arguments.append("-profile-generate") }
         arguments += objects.map(\.path)
         let inputs = try target.linkedInputs()
@@ -187,10 +177,20 @@ struct NativeCodeSnippet: Decodable {
                 arguments += ["-Xlinker", "-rpath", "-Xlinker", physical]
             }
         }
+        var linked = Set(target.objectFiles)
+        let flags = target.linkArguments(in: target.linkCommandLine).map(\.value)
+        for (index, flag) in flags.enumerated() {
+            if ["-ObjC", "-all_load", "-noall_load"].contains(flag) {
+                arguments += ["-Xlinker", flag]
+            } else if flag == "-force_load", flags.indices.contains(index + 1),
+                      let file = target.url(for: flags[index + 1]), linked.insert(file).inserted {
+                arguments += ["-Xlinker", flag, "-Xlinker", file.path]
+            }
+        }
         for library in inputs.libraries {
+            if let file = library.file, !linked.insert(file).inserted { continue }
             arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
         }
-        var linked = Set(target.objectFiles + inputs.libraries.compactMap(\.file))
         for dependency in target.dependencies {
             guard let file = dependency.outputURL, linked.insert(file).inserted else { continue }
             arguments += ["-Xlinker", file.path]

@@ -151,7 +151,10 @@ final class NativePreviewTool {
         try await NativeWorkspaceRegistry.waitForSourcePackages(in: workspace)
         let source = try await definitions.sourceURL(snippet.sourceFilePath, workspace: workspace)
         let destination = try destinations.activeRunDestination(workspace: workspace)
-        guard let platform = destination.platform else { throw NativePipelineRequired() }
+        guard let platform = destination.platform,
+              NativePreviewPlatform.supportsDestination(platformIdentifier: destination.platformIdentifier, identifier: destination.identifier) else {
+            throw NativePipelineRequired(reason: "To run a snippet in the headless host, select a Mac or a specific installed Simulator with XcodeSwitchRunDestination.")
+        }
         let target = try await builder.snippetTarget(workspace: workspace, destination: destination.value,
             platform: platform, source: source)
         return try await Self.withStagedDirectory(in: context.artifactsDirectory) { directory in
@@ -248,8 +251,8 @@ final class NativePreviewTool {
                          operation: @escaping @MainActor @Sendable () async throws -> JSONValue) async throws {
         let result: JSONValue? = try await Self.withTimeout(seconds: timeout, name: name) {
             do { return try await operation() }
-            catch is NativePipelineRequired {
-                try await self.relayNative(native, continuation: continuation)
+            catch let required as NativePipelineRequired {
+                try await self.relayNative(native, continuation: continuation, reason: required.reason)
                 return nil
             }
         }
@@ -258,12 +261,20 @@ final class NativePreviewTool {
     }
 
     private func relayNative(_ native: @MainActor @Sendable () async throws -> AsyncStream<Data>,
-                             continuation: AsyncStream<Data>.Continuation) async throws {
+                             continuation: AsyncStream<Data>.Continuation, reason: String? = nil) async throws {
         try Task.checkCancellation()
         let stream = try await native()
-        for await event in stream {
+        for await data in stream {
             try Task.checkCancellation()
-            continuation.yield(event)
+            if let reason, case .object(let envelope)? = JSONValue(any: try JSONSerialization.jsonObject(with: data)),
+               envelope["type"] == .string("completed"), case .object(var output)? = envelope["data"],
+               case .object(var error)? = output["error"], error["summary"] == .string("") {
+                error["summary"] = .string(reason)
+                output["error"] = .object(error)
+                continuation.yield(try event("error", .object(output)))
+            } else {
+                continuation.yield(data)
+            }
         }
     }
 
@@ -1259,7 +1270,9 @@ final class NativePreviewTool {
     }
 }
 
-struct NativePipelineRequired: Error {}
+struct NativePipelineRequired: Error {
+    var reason: String?
+}
 
 // Generic calls supply the native enum's indirect ABI and retained ownership.
 @inline(never)

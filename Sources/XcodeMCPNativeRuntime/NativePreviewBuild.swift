@@ -241,14 +241,22 @@ final class NativePreviewBuild {
                 && record.target.sourceFiles.contains { $0.resolvingSymlinksInPath() == file }
         }
         guard !matches.isEmpty else {
-            throw NativeRuntimeError.invalidRequest("The active scheme did not build \(source.path)")
+            throw NativePipelineRequired(reason: "Xcode did not provide per-file build information for \(source.lastPathComponent). Select an unoptimized scheme that builds this file.")
         }
         let runnable = matches.filter { $0.target.isRunnable }
         let candidates = runnable.isEmpty ? matches : runnable
-        guard candidates.count == 1, let record = candidates.first else { throw NativePipelineRequired() }
+        guard candidates.count == 1, let record = candidates.first else {
+            throw NativePipelineRequired(reason: "Select a scheme that builds the file in a single target for this destination.")
+        }
         var target = record.target
-        target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: build.operation,
-            workspace: workspace, source: source, image: image)
+        do {
+            target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: build.operation,
+                workspace: workspace, source: source, image: image)
+        } catch NativeRuntimeError.unsupportedContract(let reason) {
+            throw NativePipelineRequired(reason: reason)
+        } catch is ABIResolutionError {
+            throw NativePipelineRequired(reason: "This Xcode installation could not provide the file's Swift compilation settings.")
+        }
         if let output = target.outputURL, try NativePreviewBinary.isStaticLibrary(at: output) {
             let graph = try await dependencies(for: record, records: records, buildables: build.buildables, image: image,
                 priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination)
@@ -1027,7 +1035,7 @@ final class NativePreviewBuild {
                     return try unsafe command.unsafeInvoke(on: output)
                 }
             }
-            throw NativeRuntimeError.unsupportedContract("Native preview compilation information did not include the static source target")
+            throw NativeRuntimeError.unsupportedContract("Xcode did not return compilation settings for the selected target, SDK, architecture and build variant")
         }
     }
 
