@@ -375,7 +375,8 @@ final class NativePreviewBuild {
                           source: URL) async throws -> NativePreviewStaging.Selection {
         let image = installation.framework("PreviewsIDEAPI", in: "PlugIns")
         let build = try await buildScheme(workspace: workspace, destination: destination, image: image)
-        let records = try await targetRecords(build.descriptions, image: image, runnable: build.runnable)
+        let records = try await targetRecords(build.descriptions, image: image, runnable: build.runnable,
+            workspace: workspace, priorBuild: build.operation)
         let targets = records.map(\.target)
         let index = try Self.snippetTargetIndex(in: targets, source: source, platform: platform,
             architecture: NativeObjCGetters.optionalString(destination, selector: "targetArchitecture"))
@@ -389,9 +390,10 @@ final class NativePreviewBuild {
             let graph = try await dependencies(for: record, records: records, buildables: build.buildables, image: image,
                 priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination, forSnippet: true)
             target.resourceURLs = graph.resources
-            if try NativePreviewBinary.isStaticLibrary(at: output) {
+            if try NativePreviewBinary.isStaticLibrary(at: output, architecture: target.architecture) {
                 target.dependencies = graph.linkDependencies
-                let selection = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform)
+                let selection = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform,
+                    architecture: target.architecture)
                 return .init(source: target, host: selection.host)
             }
         }
@@ -520,7 +522,8 @@ final class NativePreviewBuild {
     private func targets(_ descriptions: NativeSwiftValue, buildables: NativeSwiftValue, image: URL, runnable: AnyObject?, priorBuild: AnyObject,
                          workspace: AnyObject, source: URL, platform: NativePreviewPlatform?,
                          scheme: AnyObject, destination: AnyObject) async throws -> (targets: [Target], previewRoots: [Target]) {
-        let records = try await targetRecords(descriptions, image: image, runnable: runnable)
+        let records = try await targetRecords(descriptions, image: image, runnable: runnable,
+            workspace: workspace, priorBuild: priorBuild)
         var result = records.map(\.target)
         var previewRoots: [Target] = []
         if let platform {
@@ -564,7 +567,8 @@ final class NativePreviewBuild {
         return (result, previewRoots)
     }
 
-    private func targetRecords(_ descriptions: NativeSwiftValue, image: URL, runnable: AnyObject?) async throws -> [TargetRecord] {
+    private func targetRecords(_ descriptions: NativeSwiftValue, image: URL, runnable: AnyObject?,
+                               workspace: AnyObject, priorBuild: AnyObject) async throws -> [TargetRecord] {
         let type = try await runtime.resolve(.swift(.type("PreviewsIDEAPI.IDEBuiltTargetDescription")), in: .path(image))
         let receiver = try NativeType.opaque(named: type.name)
         let module = try await type.resolve(.swift(.getter("productModuleName", as: (() -> String?).self, receiverABI: receiver)))
@@ -597,6 +601,7 @@ final class NativePreviewBuild {
         for (buildable, records) in entries {
             let isRunnable = Self.isRunnable(buildable, runnable: runnable)
             let isDynamicPackageProduct = try self.isDynamicPackageProduct(buildable)
+            var productDirectory: URL?
             for record in records {
                 let nativeFiles = try unsafe files.unsafeInvoke(on: record)
                 let objectFiles = try nativeFiles.withCopy { values -> [(URL, Set<URL>)] in
@@ -605,10 +610,26 @@ final class NativePreviewBuild {
                     }
                     return try values.map { try unsafe (path.unsafeInvoke(on: $0).value, sources.unsafeInvoke(on: $0).value) }
                 }
+                let arch = try unsafe architecture.unsafeInvoke(on: record)
+                var link = try unsafe command.unsafeInvoke(on: record)
+                // Universal links write each slice into <arch>/Binary before lipo
+                // installs the product. Resolve it where the consuming target links it.
+                if let index = link.lastIndex(of: "-o"), link.indices.contains(index + 1) {
+                    let output = URL(filePath: link[index + 1])
+                    let directory = output.deletingLastPathComponent()
+                    if directory.lastPathComponent == "Binary", directory.deletingLastPathComponent().lastPathComponent == arch {
+                        if productDirectory == nil {
+                            productDirectory = try await executableDirectory(for: buildable, workspace: workspace, priorBuild: priorBuild)
+                        }
+                        if let productDirectory {
+                            link[index + 1] = productDirectory.appendingPathComponent(output.lastPathComponent).path
+                        }
+                    }
+                }
                 let target = try unsafe Target(moduleName: module.unsafeInvoke(on: record),
                     buildableName: name.unsafeInvoke(on: record), sdkRoot: sdk.unsafeInvoke(on: record),
-                    sdkVariant: variant.unsafeInvoke(on: record), architecture: architecture.unsafeInvoke(on: record),
-                    linkCommandLine: command.unsafeInvoke(on: record), linkerWorkingDirectory: directory.unsafeInvoke(on: record),
+                    sdkVariant: variant.unsafeInvoke(on: record), architecture: arch,
+                    linkCommandLine: link, linkerWorkingDirectory: directory.unsafeInvoke(on: record),
                     objectFiles: objectFiles.map(\.0), sourceFiles: Set(objectFiles.flatMap(\.1)),
                     debugDylibEnabled: dylib.unsafeInvoke(on: record), isRunnable: isRunnable,
                     enableAddressSanitizer: address.unsafeInvoke(on: record), enableThreadSanitizer: thread.unsafeInvoke(on: record),
@@ -628,14 +649,8 @@ final class NativePreviewBuild {
         return canonical
     }
 
-    private func declaredInputs(for buildables: NativeSwiftValue, workspace: AnyObject, priorBuild: AnyObject,
-                                compilerCommands: [NativePreviewBuildInputs.CompilerCommand]) async throws ->
-        (files: Set<URL>, missing: Set<URL>, products: Set<URL>, generated: Set<URL>, exclusions: Set<URL>,
-         generatedFiles: Set<URL>, generatedMissingFiles: Set<URL>, discovery: Set<URL>)? {
-        let (graph, roots) = try await dependencyGraph(for: buildables, workspace: workspace, priorBuild: priorBuild)
-        defer { withExtendedLifetime(graph) {} }
-        let dependencies = try await runtime.object(graph).resolve(
-            .swift(.method("dependencies(of: __C.IDEBuildable) -> [__C.IDEBuildable]", as: ((AnyObject) -> NativeSwiftValue).self)))
+    private func macroEvaluation(workspace: AnyObject, priorBuild: AnyObject) async throws ->
+        (AnyObject, NativeSwiftType, @MainActor (NSObject, NSObject) throws -> (AnyObject, AnyObject)) {
         let parameters = try runtime.object(priorBuild).resolveAndWait(.objc(.method("_buildParametersForBuildable:", as: ((AnyObject) -> AnyObject).self)))
         guard let service = try NativeObjCGetters.object(workspace, selector: "buildSystemService"),
               let levelClass = NSClassFromString("IDEMacroEvaluation_Level_Blueprint") else {
@@ -644,6 +659,50 @@ final class NativePreviewBuild {
         let serviceType = try await runtime.resolve(
             .swift(.type("IDEXCBuildSupportCore.IDEXCBuildSystemWorkspaceService")), in: .path(installation.framework("IDEXCBuildSupportCore", in: "PlugIns")))
         let allocateLevel = try runtime.object(levelClass as AnyObject).resolveAndWait(.objc(.method("alloc", as: (() -> AnyObject).self)))
+        return (service, serviceType, { [runtime] buildable, blueprint in
+            let buildParameters = try unsafe parameters.unsafeInvoke(buildable)
+            let allocatedLevel = try unsafe allocateLevel.unsafeInvoke()
+            let initializeLevel = try runtime.object(allocatedLevel).resolveAndWait(.objc(.method("initWithBlueprint:", as: ((AnyObject) -> AnyObject?).self)))
+            guard let level = try unsafe initializeLevel.unsafeInvoke(blueprint) else {
+                throw NativeRuntimeError.invocation("IDEMacroEvaluation_Level_Blueprint.initWithBlueprint: returned nil")
+            }
+            return (buildParameters, level)
+        })
+    }
+
+    private func expressionEvaluator(_ serviceType: NativeSwiftType) async throws ->
+        NativeSwiftMethod<@concurrent (String, AnyObject, AnyObject?, NativePreviewMacroOverrides) async throws -> String> {
+        try await serviceType.resolve(
+            .swift(
+                .method(
+                    "evaluateMacroExpressionAsString(_: Swift.String, level: __C.IDEMacroEvaluation_Level, buildParameters: __C.IDEBuildParameters?, overrides: [Swift.String : Swift.String]?) async throws -> Swift.String",
+                    as: (@concurrent (String, AnyObject, AnyObject?, NativePreviewMacroOverrides) async throws -> String).self)))
+    }
+
+    private func executableDirectory(for buildable: NSObject, workspace: AnyObject, priorBuild: AnyObject) async throws -> URL {
+        guard let blueprint = try NativeObjCGetters.object(buildable, selector: "blueprint") as? NSObject else {
+            throw NativeRuntimeError.unsupportedContract("The universal product has no build target")
+        }
+        let (service, serviceType, context) = try await macroEvaluation(workspace: workspace, priorBuild: priorBuild)
+        let (parameters, level) = try context(buildable, blueprint)
+        let evaluate = try await expressionEvaluator(serviceType)
+        let path = try unsafe await evaluate.unsafeInvoke(on: service, "$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)",
+            level, parameters, NativePreviewMacroOverrides(value: nil))
+        guard path.hasPrefix("/") else {
+            throw NativeRuntimeError.unsupportedContract("Xcode did not provide the built executable path for the universal product")
+        }
+        return URL(filePath: path).deletingLastPathComponent()
+    }
+
+    private func declaredInputs(for buildables: NativeSwiftValue, workspace: AnyObject, priorBuild: AnyObject,
+                                compilerCommands: [NativePreviewBuildInputs.CompilerCommand]) async throws ->
+        (files: Set<URL>, missing: Set<URL>, products: Set<URL>, generated: Set<URL>, exclusions: Set<URL>,
+         generatedFiles: Set<URL>, generatedMissingFiles: Set<URL>, discovery: Set<URL>)? {
+        let (graph, roots) = try await dependencyGraph(for: buildables, workspace: workspace, priorBuild: priorBuild)
+        defer { withExtendedLifetime(graph) {} }
+        let dependencies = try await runtime.object(graph).resolve(
+            .swift(.method("dependencies(of: __C.IDEBuildable) -> [__C.IDEBuildable]", as: ((AnyObject) -> NativeSwiftValue).self)))
+        let (service, serviceType, context) = try await macroEvaluation(workspace: workspace, priorBuild: priorBuild)
         let evaluateRoot = try await serviceType.resolve(
             .swift(
                 .method(
@@ -662,12 +721,7 @@ final class NativePreviewBuild {
             guard let children = try values.withCopy({ $0 as? [NSObject] }),
                   let blueprint = try NativeObjCGetters.object(buildable, selector: "blueprint") as? NSObject else { return nil }
             pending.append(contentsOf: children)
-            let buildParameters = try unsafe parameters.unsafeInvoke(buildable)
-            let allocatedLevel = try unsafe allocateLevel.unsafeInvoke()
-            let initializeLevel = try runtime.object(allocatedLevel).resolveAndWait(.objc(.method("initWithBlueprint:", as: ((AnyObject) -> AnyObject?).self)))
-            guard let level = try unsafe initializeLevel.unsafeInvoke(blueprint) else {
-                throw NativeRuntimeError.invocation("IDEMacroEvaluation_Level_Blueprint.initWithBlueprint: returned nil")
-            }
+            let (buildParameters, level) = try context(buildable, blueprint)
             for macro in ["DERIVED_DATA_DIR", "SYMROOT", "OBJROOT", "SHARED_PRECOMPS_DIR"] {
                 let path = try unsafe await evaluateRoot.unsafeInvoke(on: service, macro, level,
                     buildParameters, NativePreviewMacroOverrides(value: nil))
@@ -746,11 +800,7 @@ final class NativePreviewBuild {
                     let outputLists: [String] = try NativeObjCGetters.array(phase, selector: "outputFileListPaths")
                     guard inputLists.isEmpty, outputLists.isEmpty,
                           try !NativeObjCGetters.boolean(phase, selector: "alwaysOutOfDate") else { return nil }
-                    let evaluate = try await serviceType.resolve(
-                        .swift(
-                            .method(
-                                "evaluateMacroExpressionAsString(_: Swift.String, level: __C.IDEMacroEvaluation_Level, buildParameters: __C.IDEBuildParameters?, overrides: [Swift.String : Swift.String]?) async throws -> Swift.String",
-                                as: (@concurrent (String, AnyObject, AnyObject?, NativePreviewMacroOverrides) async throws -> String).self)))
+                    let evaluate = try await expressionEvaluator(serviceType)
                     // File-list expansion belongs to the build service, as does each script's output-node analysis.
                     var hasOutput = false
                     for expression in outputs {
@@ -927,7 +977,8 @@ final class NativePreviewBuild {
             let nativeCode = try await buildableArray(missingCode, matching: buildables)
             let descriptions = try await targetDescriptions(for: nativeCode, workspace: workspace, priorBuild: priorBuild, image: image)
             queriedDescriptions.append(descriptions)
-            try addRecords(await targetRecords(descriptions, image: image, runnable: nil))
+            try addRecords(await targetRecords(descriptions, image: image, runnable: nil,
+                workspace: workspace, priorBuild: priorBuild))
         }
         let selectedRootBuildables = Self.previewRootBuildables(for: canonicalSource, dependencies: codeEdges, dependents: dependents,
             jitBuildables: jitBuildables)
@@ -955,7 +1006,7 @@ final class NativePreviewBuild {
                 throw NativeRuntimeError.unsupportedContract("Native dependency \(record.target.buildableName) has no linked product")
             }
             var target = record.target
-            if target.compileCommandLine.isEmpty, try NativePreviewBinary.isStaticArchive(at: output),
+            if target.compileCommandLine.isEmpty, try NativePreviewBinary.isStaticArchive(at: output, architecture: target.architecture),
                let sourceFile = target.sourceFiles.filter({ $0.pathExtension == "swift" }).sorted(by: { $0.path < $1.path }).first {
                 target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: priorBuild,
                     workspace: workspace, source: sourceFile, image: image)
@@ -1004,7 +1055,8 @@ final class NativePreviewBuild {
         var boundaries = jitBuildables
         if forSnippet {
             for id in jitBuildables {
-                if let file = targets[id]?.outputURL, try NativePreviewBinary.isStaticLibrary(at: file) {
+                if let target = targets[id], let file = target.outputURL,
+                   try NativePreviewBinary.isStaticLibrary(at: file, architecture: target.architecture) {
                     boundaries.remove(id)
                 }
             }

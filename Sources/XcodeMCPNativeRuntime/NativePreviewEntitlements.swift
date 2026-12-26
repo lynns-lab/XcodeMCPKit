@@ -42,9 +42,9 @@ struct NativePreviewEntitlements {
         return try PropertyListSerialization.data(fromPropertyList: entitlements, format: .xml, options: 0)
     }
 
-    static func simulatorSections(in executable: URL) throws -> [String: Data] {
-        guard let file = try NativePreviewBinary.file(at: executable) else {
-            throw NativeRuntimeError.unsupportedContract("The preview product has no arm64 executable: \(executable.path)")
+    static func simulatorSections(in executable: URL, architecture: String = "arm64") throws -> [String: Data] {
+        guard let file = try NativePreviewBinary.file(at: executable, architecture: architecture) else {
+            throw NativeRuntimeError.unsupportedContract("The preview product has no \(architecture) executable: \(executable.path)")
         }
         // Both encodings describe Simulator capabilities separately from the code signature.
         let sections = file.sections64.filter {

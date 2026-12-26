@@ -15,16 +15,17 @@ enum NativePreviewStaging {
         let host: NativePreviewBuild.Target
     }
 
-    static func selectTarget(_ targets: [NativePreviewBuild.Target], source: URL, platform: NativePreviewPlatform) throws -> Selection {
+    static func selectTarget(_ targets: [NativePreviewBuild.Target], source: URL, platform: NativePreviewPlatform,
+                             architecture: String = "arm64") throws -> Selection {
         let sourcePath = source.resolvingSymlinksInPath().path
         guard targets.contains(where: { $0.sourceFiles.contains { $0.resolvingSymlinksInPath().path == sourcePath } }) else {
             throw NativeRuntimeError.invalidRequest("The active scheme did not build \(source.path)")
         }
         let platformTargets = targets.filter {
-            NativePreviewPlatform(sdkRoot: $0.sdkRoot, sdkVariant: $0.sdkVariant) == platform
+            $0.architecture == architecture && NativePreviewPlatform(sdkRoot: $0.sdkRoot, sdkVariant: $0.sdkVariant) == platform
         }
         let sources = platformTargets.filter {
-            $0.architecture == "arm64" && $0.sourceFiles.contains { $0.resolvingSymlinksInPath().path == sourcePath }
+            $0.sourceFiles.contains { $0.resolvingSymlinksInPath().path == sourcePath }
         }
         guard !sources.isEmpty else { throw NativePipelineRequired() }
         var selections: [Selection] = []
@@ -37,19 +38,18 @@ enum NativePreviewStaging {
             let sourceOutput = target.outputURL
             let frameworkName = sourceOutput?.pathComponents.last(where: { $0.hasSuffix(".framework") })
             let hosts = try platformTargets.filter { candidate in
-                guard candidate.architecture == "arm64",
-                      let output = candidate.outputURL, let app = productBundle(containing: output) else { return false }
+                guard let output = candidate.outputURL, let app = productBundle(containing: output) else { return false }
                 if candidate.objectFiles.contains(where: { objectPaths.contains($0.resolvingSymlinksInPath().path) }) {
                     return true
                 }
                 guard let sourceOutput else { return false }
                 if try (["a", "o", "dylib"].contains(sourceOutput.pathExtension)
-                    || (frameworkName != nil && NativePreviewBinary.isStaticArchive(at: sourceOutput)))
+                    || (frameworkName != nil && NativePreviewBinary.isStaticArchive(at: sourceOutput, architecture: architecture)))
                     && candidate.linksProduct(at: sourceOutput) { return true }
                 guard frameworkName != nil || sourceOutput.pathExtension == "dylib" else { return false }
                 let rootLibrary = app.appendingPathComponent(sourceOutput.lastPathComponent)
                 if frameworkName == nil, FileManager.default.fileExists(atPath: rootLibrary.path),
-                   try NativePreviewBinary.matches(sourceOutput, rootLibrary) {
+                   try NativePreviewBinary.matches(sourceOutput, rootLibrary, architecture: architecture) {
                     return true
                 }
                 let frameworks = Bundle(url: app)?.privateFrameworksURL ?? app.appendingPathComponent("Frameworks", isDirectory: true)
@@ -58,13 +58,13 @@ enum NativePreviewStaging {
                     let library = frameworks.appendingPathComponent(subpath)
                     guard library.lastPathComponent == sourceOutput.lastPathComponent,
                           frameworkName.map({ library.pathComponents.contains($0) }) ?? true else { return false }
-                    return try NativePreviewBinary.matches(sourceOutput, library)
+                    return try NativePreviewBinary.matches(sourceOutput, library, architecture: architecture)
                 }
             }
             selections += hosts.map { Selection(source: target, host: $0) }
             if hosts.isEmpty, let sourceOutput,
-               try NativePreviewBinary.isStaticLibrary(at: sourceOutput)
-                || (frameworkBundle(containing: sourceOutput) != nil && NativePreviewBinary.isDynamicLibrary(at: sourceOutput)) {
+               try NativePreviewBinary.isStaticLibrary(at: sourceOutput, architecture: architecture)
+                || (frameworkBundle(containing: sourceOutput) != nil && NativePreviewBinary.isDynamicLibrary(at: sourceOutput, architecture: architecture)) {
                 selections.append(Selection(source: target, host: target))
             }
         }
@@ -384,8 +384,9 @@ enum NativePreviewStaging {
         var result = StaticLinkInputs()
         for target in targets {
             guard let output = target.outputURL else { continue }
-            let archive = try NativePreviewBinary.isStaticArchive(at: output)
-            guard try archive || NativePreviewBinary.file(at: output)?.header.fileType == .object else { continue }
+            let architecture = target.architecture
+            let archive = try NativePreviewBinary.isStaticArchive(at: output, architecture: architecture)
+            guard try archive || NativePreviewBinary.file(at: output, architecture: architecture)?.header.fileType == .object else { continue }
             let inputs = try target.linkedInputs()
             result.searchPaths += target.searchPaths(in: inputs.arguments.map(\.value)) + target.searchPaths(in: target.compileCommandLine)
             for input in inputs.files {
@@ -393,15 +394,16 @@ enum NativePreviewStaging {
                 if outputs.contains(path) {
                     guard path != output.resolvingSymlinksInPath() else { continue }
                     // A relocatable link may leave archive members for the final link.
-                    let merged = try archive ? NativePreviewBinary.isStaticLibrary(at: input)
-                        : NativePreviewBinary.file(at: input)?.header.fileType == .object
+                    let merged = try archive ? NativePreviewBinary.isStaticLibrary(at: input, architecture: architecture)
+                        : NativePreviewBinary.file(at: input, architecture: architecture)?.header.fileType == .object
                     if merged { result.merged.insert(path) }
                     continue
                 }
                 let file = linkedImages[path]?.url ?? input
                 var directory: ObjCBool = false
                 if unsafe FileManager.default.fileExists(atPath: file.path, isDirectory: &directory), !directory.boolValue,
-                   try file.pathExtension == "tbd" || NativePreviewBinary.isStaticArchive(at: file) || NativePreviewBinary.isDynamicLibrary(at: file) {
+                   try file.pathExtension == "tbd" || NativePreviewBinary.isStaticArchive(at: file, architecture: architecture)
+                    || NativePreviewBinary.isDynamicLibrary(at: file, architecture: architecture) {
                     result.files.append(input)
                 }
             }
@@ -534,9 +536,9 @@ enum NativePreviewStaging {
         for input in try source.linkedInputs().files {
             var isDirectory: ObjCBool = false
             guard unsafe FileManager.default.fileExists(atPath: input.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
-            if try NativePreviewBinary.isStaticArchive(at: input) {
+            if try NativePreviewBinary.isStaticArchive(at: input, architecture: source.architecture) {
                 archives.append(input.resolvingSymlinksInPath())
-            } else if try NativePreviewBinary.file(at: input)?.header.fileType == .object {
+            } else if try NativePreviewBinary.file(at: input, architecture: source.architecture)?.header.fileType == .object {
                 objects.append(input.resolvingSymlinksInPath())
             }
         }

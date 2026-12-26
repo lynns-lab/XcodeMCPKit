@@ -475,7 +475,7 @@ struct NativeCodeSnippet: Decodable {
         }
         var staged = NativePreviewStaging.FrameworkDependencies()
         func locate(_ file: URL) throws {
-            guard let installName = try NativePreviewBinary.dynamicLibrary(at: file)?.identifier else { return }
+            guard let installName = try NativePreviewBinary.dynamicLibrary(at: file, architecture: target.architecture)?.identifier else { return }
             // Prefer the embedded copy so @loader_path in that library still sees
             // its siblings. Redirect unembedded dependencies on the temporary executable.
             if installName.hasPrefix("@loader_path/") || installName.hasPrefix("@executable_path/") {
@@ -497,7 +497,8 @@ struct NativeCodeSnippet: Decodable {
         }
         var forceLoaded: Set<URL> = []
         func loadReplacedArchive(_ path: URL) throws -> Bool {
-            guard path == target.outputURL?.resolvingSymlinksInPath(), try NativePreviewBinary.isStaticArchive(at: path) else { return false }
+            guard path == target.outputURL?.resolvingSymlinksInPath(),
+                  try NativePreviewBinary.isStaticArchive(at: path, architecture: target.architecture) else { return false }
             // The replacement objects will be linked directly. The archives
             // merged into their product must still load every member.
             for archive in try NativePreviewStaging.mergedInputs(of: target).archives where forceLoaded.insert(archive).inserted {
@@ -511,7 +512,7 @@ struct NativeCodeSnippet: Decodable {
         var simulatorSections: [String: Data] = [:]
         if platform.isSimulator, let output = selection.host.outputURL,
            let product = NativePreviewStaging.productBundle(containing: output), let original = Bundle(url: product)?.executableURL {
-            simulatorSections = try NativePreviewEntitlements.simulatorSections(in: original)
+            simulatorSections = try NativePreviewEntitlements.simulatorSections(in: original, architecture: target.architecture)
         }
         for owner in owners {
             let inputs = try owner.linkedInputs()

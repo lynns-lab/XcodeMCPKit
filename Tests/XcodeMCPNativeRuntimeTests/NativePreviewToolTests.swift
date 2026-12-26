@@ -396,6 +396,10 @@ struct NativePreviewToolTests {
         #expect(selected.host.architecture == "arm64")
         let index = try NativePreviewBuild.snippetTargetIndex(in: targets, source: source, platform: .iOS, architecture: "arm64")
         #expect(targets[index].architecture == "arm64")
+        let intel = try NativePreviewBuild.snippetTargetIndex(in: targets, source: source, platform: .iOS, architecture: "x86_64")
+        let pair = try NativePreviewStaging.selectTarget(targets, source: source, platform: .iOS, architecture: targets[intel].architecture)
+        #expect(pair.source.architecture == "x86_64")
+        #expect(pair.host.architecture == "x86_64")
         #expect(throws: NativePipelineRequired.self) {
             try NativePreviewBuild.snippetTargetIndex(in: targets + targets, source: source, platform: .iOS, architecture: "arm64")
         }

@@ -35,6 +35,8 @@ struct NativePreviewBinaryTests {
         let symbols = try NativePreviewBinary.previewSymbols(in: [libraries[0], universal])
         #expect(symbols.registryNames == [importedRegistry, registry].sorted())
         #expect(symbols.programRootNames == [appRoot])
+        #expect(try !NativePreviewBinary.isStaticLibrary(at: universal))
+        #expect(try NativePreviewBinary.matches(libraries[1], universal, architecture: "x86_64"))
     }
 
     @Test func signedCopiesRetainBinaryIdentity() async throws {
@@ -84,7 +86,10 @@ struct NativePreviewBinaryTests {
         let universal = root.appendingPathComponent("universal.a")
         try await previewBinaryOutput("/usr/bin/xcrun", ["lipo", "-create"] + archives.map(\.path) + ["-output", universal.path])
 
-        #expect(try !NativePreviewBinary.isStaticLibrary(at: universal))
+        #expect(try NativePreviewBinary.file(at: universal) == nil)
+        #expect(try NativePreviewBinary.isStaticArchive(at: universal))
+        #expect(try NativePreviewBinary.isStaticLibrary(at: universal))
+        #expect(try NativePreviewBinary.isStaticArchive(at: universal, architecture: "x86_64"))
     }
 }
 
