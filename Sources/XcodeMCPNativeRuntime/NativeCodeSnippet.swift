@@ -47,7 +47,7 @@ struct NativeCodeSnippet: Decodable {
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
         let link = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
             objects: objects, executable: executable, paths: paths)
-        _ = try await process.xcrun(link.arguments)
+        _ = try await process.run("/usr/bin/xcrun", link.arguments, directory: directory)
         try await NativePreviewStaging.relocateFrameworkDependencies(link.dependencies, in: executable.deletingLastPathComponent(), process: process)
         try Task.checkCancellation()
 
@@ -112,16 +112,16 @@ struct NativeCodeSnippet: Decodable {
     }
 
     @MainActor
-    private func sourceText(original: String, entry: String, compiler: String, directory: URL,
+    private func sourceText(original: String, entry: String, compiler: [String], directory: URL,
                             process: NativePreviewProcess) async throws -> (text: String, imports: [SourceItem]) {
         var implicitImports: [SourceItem] = []
         var imports = ""
-        var body = codeSnippet
-        if codeSnippet.contains("import") {
+        var body = compiler.contains("-disable-implicit-concurrency-module-import") ? "import _Concurrency\n" + codeSnippet : codeSnippet
+        if body.contains("import") {
             var statements = Data((original + "\n\n").utf8)
             let offset = statements.count
-            statements.append(contentsOf: codeSnippet.utf8)
-            let source = try await sourceItems(statements, compiler: compiler, directory: directory, process: process)
+            statements.append(contentsOf: body.utf8)
+            let source = try await sourceItems(statements, compiler: compiler[0], directory: directory, process: process)
             let items = source.filter { $0.start >= offset }
             if items.contains(where: { $0.kind == "import" }) {
                 // Keep directives and newlines in both copies, including a conditional
@@ -251,7 +251,7 @@ struct NativeCodeSnippet: Decodable {
         let object = directory.appendingPathComponent("Snippet.o")
         command[output + 1] = object.path
         let original = try String(contentsOf: source, encoding: .utf8)
-        let generated = try await sourceText(original: original, entry: entry, compiler: command[0],
+        let generated = try await sourceText(original: original, entry: entry, compiler: command,
             directory: directory, process: process)
         if script != nil { command.remove(at: primary) }
         if !command.contains("-parse-as-library") { command.append("-parse-as-library") }
@@ -320,11 +320,15 @@ struct NativeCodeSnippet: Decodable {
     @MainActor
     private func invokeCompiler(_ command: [String], workingDirectory: URL?, directory: URL, process: NativePreviewProcess) async throws {
         let arguments = directory.appendingPathComponent("Snippet.rsp")
-        let flags = command.dropFirst().map { argument in
+        try writeArguments(command.dropFirst(), to: arguments)
+        _ = try await process.run(command[0], ["@" + arguments.path], directory: workingDirectory)
+    }
+
+    private func writeArguments(_ values: some Sequence<String>, to file: URL) throws {
+        let flags = values.map { argument in
             "\"" + argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
-        try flags.joined(separator: "\n").write(to: arguments, atomically: true, encoding: .utf8)
-        _ = try await process.run(command[0], ["@" + arguments.path], directory: workingDirectory)
+        try flags.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
     }
 
     // Only script globals have implicit main-actor isolation. Applying -default-isolation
@@ -416,13 +420,13 @@ struct NativeCodeSnippet: Decodable {
               let sdk = compiler.firstIndex(of: "-sdk"), compiler.indices.contains(sdk + 1) else {
             throw NativePipelineRequired(reason: "The Swift compilation command did not specify a target and SDK for the snippet.")
         }
-        var arguments = ["--sdk", platform.sdk, "swiftc", "-target", compiler[index + 1], "-sdk", paths.physical(compiler[sdk + 1]),
+        var driverArguments = ["--sdk", platform.sdk, "swiftc", "-target", compiler[index + 1], "-sdk", paths.physical(compiler[sdk + 1]),
             "-parse-as-library", "-module-name", entry, driver.path, "-lc++"]
         // A consuming app supplies the final link of a static target. Include its
         // libraries and objects once, excluding the archive we are recompiling.
         let owners = selection.host.outputURL == target.outputURL ? [target] : [selection.host, target]
-        arguments += NativePreviewStaging.sanitizerArguments(for: owners + target.dependencies)
-        if compiler.contains("-profile-generate") { arguments.append("-profile-generate") }
+        driverArguments += NativePreviewStaging.sanitizerArguments(for: owners + target.dependencies)
+        if compiler.contains("-profile-generate") { driverArguments.append("-profile-generate") }
         let dependencies = try NativePreviewStaging.staticLinkInputs(for: target.dependencies)
         var linked = dependencies.merged.union(target.objectFiles.map { $0.resolvingSymlinksInPath() })
         var objectFiles = objects
@@ -432,12 +436,17 @@ struct NativeCodeSnippet: Decodable {
                 objectFiles.append(file)
             }
         }
-        let fileList = driver.deletingLastPathComponent().appendingPathComponent("Snippet.LinkFileList")
-        try objectFiles.map(\.path).joined(separator: "\n").write(to: fileList, atomically: true, encoding: .utf8)
-        arguments += ["-Xlinker", "-filelist", "-Xlinker", fileList.path]
+        var arguments = objectFiles.map(\.path)
         var runPaths: Set<String> = ["/usr/lib/swift"]
         func addRunPath(_ path: String) {
-            if runPaths.insert(path).inserted { arguments += ["-Xlinker", "-rpath", "-Xlinker", path] }
+            if runPaths.insert(path).inserted { arguments += ["-rpath", path] }
+        }
+        var searchPaths: Set<String> = []
+        func addSearchPath(_ path: (argument: String, url: URL)) {
+            let physical = paths.physical(path.url.path)
+            let option = path.argument == "-L" ? "-L" : "-F"
+            if searchPaths.insert(option + physical).inserted { arguments += [option, physical] }
+            addRunPath(physical)
         }
         var staged = NativePreviewStaging.FrameworkDependencies()
         func locate(_ file: URL) throws {
@@ -462,7 +471,7 @@ struct NativeCodeSnippet: Decodable {
             // The replacement objects will be linked directly. The archives
             // merged into their product must still load every member.
             for archive in try NativePreviewStaging.mergedInputs(of: target).archives where linked.insert(archive).inserted {
-                arguments += ["-Xlinker", "-force_load", "-Xlinker", archive.path]
+                arguments += ["-force_load", archive.path]
             }
             return true
         }
@@ -471,19 +480,22 @@ struct NativeCodeSnippet: Decodable {
             let inputs = try owner.linkedInputs()
             files += inputs.files
             let flags = inputs.arguments.map(\.value)
+            if flags.contains("-link-objc-runtime") || flags.contains("-fobjc-link-runtime") {
+                driverArguments += ["-Xclang-linker", "-fobjc-link-runtime"]
+            }
             for (index, flag) in flags.enumerated() {
-                if ["-ObjC", "-all_load", "-noall_load"].contains(flag) {
-                    arguments += ["-Xlinker", flag]
+                if ["-ObjC", "-all_load", "-noall_load", "-dead_strip", "-dead_strip_dylibs"].contains(flag) {
+                    arguments += [flag]
                 } else if flag == "-u", flags.indices.contains(index + 1) {
-                    arguments += ["-Xlinker", flag, "-Xlinker", flags[index + 1]]
+                    arguments += [flag, flags[index + 1]]
                 } else if flag == "-alias", flags.indices.contains(index + 2) {
                     // Xcode's debug dylib entry point belongs to the app launcher.
                     if flags[index + 2] != "___debug_main_executable_dylib_entry_point" {
-                        arguments += ["-Xlinker", flag, "-Xlinker", flags[index + 1], "-Xlinker", flags[index + 2]]
+                        arguments += [flag, flags[index + 1], flags[index + 2]]
                     }
                 } else if flag == "-alias_list", flags.indices.contains(index + 1),
                           let aliases = owner.url(for: flags[index + 1]) {
-                    arguments += ["-Xlinker", flag, "-Xlinker", aliases.path]
+                    arguments += [flag, aliases.path]
                 } else if flag == "-rpath", flags.indices.contains(index + 1) {
                     let path = paths.physical(flags[index + 1])
                     addRunPath(path)
@@ -496,15 +508,13 @@ struct NativeCodeSnippet: Decodable {
                     let path = file.resolvingSymlinksInPath()
                     if flag == "-force_load", try loadReplacedArchive(path) { continue }
                     if linked.insert(path).inserted {
-                        arguments += ["-Xlinker", flag, "-Xlinker", file.path]
+                        arguments += [flag, file.path]
                         try locate(file)
                     }
                 }
             }
             for path in owner.searchPaths(in: owner.compileCommandLine) + owner.searchPaths(in: flags) {
-                let physical = paths.physical(path.url.path)
-                arguments += [path.argument, physical]
-                addRunPath(physical)
+                addSearchPath(path)
             }
             for library in inputs.libraries {
                 if let file = library.file {
@@ -513,18 +523,14 @@ struct NativeCodeSnippet: Decodable {
                     guard linked.insert(path).inserted else { continue }
                     try locate(file)
                 }
-                arguments += library.arguments
+                arguments += library.linkerArguments
             }
         }
-        for path in dependencies.searchPaths {
-            let physical = paths.physical(path.url.path)
-            arguments += [path.argument, physical]
-            addRunPath(physical)
-        }
-        for library in dependencies.libraries { arguments += library.arguments }
+        for path in dependencies.searchPaths { addSearchPath(path) }
+        for library in dependencies.libraries { arguments += library.linkerArguments }
         func link(_ file: URL) throws {
             guard linked.insert(file.resolvingSymlinksInPath()).inserted else { return }
-            arguments += ["-Xlinker", file.path]
+            arguments += [file.path]
             try locate(file)
         }
         for file in target.dependencies.compactMap(\.outputURL) + dependencies.files { try link(file) }
@@ -535,8 +541,13 @@ struct NativeCodeSnippet: Decodable {
             try link(file)
         }
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
-        arguments += ["-Xlinker", "-e", "-Xlinker", "_" + entry, "-o", executable.path]
-        if !staged.relocations.isEmpty { arguments += ["-Xlinker", "-headerpad_max_install_names"] }
-        return (arguments, staged)
+        arguments += ["-e", "_" + entry]
+        if !staged.relocations.isEmpty { arguments.append("-headerpad_max_install_names") }
+        // Swift expands its response files before starting Clang. Pass the file
+        // through both drivers so only ld expands the full list of inputs.
+        let response = driver.deletingLastPathComponent().appendingPathComponent("Link.rsp")
+        try writeArguments(arguments, to: response)
+        driverArguments += ["-Xclang-linker", "-Wl,@" + response.lastPathComponent, "-o", executable.path]
+        return (driverArguments, staged)
     }
 }

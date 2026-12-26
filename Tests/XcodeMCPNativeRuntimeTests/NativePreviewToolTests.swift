@@ -66,6 +66,7 @@ struct NativePreviewToolTests {
         try await compilePreviewLibrary(at: support, platform: .macOS, installName: "@rpath/libSupport.dylib")
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", support.path])
         if script {
+            link = ["swiftc", object.path, "-link-objc-runtime", "-o", product.path]
             try """
             #!/usr/bin/swift
             @MainActor func makeValue() -> Int { 2 }
@@ -122,6 +123,8 @@ struct NativePreviewToolTests {
             #include <string>
             extern "C" const char *marker(void);
             extern "C" int preview_fixture_value(void);
+            extern "C" void unavailable(void);
+            __attribute__((visibility("hidden"))) void unused() { unavailable(); }
             @interface SnippetRegistration : NSObject @end
             @implementation SnippetRegistration
             + (int)value { return std::stoi(marker()) + preview_fixture_value(); }
@@ -130,11 +133,12 @@ struct NativePreviewToolTests {
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", code.path, "-o", member.path])
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
             try "private import Dispatch\ntypealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
-            inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-sanitize=address", "/^source/Helper.swift"]
+            inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-disable-implicit-concurrency-module-import",
+                "-sanitize=address", "/^source/Helper.swift"]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
             -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
-            -alias _sourceValue _aliasedValue
+            -alias _sourceValue _aliasedValue -dead_strip
             """.write(to: flags, atomically: true, encoding: .utf8)
             try #""-Wl,@Link Flags.rsp""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
             link.append("@Outer.rsp")

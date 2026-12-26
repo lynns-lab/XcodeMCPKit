@@ -78,10 +78,11 @@ final class NativePreviewBuild {
 
             var framework: Bool { option.hasSuffix("framework") }
 
+            var linkerArguments: [String] { framework ? [option, name] : [option + name] }
+
             var arguments: [String] {
-                if option == "-framework" { return [option, name] }
-                if option == "-l" { return [option + name] }
-                return framework ? ["-Xlinker", option, "-Xlinker", name] : ["-Xlinker", option + name]
+                if option == "-framework" || option == "-l" { return linkerArguments }
+                return linkerArguments.flatMap { ["-Xlinker", $0] }
             }
         }
 
@@ -97,7 +98,8 @@ final class NativePreviewBuild {
         static func libraryOption(for argument: String) -> String? {
             // ld accepts both joined library names (-lFoo) and options beginning
             // with the same letters that take a separate file or select a linker.
-            guard !fileOptions.contains(argument), !["-lto_library", "-ld_classic", "-ld_new"].contains(argument) else { return nil }
+            guard !fileOptions.contains(argument),
+                  !["-lto_library", "-ld_classic", "-ld_new", "-link-objc-runtime"].contains(argument) else { return nil }
             return ["-l", "-weak-l", "-needed-l", "-reexport-l", "-upward-l", "-hidden-l", "-force-l",
                 "-assert-weak-l", "-delay-l", "-merge-l"].first { argument.hasPrefix($0) }
         }
