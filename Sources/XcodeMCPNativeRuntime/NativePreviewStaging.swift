@@ -369,25 +369,47 @@ enum NativePreviewStaging {
         return sanitizers.isEmpty ? [] : ["-sanitize=" + sanitizers.joined(separator: ",")]
     }
 
-    static func linkInputs(for targets: [NativePreviewBuild.Target]) throws
-        -> (inputs: [NativePreviewBuild.Target.LinkedInputs], merged: Set<URL>) {
-        let inputs = try targets.map { try $0.linkedInputs() }
-        let outputs = Set(targets.compactMap { $0.outputURL?.resolvingSymlinksInPath() })
+    struct StaticLinkInputs {
         var merged: Set<URL> = []
-        for (target, inputs) in zip(targets, inputs) {
-            guard let targetOutput = target.outputURL else { continue }
-            let mergesArchives = try NativePreviewBinary.isStaticArchive(at: targetOutput)
-            guard try mergesArchives || NativePreviewBinary.file(at: targetOutput)?.header.fileType == .object else { continue }
+        var searchPaths: [(argument: String, url: URL)] = []
+        var files: [URL] = []
+        var libraries: [(framework: Bool, name: String)] = []
+    }
+
+    // An archive or a relocatable object can carry autolink directives. Preserve
+    // its search paths and remaining libraries for the final executable or image.
+    static func staticLinkInputs(for targets: [NativePreviewBuild.Target],
+                                 linkedImages: [URL: LinkedPreviewImage] = [:]) throws -> StaticLinkInputs {
+        let outputs = Set(targets.compactMap { $0.outputURL?.resolvingSymlinksInPath() })
+        var result = StaticLinkInputs()
+        for target in targets {
+            guard let output = target.outputURL else { continue }
+            let archive = try NativePreviewBinary.isStaticArchive(at: output)
+            guard try archive || NativePreviewBinary.file(at: output)?.header.fileType == .object else { continue }
+            let inputs = try target.linkedInputs()
+            result.searchPaths += target.searchPaths(in: target.compileCommandLine) + target.searchPaths(in: target.linkCommandLine)
             for input in inputs.files {
                 let path = input.resolvingSymlinksInPath()
-                guard path != targetOutput.resolvingSymlinksInPath(), outputs.contains(path) else { continue }
-                // Relocatable links consume object inputs, but may leave archive members for the final link.
-                let fullyMerged = try mergesArchives ? NativePreviewBinary.isStaticLibrary(at: input)
-                    : NativePreviewBinary.file(at: input)?.header.fileType == .object
-                if fullyMerged { merged.insert(path) }
+                if outputs.contains(path) {
+                    guard path != output.resolvingSymlinksInPath() else { continue }
+                    // A relocatable link may leave archive members for the final link.
+                    let merged = try archive ? NativePreviewBinary.isStaticLibrary(at: input)
+                        : NativePreviewBinary.file(at: input)?.header.fileType == .object
+                    if merged { result.merged.insert(path) }
+                    continue
+                }
+                let file = linkedImages[path]?.url ?? input
+                var directory: ObjCBool = false
+                if unsafe FileManager.default.fileExists(atPath: file.path, isDirectory: &directory), !directory.boolValue,
+                   try file.pathExtension == "tbd" || NativePreviewBinary.isStaticArchive(at: file) || NativePreviewBinary.isDynamicLibrary(at: file) {
+                    result.files.append(input)
+                }
+            }
+            for library in inputs.libraries where library.file == nil {
+                result.libraries.append((library.framework, library.name))
             }
         }
-        return (inputs, merged)
+        return result
     }
 
     static func linkStaticProduct(_ source: NativePreviewBuild.Target, host: NativePreviewBuild.Target? = nil,
@@ -423,8 +445,8 @@ enum NativePreviewStaging {
             dependency.outputURL.flatMap { linkedImages[$0.resolvingSymlinksInPath()] } == nil
         }
         arguments += sanitizerArguments(for: targets)
-        let (inputs, merged) = try linkInputs(for: targets)
-        var linked = merged.union([output.resolvingSymlinksInPath()])
+        let inputs = try staticLinkInputs(for: targets, linkedImages: linkedImages)
+        var linked = inputs.merged.union([output.resolvingSymlinksInPath()])
         for dependency in source.dependencies {
             guard let output = dependency.outputURL else {
                 throw NativeRuntimeError.unsupportedContract("The preview dependency \(dependency.buildableName) has no linked product")
@@ -434,23 +456,13 @@ enum NativePreviewStaging {
             arguments += try NativePreviewBinary.file(at: input)?.header.fileType == .object
                 ? [input.path] : ["-Xlinker", input.path]
         }
-        for (target, inputs) in zip(targets, inputs) {
-            guard let output = target.outputURL, try NativePreviewBinary.isStaticLibrary(at: output) else { continue }
-            for path in target.searchPaths(in: target.compileCommandLine) + target.searchPaths(in: target.linkCommandLine) {
-                arguments += [path.argument, path.url.path]
-            }
-            for input in inputs.files where !linked.contains(input.resolvingSymlinksInPath()) {
-                let linkedInput = linkedImages[input.resolvingSymlinksInPath()]?.url ?? input
-                var directory: ObjCBool = false
-                if unsafe FileManager.default.fileExists(atPath: linkedInput.path, isDirectory: &directory), !directory.boolValue,
-                   try linkedInput.pathExtension == "tbd" || NativePreviewBinary.isStaticArchive(at: linkedInput) || NativePreviewBinary.isDynamicLibrary(at: linkedInput) {
-                    arguments += ["-Xlinker", linkedInput.path]
-                    linked.insert(input.resolvingSymlinksInPath())
-                }
-            }
-            for library in inputs.libraries where library.file == nil {
-                arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
-            }
+        for path in inputs.searchPaths { arguments += [path.argument, path.url.path] }
+        for file in inputs.files where linked.insert(file.resolvingSymlinksInPath()).inserted {
+            let input = linkedImages[file.resolvingSymlinksInPath()]?.url ?? file
+            arguments += ["-Xlinker", input.path]
+        }
+        for library in inputs.libraries {
+            arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
         }
         let command = ["/usr/bin/xcrun"] + arguments
         _ = try await process.xcrun(arguments)

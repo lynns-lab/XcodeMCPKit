@@ -69,10 +69,8 @@ final class NativePreviewBuild {
             return try linkedInputs().files.contains { $0.resolvingSymlinksInPath().path == productPath }
         }
 
-        typealias LinkedInputs = (files: [URL], searchPaths: [(framework: Bool, url: URL)],
-                                  libraries: [(framework: Bool, name: String, file: URL?)])
-
-        func linkedInputs(in rawCommand: [String]? = nil) throws -> LinkedInputs {
+        func linkedInputs(in rawCommand: [String]? = nil) throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)],
+                                      libraries: [(framework: Bool, name: String, file: URL?)]) {
             let command = linkArguments(in: rawCommand ?? linkCommandLine).map(\.value)
             var inputs = command.compactMap { url(for: $0) }
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }

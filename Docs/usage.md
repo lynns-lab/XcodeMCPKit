@@ -84,7 +84,8 @@ those headless resources.
 
 Pass `RunCodeSnippet` the `workspaceIdentifier`, the file's path in the project
 navigator as `sourceFilePath`, a `purpose`, and the Swift statements in
-`codeSnippet`. The snippet can read `fileprivate` declarations in that file.
+`codeSnippet`. The snippet can include imports and read `fileprivate`
+declarations in that file.
 Read `executionResults` for console output. On failure, check `isError` and
 the diagnostic in `error`. If the response includes `error.detailsPath`,
 open that file for the full compiler output.
@@ -93,6 +94,7 @@ The headless host builds the selected scheme for the active Mac or Simulator
 destination. It compiles a temporary copy of the source with the snippet and
 runs it in a separate process. Simulator runs use a temporary device owned by
 the workspace. The snippet runs on the main actor and can use `try` and `await`.
+Standard input is closed, so `readLine()` returns `nil`.
 The program's entry point does not run. If `main.swift` contains executable
 statements at the top level, move those statements into an entry point before
 running a snippet.

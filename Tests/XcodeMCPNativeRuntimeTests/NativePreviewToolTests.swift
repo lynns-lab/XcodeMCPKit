@@ -45,8 +45,15 @@ struct NativePreviewToolTests {
         var link = ["clang", object.path, "-o", product.path]
         var dependencies: [NativePreviewBuild.Target] = []
         let expression: String
+        let support = root.appendingPathComponent("Private/libSupport.dylib")
+        try await compilePreviewLibrary(at: support, platform: .macOS, installName: "@rpath/libSupport.dylib")
+        try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", support.path])
         if script {
-            try #"var addition = Int("2") ?? 0"#.write(to: main, atomically: true, encoding: .utf8)
+            try """
+            @MainActor func makeValue() -> Int { 2 }
+            let initial = makeValue()
+            var addition = initial
+            """.write(to: main, atomically: true, encoding: .utf8)
             try """
             @MainActor func indirect() -> Int { addition }
             func constant() -> Int { 2 }
@@ -63,15 +70,21 @@ struct NativePreviewToolTests {
             inputs = ["-swift-version", "6", "/^source/main.swift", "/^source/Helper.swift", "-cache-replay-prefix-map", "/^source",
                 root.path, "-vfsoverlay", mapping.path]
             let base = root.appendingPathComponent("Base.c")
-            try "int base(void) { return 1; }".write(to: base, atomically: true, encoding: .utf8)
-            for (name, options) in [("Base", ["-c", base.path]), ("Merged", ["-r", "-nostdlib", root.appendingPathComponent("Base.o").path])] {
+            try "extern int preview_fixture_value(void); int base(void) { return preview_fixture_value(); }"
+                .write(to: base, atomically: true, encoding: .utf8)
+            let autolink = ["-c", base.path, "-Xclang", "--linker-option=-lSupport"]
+            for (name, options) in [("Base", autolink), ("Merged", ["-r", "-nostdlib", root.appendingPathComponent("Base.o").path])] {
                 let command = ["clang", "-target", NativePreviewPlatform.macOS.triple] + options + ["-o", root.appendingPathComponent(name + ".o").path]
                 try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + command)
                 dependencies.append(.init(moduleName: name, buildableName: name, sdkRoot: "macosx", sdkVariant: nil,
                     architecture: "arm64", linkCommandLine: command, linkerWorkingDirectory: root.path,
-                    objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false))
+                    objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false,
+                    compileCommandLine: name == "Base" ? ["clang", "-L", support.deletingLastPathComponent().path] : []))
             }
         } else {
+            dependencies.append(.init(moduleName: nil, buildableName: "Support", sdkRoot: "macosx",
+                sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", "-dynamiclib", "-o", support.path],
+                linkerWorkingDirectory: root.path, objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false))
             let vendor = root.appendingPathComponent("Vendor")
             let library = vendor.appendingPathComponent("Marker.framework/Marker")
             try FileManager.default.createDirectory(at: library.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -86,9 +99,10 @@ struct NativePreviewToolTests {
             #import <Foundation/Foundation.h>
             #include <string>
             extern "C" const char *marker(void);
+            extern "C" int preview_fixture_value(void);
             @interface SnippetRegistration : NSObject @end
             @implementation SnippetRegistration
-            + (int)value { return std::stoi(marker()); }
+            + (int)value { return std::stoi(marker()) + preview_fixture_value(); }
             @end
             """.write(to: code, atomically: true, encoding: .utf8)
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", code.path, "-o", member.path])
@@ -106,13 +120,20 @@ struct NativePreviewToolTests {
                 "-serialize-diagnostics-path", diagnostics.path, "-o", object.path, "-vfsoverlay", overlay.path],
             enableAddressSanitizer: !script, dependencies: dependencies)
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
-            codeSnippet: "await _Concurrency.Task.yield()\nprint(#filePath, base + (\(expression)))", purpose: "Read a file-private value", timeout: nil)
+            codeSnippet: """
+            #if os(macOS)
+            import struct Foundation.URL; await _Concurrency.Task.yield()
+            #else
+            import UIKit
+            #endif
+            print(#filePath, base + (\(expression)), URL.self, "import NotAModule")
+            """, purpose: "Read a file-private value", timeout: nil)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let process = NativePreviewProcess(installation: installation, artifacts: directory)
             let program = try await snippet.build(source: source, target: target, platform: .macOS, directory: directory, process: process)
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
-        #expect(output == "\(primary) 42\n")
+        #expect(output == "\(primary) 42 URL import NotAModule\n")
         #expect(try String(contentsOf: source, encoding: .utf8) == original)
         for file in products {
             #expect(try String(contentsOf: file, encoding: .utf8) == "original")
