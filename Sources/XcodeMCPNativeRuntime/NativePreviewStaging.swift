@@ -17,7 +17,7 @@ enum NativePreviewStaging {
     }
 
     static func selectTarget(_ targets: [NativePreviewBuild.Target], source: URL, platform: NativePreviewPlatform,
-                             architecture: String = "arm64") throws -> Selection {
+                             architecture: String = "arm64", forSnippet: Bool = false) throws -> Selection {
         let sourcePath = source.resolvingSymlinksInPath().path
         guard targets.contains(where: { $0.sourceFiles.contains { $0.resolvingSymlinksInPath().path == sourcePath } }) else {
             throw NativeRuntimeError.invalidRequest("The active scheme did not build \(source.path)")
@@ -39,11 +39,25 @@ enum NativePreviewStaging {
             let sourceOutput = target.outputURL
             let frameworkName = sourceOutput?.pathComponents.last(where: { $0.hasSuffix(".framework") })
             let hosts = try platformTargets.filter { candidate in
-                guard let output = candidate.outputURL, let app = productBundle(containing: output) else { return false }
-                if candidate.objectFiles.contains(where: { objectPaths.contains($0.resolvingSymlinksInPath().path) }) {
-                    return true
+                guard let output = candidate.outputURL, output != sourceOutput else { return false }
+                let app = productBundle(containing: output)
+                if app == nil {
+                    // A static snippet also needs the final link supplied by a
+                    // command-line tool or library, even without an app bundle.
+                    guard forSnippet, FileManager.default.fileExists(atPath: output.path),
+                          let image = try NativePreviewBinary.file(at: output, architecture: architecture),
+                          [.execute, .dylib, .bundle].contains(image.header.fileType) else { return false }
                 }
+                if candidate.objectFiles.contains(where: { objectPaths.contains($0.resolvingSymlinksInPath().path) }) { return true }
                 guard let sourceOutput else { return false }
+                if forSnippet {
+                    let product = sourceOutput.resolvingSymlinksInPath()
+                    return try candidate.linkedInputs().files.contains {
+                        let input = $0.resolvingSymlinksInPath()
+                        return input == product || objectPaths.contains(input.path)
+                    }
+                }
+                guard let app else { return false }
                 if try (["a", "o", "dylib"].contains(sourceOutput.pathExtension)
                     || (frameworkName != nil && NativePreviewBinary.isStaticArchive(at: sourceOutput, architecture: architecture)))
                     && candidate.linksProduct(at: sourceOutput) { return true }

@@ -413,7 +413,7 @@ final class NativePreviewBuild {
             if try NativePreviewBinary.isStaticLibrary(at: output, architecture: target.architecture) {
                 target.dependencies = graph.linkDependencies
                 let selection = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform,
-                    architecture: target.architecture)
+                    architecture: target.architecture, forSnippet: true)
                 return .init(source: target, host: selection.host, dependencyTargets: dependencyTargets)
             }
         }

@@ -780,6 +780,22 @@ struct NativePreviewToolTests {
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
         #expect(snippetOutput == "22 dev.lynnswap.StaticHost\nloaded\ntrue\n")
+        let tool = root.appendingPathComponent("Consumer")
+        let toolCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple, appObject.path, packageObject.path,
+            forceLoad ? binary.path : core.path, "-Xlinker", "-all_load", support.path, "-lz", "-o", tool.path]
+        try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + toolCommand)
+        let consumer = NativePreviewBuild.Target(moduleName: "Consumer", buildableName: "Consumer", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: toolCommand, linkerWorkingDirectory: root.path,
+            objects: [(appObject, []), (packageObject, [])], debugDylibEnabled: false, isRunnable: true)
+        let commandLine = try NativePreviewStaging.selectTarget([snippetTarget, consumer], source: coreSource, platform: .macOS,
+            forSnippet: true)
+        #expect(commandLine.host.outputURL == tool)
+        let result = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+            let program = try await snippet.build(source: coreSource, selection: commandLine,
+                platform: .macOS, directory: directory, process: process)
+            return try await process.run(program.executable.path, [], directory: directory)
+        }
+        #expect(result.hasPrefix("22 "))
         let helper = root.appendingPathComponent("Helper")
         try FileManager.default.createDirectory(at: helper.appendingPathComponent("Frameworks"), withIntermediateDirectories: true)
         let loader = root.appendingPathComponent("Loader.m")

@@ -62,7 +62,7 @@ struct NativeCodeSnippet: Decodable {
         let executable = try stageResources(selection: selection, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
-        let archive = try await makeArchive(for: target, replacement: replacement, directory: directory, process: process)
+        let archive = try await makeArchive(for: selection, replacement: replacement, directory: directory, process: process)
         let link = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
             replacement: replacement, archive: archive, executable: executable, paths: paths)
         _ = try await process.run("/usr/bin/xcrun", link.arguments, directory: directory)
@@ -472,8 +472,9 @@ struct NativeCodeSnippet: Decodable {
     // Keep unreferenced members lazy unless the host explicitly loads them.
     // Swift autolink directives must find the same archive as explicit inputs.
     @MainActor
-    private func makeArchive(for target: NativePreviewBuild.Target, replacement: Replacement, directory: URL,
+    private func makeArchive(for selection: NativePreviewStaging.Selection, replacement: Replacement, directory: URL,
                              process: NativePreviewProcess) async throws -> Archive? {
+        let target = selection.source
         guard let output = target.outputURL,
               try NativePreviewBinary.isStaticArchive(at: output, architecture: target.architecture) else { return nil }
         let root = directory.appendingPathComponent("Archive", isDirectory: true)
@@ -482,15 +483,20 @@ struct NativeCodeSnippet: Decodable {
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         let file = parent.appendingPathComponent(output.lastPathComponent)
         let members = try NativePreviewStaging.mergedInputs(of: target, includeArchives: true)
+        // A consumer may link some or all objects directly. Including them
+        // in the archive again would define their symbols twice with -all_load.
+        let direct = selection.host.outputURL == output ? [] :
+            Set(try NativePreviewStaging.mergedInputs(of: selection.host, includeArchives: false))
         var inputs: [String] = []
-        var inserted = false
-        for member in members {
+        var inserted = !direct.isDisjoint(with: replacement.originals)
+        for member in members where !direct.contains(member) {
             if replacement.originals.contains(member) {
                 if !inserted { inputs.append(replacement.object.path) }
                 inserted = true
             } else { inputs.append(member.path) }
         }
         if !inserted { inputs.append(replacement.object.path) }
+        guard !inputs.isEmpty else { return nil }
         let list = directory.appendingPathComponent("ArchiveInputs.txt")
         try inputs.joined(separator: "\n").write(to: list, atomically: true, encoding: .utf8)
         _ = try await process.xcrun(["libtool", "-static", "-arch_only", target.architecture, "-filelist", list.path, "-o", file.path])
@@ -510,7 +516,7 @@ struct NativeCodeSnippet: Decodable {
         }
         var driverArguments = ["--sdk", platform.sdk, "swiftc", "-target", compiler[index + 1], "-sdk", paths.physical(compiler[sdk + 1]),
             "-parse-as-library", "-module-name", entry, driver.path, "-lc++"]
-        // A consuming app supplies the final link of a static target.
+        // A static target's consumer supplies its final link.
         let owners = selection.host.outputURL == target.outputURL ? [target] : [selection.host, target]
         driverArguments += NativePreviewStaging.sanitizerArguments(for: owners + target.dependencies)
         if compiler.contains("-profile-generate") { driverArguments.append("-profile-generate") }
