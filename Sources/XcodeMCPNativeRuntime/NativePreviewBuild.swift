@@ -240,16 +240,42 @@ final class NativePreviewBuild {
 
         private func linkArguments(in raw: [String]) throws -> [LinkArgument] {
             let command = try expandedCommand(raw, in: linkerDirectory)
+            let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver(command) == .swiftDriver
             var result: [LinkArgument] = []
+            var selectedArchitecture: String?
+            var skipClangOperand = false
             var index = 0
             while index < command.count {
                 var argument = command[index]
                 index += 1
-                // Swift can pass a Clang driver option or forward an ld option
-                // through Clang. Replay only the forwarding layer that remains.
-                if argument == "-Xclang-linker", index < command.count {
+                let forwardedToClang = argument == "-Xclang-linker" && index < command.count
+                if forwardedToClang {
                     argument = command[index]
                     index += 1
+                }
+                // Swift groups Clang options separately from its own arguments
+                // and those forwarded to ld. A selector applies to a single
+                // Clang argument, before expanding -Wl into linker arguments.
+                if forwardedToClang || !swift {
+                    if skipClangOperand { skipClangOperand = false; continue }
+                    if let selected = selectedArchitecture {
+                        selectedArchitecture = nil
+                        guard selected == architecture || selected == "host" else { continue }
+                    } else if argument.hasPrefix("-Xarch_") {
+                        selectedArchitecture = String(argument.dropFirst("-Xarch_".count))
+                        continue
+                    }
+                    // Even a link can change the original driver's diagnostics,
+                    // compilation database or subprocess statistics.
+                    let separateOutput = argument == "-MJ" || argument == "-serialize-diagnostics" || argument == "--serialize-diagnostics"
+                    if separateOutput || argument.hasPrefix("-MJ") || argument.hasPrefix("-fproc-stat-report=") {
+                        skipClangOperand = separateOutput
+                        continue
+                    }
+                }
+                // Swift can pass a Clang driver option or forward an ld option
+                // through Clang. Replay only the forwarding layer that remains.
+                if forwardedToClang {
                     if argument == "-Xlinker", index + 1 < command.count, command[index] == "-Xclang-linker" {
                         index += 1
                     } else if !argument.hasPrefix("-Wl,") {

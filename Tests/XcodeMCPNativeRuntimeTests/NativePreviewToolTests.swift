@@ -524,8 +524,8 @@ struct NativePreviewToolTests {
         let hosts = ["Unrelated", "Linked"].map { (name: String) in
             NativePreviewBuild.Target(moduleName: name, buildableName: "\(name).app", sdkRoot: "iphonesimulator",
                 sdkVariant: nil, architecture: "arm64",
-                linkCommandLine: ["-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path]
-                    + (name == "Linked" ? ["-filelist", "Host.LinkFileList"] : []),
+                linkCommandLine: ["clang", "-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path,
+                    name == "Linked" ? "-Xarch_arm64" : "-Xarch_x86_64", "-Wl,-filelist,Host.LinkFileList"],
                 linkerWorkingDirectory: root.path, objects: [(root.appendingPathComponent("OwnApp.o"), [])],
                 debugDylibEnabled: true, isRunnable: false)
         }
@@ -1345,7 +1345,8 @@ struct NativePreviewToolTests {
                 try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", library.path])
             }
             dependencyCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple,
-                "-Xlinker", "-r", "-Xclang-linker", "-nostdlib", "-L", root.path,
+                "-Xclang-linker", "-serialize-diagnostics", "-Xlinker", "-r", "-Xclang-linker", root.appendingPathComponent("Dependency.dia").path,
+                "-Xclang-linker", "-nostdlib", "-L", root.path,
                 "-Xlinker", "-force_load", "-Xlinker", registration.path]
             let object = root.appendingPathComponent("ReadSource.o")
             let compiler = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
@@ -1466,18 +1467,52 @@ struct NativePreviewToolTests {
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: dormantCommand, linkerWorkingDirectory: root.path,
                 objects: [], debugDylibEnabled: false, isRunnable: false)
             let wrapper = root.appendingPathComponent("Wrapper.a")
-            let wrapperCommand = ["libtool", "-static", dormant.path, linked.path, "-o", wrapper.path]
+            let wrapperCommand = ["libtool", "-static", baseSource.path, dormant.path, linked.path, "-o", wrapper.path]
             _ = try await process.xcrun(wrapperCommand)
             let wrapperTarget = NativePreviewBuild.Target(moduleName: "Wrapper", buildableName: "Wrapper.a", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: wrapperCommand, linkerWorkingDirectory: root.path,
-                objects: [], debugDylibEnabled: false, isRunnable: false)
+                objects: [(baseSource, [])], debugDylibEnabled: false, isRunnable: false)
             var merged = host
-            merged.linkCommandLine = command.map { $0 == linked.path ? wrapper.path : $0 } + ["-u", "_linked_value"]
+            merged.linkCommandLine = command.flatMap { $0 == linked.path ? [baseSource.path, wrapper.path] : [$0] } + ["-u", "_linked_value"]
             var partial = dependency
             partial.linkCommandLine += ["-Xlinker", linked.path]
             var partialHost = host
             partialHost.linkCommandLine.removeAll { $0 == linked.path }
-            let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, dependencyInfo, hostOutput]
+            let existing = root.appendingPathComponent("Existing.o")
+            let existingMap = root.appendingPathComponent("Existing.map")
+            let existingDiagnostics = root.appendingPathComponent("Existing.dia")
+            let existingDatabase = root.appendingPathComponent("Existing.json")
+            let statistics = root.appendingPathComponent("Statistics.txt")
+            let existingCommand = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-r", "-nostdlib",
+                "-Xarch_arm64", "-Wl,-u,_linked_value", "-Xarch_x86_64", "-all_load",
+                wrapper.path, "-Xlinker", "-map", "-Xlinker", existingMap.path, "-fproc-stat-report=" + statistics.path,
+                "-serialize-diagnostics", existingDiagnostics.path, "-Xarch_arm64", "-MJ" + existingDatabase.path,
+                "-o", existing.path]
+            _ = try await process.run(compiler, Array(existingCommand.dropFirst()))
+            try Data("prior diagnostics".utf8).write(to: existingDiagnostics)
+            try Data("prior database".utf8).write(to: existingDatabase)
+            let prelinked = NativePreviewBuild.Target(moduleName: "Existing", buildableName: "Existing.o", sdkRoot: "macosx",
+                sdkVariant: nil, architecture: "arm64", linkCommandLine: existingCommand, linkerWorkingDirectory: root.path,
+                objects: [], debugDylibEnabled: false, isRunnable: false)
+            var usingExisting = host
+            usingExisting.linkCommandLine = command.flatMap { $0 == linked.path ? [wrapper.path, existing.path] : [$0] }
+            var standalone = host
+            standalone.linkCommandLine = command.map { $0 == linked.path ? existing.path : $0 } + ["-L", vendor.path, "-fsanitize=address"]
+            var withoutList = wrapperTarget
+            withoutList.linkCommandLine = ["libtool", "-static", "-filelist", "Removed.LinkFileList", "-o", wrapper.path]
+            let transient = root.appendingPathComponent("Transient.o")
+            let retained = root.appendingPathComponent("Retained.o")
+            try FileManager.default.copyItem(at: baseSource, to: transient)
+            let retainedCommand = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-r", "-nostdlib",
+                transient.path, linked.path, "-o", retained.path]
+            _ = try await process.run(compiler, Array(retainedCommand.dropFirst()))
+            try FileManager.default.removeItem(at: transient)
+            var withoutIntermediate = prelinked
+            withoutIntermediate.linkCommandLine = retainedCommand
+            var usingRetained = host
+            usingRetained.linkCommandLine = command.map { $0 == linked.path ? retained.path : $0 }
+            let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, dependencyInfo, hostOutput, existing, existingMap,
+                                  existingDiagnostics, existingDatabase, statistics, retained]
             let originals = try protectedFiles.map { try Data(contentsOf: $0) }
             for (context, code, expected) in [
                 (selection, "import Extra\nprint(readSource(), additional_value(), linked_value())", "11 19 6"),
@@ -1492,6 +1527,12 @@ struct NativePreviewToolTests {
                 (NativePreviewStaging.Selection(source: partial, host: partialHost, dependencyTargets: [linkedTarget]),
                     "import Extra\nprint(readSource(), linked_value())", "11 6"),
                 (NativePreviewStaging.Selection(source: merged, host: merged, dependencyTargets: [linkedTarget, dormantTarget, wrapperTarget]),
+                    "print(readSource())", "11"),
+                (NativePreviewStaging.Selection(source: usingExisting, host: usingExisting,
+                    dependencyTargets: [prelinked, wrapperTarget, dormantTarget, linkedTarget]), "print(readSource())", "11"),
+                (NativePreviewStaging.Selection(source: standalone, host: standalone, dependencyTargets: [prelinked, withoutList]),
+                    "print(readSource())", "11"),
+                (NativePreviewStaging.Selection(source: usingRetained, host: usingRetained, dependencyTargets: [withoutIntermediate, linkedTarget]),
                     "print(readSource())", "11"),
                 (NativePreviewStaging.Selection(source: host, host: host), "print(readSource())", "11"),
             ] {

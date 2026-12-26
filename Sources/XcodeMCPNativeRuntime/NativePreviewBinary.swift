@@ -39,21 +39,31 @@ enum NativePreviewBinary {
         try header(at: url, architecture: architecture)?.bytes == Data("!<arch>\n".utf8)
     }
 
+    private static func archive(at url: URL, architecture: String) throws -> ArchiveFile? {
+        guard let header = try header(at: url, architecture: architecture), header.bytes == Data("!<arch>\n".utf8) else { return nil }
+        return try ArchiveFile(url: url, headerStartOffset: header.offset, size: header.size)
+    }
+
+    static func archiveMemberIndices(at url: URL, architecture: String) throws -> Set<Int> {
+        guard let archive = try archive(at: url, architecture: architecture) else { return [] }
+        return Set(archive.members.indices.map { $0 + 1 })
+    }
+
     // libtool flattens nested archives. ld reports one-based member indices
     // in the outer archive, and distinct input objects can have the same name.
     static func mergedMembers(in output: URL, loaded: Set<Int>, inputs: [URL], architecture: String) throws
         -> (objects: Set<URL>, archives: [URL: Set<Int>]) {
         func objects(in file: URL, including: (Int, String) -> Bool) throws -> [(index: Int, name: String, data: Data)] {
-            guard let header = try header(at: file, architecture: architecture), header.bytes == Data("!<arch>\n".utf8) else { return [] }
-            let archive = try ArchiveFile(url: file, headerStartOffset: header.offset, size: header.size)
+            guard let archive = try archive(at: file, architecture: architecture) else { return [] }
             let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
+            let offset = archive.headerStartOffset
             return try archive.members.enumerated().compactMap { index, member in
                 let name = member.name(in: archive)
                 guard including(index + 1, name) else { return nil }
                 guard let start = member.dataOffset(in: archive) else { throw ObjectArchiveKitError.invalidHeader }
                 let end = member.offset + ArchiveMemberHeader.layoutSize + member.header.size
-                guard start <= end, end <= bytes.count - header.offset else { throw ObjectArchiveKitError.invalidHeader }
-                return (index + 1, name, bytes[(header.offset + start)..<(header.offset + end)])
+                guard start <= end, end <= bytes.count - offset else { throw ObjectArchiveKitError.invalidHeader }
+                return (index + 1, name, bytes[(offset + start)..<(offset + end)])
             }
         }
         guard !inputs.isEmpty else { return ([], [:]) }
