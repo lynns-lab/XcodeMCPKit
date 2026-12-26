@@ -979,7 +979,19 @@ struct NativePreviewToolTests {
         #expect(appSymbols.contains("_static_preview_value") == forceLoad)
         #expect(!NativePreviewStaging.registryNames(in: appSymbols).isEmpty == forceLoad)
         try Data(contentsOf: packageObject).write(to: ltoOutput)
-        let protectedFiles = [binary, support, appImage, fileList, dependencyInfo, mergedArchive, ltoOutput, linkMap, marker]
+        let launcher = appImage.deletingLastPathComponent().appendingPathComponent("Host")
+        let preview = appImage.deletingLastPathComponent().appendingPathComponent("__preview.dylib")
+        let stub = root.appendingPathComponent("Launcher.c")
+        try Data("int main(void) { return 0; }".utf8).write(to: stub)
+        let universal = ["--sdk", "macosx", "clang", "-arch", "arm64", "-arch", "x86_64"]
+        try await previewBinaryOutput("/usr/bin/xcrun", universal + [stub.path, "-o", launcher.path])
+        try await previewBinaryOutput("/usr/bin/xcrun", universal + ["-dynamiclib", supportCode.path, "-o", preview.path])
+        // Cover a fully signed app and a build where only the linker signs arm64.
+        if forceLoad {
+            try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", preview.path])
+            try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", appURL.path])
+        }
+        let protectedFiles = [binary, support, appImage, launcher, preview, fileList, dependencyInfo, mergedArchive, ltoOutput, linkMap, marker]
         let originals = try protectedFiles.map { try Data(contentsOf: $0) }
         let app = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: appCommand,
@@ -1086,8 +1098,12 @@ struct NativePreviewToolTests {
         #expect(paths == ["Contents/Frameworks/XcodeMCPPreviewSource.dylib"])
         let symbols = try await previewBinaryOutput("/usr/bin/xcrun", ["nm", "-j", linked.url.path])
         #expect(!NativePreviewStaging.registryNames(in: symbols).isEmpty)
-        _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", staged.path])
+        try await NativePreviewStaging.signRenderer(in: staged, product: appURL, platform: .macOS,
+            signing: ["--force", "--sign", "-"], process: process)
         _ = try await process.run("/usr/bin/codesign", ["--verify", "--strict", "--deep", staged.path])
+        if forceLoad {
+            #expect(try Data(contentsOf: staged.appendingPathComponent("Contents/MacOS/__preview.dylib")) == Data(contentsOf: preview))
+        }
         let executable = staged.appendingPathComponent("Contents/MacOS/XcodeMCPPreviewRenderer")
         #expect(try await process.run(executable.path, [linked.url.path, forceLoad ? "1" : "0"])
             == "dev.lynnswap.StaticHost\nhost resource\n\(staged.resolvingSymlinksInPath().path)\n"

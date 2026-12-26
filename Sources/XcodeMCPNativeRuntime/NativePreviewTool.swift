@@ -701,7 +701,7 @@ final class NativePreviewTool {
         // UUID-less source identity relies on unchanged bytes; relocate copies only after resolving their library paths.
         try await NativePreviewStaging.relocateFrameworkDependencies(dependencies, in: products, process: process)
         let signing = try NativePreviewStaging.signingArguments(entitlements: entitlements.signed, in: app.deletingLastPathComponent())
-        try await writeRendererRequest(request, app: app, platform: platform, signing: signing, process: process)
+        try await writeRendererRequest(request, app: app, product: product, platform: platform, signing: signing, process: process)
         guard try await originalSignature.matchesCurrentFiles(digestCache: digestCache),
               try await productSignature.matchesCurrentFiles(digestCache: digestCache) else {
             throw NativeRuntimeError.invocation("Build products changed while preparing the preview; render again")
@@ -728,10 +728,10 @@ final class NativePreviewTool {
         return stage.containingApp
     }
 
-    private func writeRendererRequest(_ request: PreviewRendererRequest, app: URL, platform: NativePreviewPlatform,
+    private func writeRendererRequest(_ request: PreviewRendererRequest, app: URL, product: URL, platform: NativePreviewPlatform,
                                       signing: [String], process: NativePreviewProcess) async throws {
         try JSONEncoder().encode(request).write(to: platform.resourcesDirectory(in: app).appendingPathComponent("PreviewRequest.json"))
-        _ = try await process.run("/usr/bin/codesign", signing + [app.path])
+        try await NativePreviewStaging.signRenderer(in: app, product: product, platform: platform, signing: signing, process: process)
         try Task.checkCancellation()
     }
 
@@ -841,7 +841,8 @@ final class NativePreviewTool {
                 specification: specification,
                 metadata: metadata, variantOverrides: input.variantOverrides)
             if !stage.nativeWidgetPrepared {
-                try await writeRendererRequest(renderer.request, app: renderer.app, platform: platform, signing: ["--force", "--sign", "-"], process: process)
+                try await writeRendererRequest(renderer.request, app: renderer.app, product: renderer.product, platform: platform,
+                                               signing: ["--force", "--sign", "-"], process: process)
                 stage.nativeWidgetPrepared = true
             }
             stage.preparation = renderer
