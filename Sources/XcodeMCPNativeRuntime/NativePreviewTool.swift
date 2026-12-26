@@ -152,8 +152,15 @@ final class NativePreviewTool {
               NativePreviewPlatform.supportsDestination(platformIdentifier: destination.platformIdentifier, identifier: destination.identifier) else {
             throw NativePipelineRequired(reason: "To run a snippet in the headless host, select a Mac or a specific installed Simulator with XcodeSwitchRunDestination.")
         }
-        let target = try await builder.snippetTarget(workspace: workspace, destination: destination.value,
-            platform: platform, source: source)
+        let target: NativePreviewBuild.Target
+        do {
+            target = try await builder.snippetTarget(workspace: workspace, destination: destination.value,
+                platform: platform, source: source)
+        } catch NativeRuntimeError.unsupportedContract(let reason) {
+            throw NativePipelineRequired(reason: reason)
+        } catch is ABIResolutionError {
+            throw NativePipelineRequired(reason: "This Xcode installation could not provide the file's Swift build settings.")
+        }
         return try await Self.withStagedDirectory(in: context.artifactsDirectory) { directory in
             let process = NativePreviewProcess(installation: self.installation, artifacts: directory)
             let program = try await snippet.build(source: source, target: target, platform: platform, directory: directory, process: process)

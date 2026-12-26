@@ -63,7 +63,7 @@ struct NativeHostLiveTests {
             let path = try #require(error["detailsPath"]?.stringValue)
             #expect(try String(contentsOfFile: path, encoding: .utf8).contains("print(missingValue)"))
 
-            arguments["codeSnippet"] = "print(value + dependencyValue)"
+            arguments["codeSnippet"] = "print(readLine() ?? String(value + dependencyValue))"
             let snippet = try await client.callTool("RunCodeSnippet", arguments: arguments)
             #expect(!snippet.isError)
             #expect(snippet.structuredContent?["executionResults"] == .string("42\n"))

@@ -52,6 +52,8 @@ final class NativePreviewProcess {
         environment["DEVELOPER_DIR"] = installation.developerDirectory.path
         environment.merge(launchEnvironment, uniquingKeysWith: { _, new in new })
         process.environment = environment
+        // The host's stdin carries MCP requests, including cancellation.
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = errors
         let sendSignal = sendSignal

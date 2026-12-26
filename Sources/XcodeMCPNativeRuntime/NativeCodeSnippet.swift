@@ -185,40 +185,52 @@ struct NativeCodeSnippet: Decodable {
               let sdk = compiler.firstIndex(of: "-sdk"), compiler.indices.contains(sdk + 1) else {
             throw NativePipelineRequired(reason: "The Swift compilation command did not specify a target and SDK for the snippet.")
         }
-        var arguments = ["--sdk", platform.sdk, "swiftc", "-target", compiler[index + 1], "-sdk", paths.physical(compiler[sdk + 1])]
+        var arguments = ["--sdk", platform.sdk, "swiftc", "-target", compiler[index + 1], "-sdk", paths.physical(compiler[sdk + 1]), "-lc++"]
         arguments += NativePreviewStaging.sanitizerArguments(for: [target] + target.dependencies)
         if compiler.contains("-profile-generate") { arguments.append("-profile-generate") }
         arguments += objects.map(\.path)
         let inputs = try target.linkedInputs()
+        var linked = try NativePreviewStaging.linkInputs(for: target.dependencies).merged
+        linked.formUnion(target.objectFiles.map { $0.resolvingSymlinksInPath() })
+        if let product = target.outputURL { linked.insert(product.resolvingSymlinksInPath()) }
         var runPaths: Set<String> = ["/usr/lib/swift"]
-        for path in target.searchPaths(in: compiler) + target.searchPaths(in: target.linkCommandLine) {
-            let physical = paths.physical(path.url.path)
-            arguments += [path.argument, physical]
-            if runPaths.insert(physical).inserted {
-                arguments += ["-Xlinker", "-rpath", "-Xlinker", physical]
-            }
+        func addRunPath(_ path: String) {
+            if runPaths.insert(path).inserted { arguments += ["-Xlinker", "-rpath", "-Xlinker", path] }
         }
-        var linked = Set(target.objectFiles)
         let flags = target.linkArguments(in: target.linkCommandLine).map(\.value)
         for (index, flag) in flags.enumerated() {
             if ["-ObjC", "-all_load", "-noall_load"].contains(flag) {
                 arguments += ["-Xlinker", flag]
-            } else if flag == "-force_load", flags.indices.contains(index + 1),
-                      let file = target.url(for: flags[index + 1]), linked.insert(file).inserted {
+            } else if flag == "-rpath", flags.indices.contains(index + 1) {
+                let path = paths.physical(flags[index + 1])
+                addRunPath(path)
+                if let output = target.outputURL, path.hasPrefix("@loader_path/") || path.hasPrefix("@executable_path/") {
+                    let relative = path.drop(while: { $0 != "/" }).dropFirst()
+                    addRunPath(output.deletingLastPathComponent().appendingPathComponent(String(relative)).standardizedFileURL.path)
+                }
+            } else if ["-force_load", "-weak_library"].contains(flag), flags.indices.contains(index + 1),
+                      let file = target.url(for: flags[index + 1]), linked.insert(file.resolvingSymlinksInPath()).inserted {
                 arguments += ["-Xlinker", flag, "-Xlinker", file.path]
             }
         }
+        for path in target.searchPaths(in: compiler) + target.searchPaths(in: flags) {
+            let physical = paths.physical(path.url.path)
+            arguments += [path.argument, physical]
+            addRunPath(physical)
+        }
         for library in inputs.libraries {
-            if let file = library.file, !linked.insert(file).inserted { continue }
+            if let file = library.file, !linked.insert(file.resolvingSymlinksInPath()).inserted { continue }
             arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
         }
         for dependency in target.dependencies {
-            guard let file = dependency.outputURL, linked.insert(file).inserted else { continue }
+            guard let file = dependency.outputURL, linked.insert(file.resolvingSymlinksInPath()).inserted else { continue }
             arguments += ["-Xlinker", file.path]
         }
-        for file in inputs.files where file != target.outputURL && ["o", "a", "dylib"].contains(file.pathExtension)
-            && FileManager.default.fileExists(atPath: file.path) && linked.insert(file).inserted {
-            arguments.append(file.path)
+        for file in inputs.files {
+            guard ["o", "a", "dylib", "tbd"].contains(file.pathExtension)
+                || NativePreviewStaging.frameworkBundle(containing: file)?.deletingPathExtension().lastPathComponent == file.lastPathComponent,
+                FileManager.default.fileExists(atPath: file.path), linked.insert(file.resolvingSymlinksInPath()).inserted else { continue }
+            arguments += ["-Xlinker", file.path]
         }
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
         arguments += ["-Xlinker", "-e", "-Xlinker", "_" + entry, "-o", executable.path]

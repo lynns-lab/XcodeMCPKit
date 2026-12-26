@@ -69,8 +69,10 @@ final class NativePreviewBuild {
             return try linkedInputs().files.contains { $0.resolvingSymlinksInPath().path == productPath }
         }
 
-        func linkedInputs(in rawCommand: [String]? = nil) throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)],
-                                      libraries: [(framework: Bool, name: String, file: URL?)]) {
+        typealias LinkedInputs = (files: [URL], searchPaths: [(framework: Bool, url: URL)],
+                                  libraries: [(framework: Bool, name: String, file: URL?)])
+
+        func linkedInputs(in rawCommand: [String]? = nil) throws -> LinkedInputs {
             let command = linkArguments(in: rawCommand ?? linkCommandLine).map(\.value)
             var inputs = command.compactMap { url(for: $0) }
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
@@ -249,14 +251,8 @@ final class NativePreviewBuild {
             throw NativePipelineRequired(reason: "Select a scheme that builds the file in a single target for this destination.")
         }
         var target = record.target
-        do {
-            target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: build.operation,
-                workspace: workspace, source: source, image: image)
-        } catch NativeRuntimeError.unsupportedContract(let reason) {
-            throw NativePipelineRequired(reason: reason)
-        } catch is ABIResolutionError {
-            throw NativePipelineRequired(reason: "This Xcode installation could not provide the file's Swift compilation settings.")
-        }
+        target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: build.operation,
+            workspace: workspace, source: source, image: image)
         if let output = target.outputURL, try NativePreviewBinary.isStaticLibrary(at: output) {
             let graph = try await dependencies(for: record, records: records, buildables: build.buildables, image: image,
                 priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination)

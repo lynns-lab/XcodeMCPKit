@@ -369,6 +369,27 @@ enum NativePreviewStaging {
         return sanitizers.isEmpty ? [] : ["-sanitize=" + sanitizers.joined(separator: ",")]
     }
 
+    static func linkInputs(for targets: [NativePreviewBuild.Target]) throws
+        -> (inputs: [NativePreviewBuild.Target.LinkedInputs], merged: Set<URL>) {
+        let inputs = try targets.map { try $0.linkedInputs() }
+        let outputs = Set(targets.compactMap { $0.outputURL?.resolvingSymlinksInPath() })
+        var merged: Set<URL> = []
+        for (target, inputs) in zip(targets, inputs) {
+            guard let targetOutput = target.outputURL else { continue }
+            let mergesArchives = try NativePreviewBinary.isStaticArchive(at: targetOutput)
+            guard try mergesArchives || NativePreviewBinary.file(at: targetOutput)?.header.fileType == .object else { continue }
+            for input in inputs.files {
+                let path = input.resolvingSymlinksInPath()
+                guard path != targetOutput.resolvingSymlinksInPath(), outputs.contains(path) else { continue }
+                // Relocatable links consume object inputs, but may leave archive members for the final link.
+                let fullyMerged = try mergesArchives ? NativePreviewBinary.isStaticLibrary(at: input)
+                    : NativePreviewBinary.file(at: input)?.header.fileType == .object
+                if fullyMerged { merged.insert(path) }
+            }
+        }
+        return (inputs, merged)
+    }
+
     static func linkStaticProduct(_ source: NativePreviewBuild.Target, host: NativePreviewBuild.Target? = nil,
                                     in app: URL, products: URL, to image: URL? = nil,
                                     linkedImages: [URL: LinkedPreviewImage] = [:], platform: NativePreviewPlatform,
@@ -402,22 +423,7 @@ enum NativePreviewStaging {
             dependency.outputURL.flatMap { linkedImages[$0.resolvingSymlinksInPath()] } == nil
         }
         arguments += sanitizerArguments(for: targets)
-        let inputs = try targets.map { try $0.linkedInputs() }
-        let outputs = Set(targets.compactMap { $0.outputURL?.resolvingSymlinksInPath() })
-        var merged: Set<URL> = []
-        for (target, inputs) in zip(targets, inputs) {
-            guard let targetOutput = target.outputURL else { continue }
-            let mergesArchives = try NativePreviewBinary.isStaticArchive(at: targetOutput)
-            guard try mergesArchives || NativePreviewBinary.file(at: targetOutput)?.header.fileType == .object else { continue }
-            for input in inputs.files {
-                let path = input.resolvingSymlinksInPath()
-                guard path != targetOutput.resolvingSymlinksInPath(), outputs.contains(path) else { continue }
-                // Relocatable links consume object inputs, but may leave archive members for the final link.
-                let fullyMerged = try mergesArchives ? NativePreviewBinary.isStaticLibrary(at: input)
-                    : NativePreviewBinary.file(at: input)?.header.fileType == .object
-                if fullyMerged { merged.insert(path) }
-            }
-        }
+        let (inputs, merged) = try linkInputs(for: targets)
         var linked = merged.union([output.resolvingSymlinksInPath()])
         for dependency in source.dependencies {
             guard let output = dependency.outputURL else {
