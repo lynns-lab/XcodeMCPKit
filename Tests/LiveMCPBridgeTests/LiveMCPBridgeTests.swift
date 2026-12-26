@@ -63,6 +63,10 @@ struct NativeHostLiveTests {
             let schemes = try await client.callTool("XcodeListSchemes", arguments: ["workspaceIdentifier": .string(manifest.path)])
             #expect(!schemes.isError)
             #expect(schemes.structuredContent?["activeSchemeName"] == .string("PackageWorkspaceProbe"))
+            let selection = try await client.callTool("XcodeSwitchRunDestination", arguments: [
+                "workspaceIdentifier": .string(manifest.path), "displayTitle": "My Mac",
+            ])
+            try #require(!selection.isError)
             var arguments: [String: MCPJSONValue] = [
                 "workspaceIdentifier": .string(manifest.path),
                 "sourceFilePath": "PackageWorkspaceProbe/Sources/PackageWorkspaceProbe/Probe.swift",

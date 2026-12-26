@@ -79,7 +79,8 @@ struct NativePreviewBuildInputs {
         default:
             if ["-MJ", "-MF", "-MT", "-MQ", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
                 "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-",
-                "-fdiagnostics-add-output=", "-fthin-link-bitcode=", "-fmodule-output="].contains(where: option.hasPrefix) {
+                "-fdiagnostics-add-output=", "-fthin-link-bitcode=", "-fmodule-output=",
+                "-coverage-notes-file=", "-coverage-data-file="].contains(where: option.hasPrefix) {
                 return 0
             }
             return nil
@@ -618,7 +619,7 @@ struct NativePreviewBuildInputs {
         return (result, outputTargets)
     }
 
-    private static func dependencyInfoInputs(_ data: Data, relativeTo directory: URL?) throws -> Inputs {
+    static func dependencyInfoInputs(_ data: Data, relativeTo directory: URL?) throws -> Inputs {
         let bytes = Array(data)
         var index = 0
         var versionSeen = false

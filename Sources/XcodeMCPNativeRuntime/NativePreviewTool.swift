@@ -287,8 +287,8 @@ final class NativePreviewTool {
             try Task.checkCancellation()
             if let reason, case .object(let envelope)? = JSONValue(any: try JSONSerialization.jsonObject(with: data)),
                envelope["type"] == .string("completed"), case .object(var output)? = envelope["data"],
-               case .object(var error)? = output["error"], error["summary"] == .string("") {
-                error["summary"] = .string(reason)
+               case .object(var error)? = output["error"], case .string(let summary)? = error["summary"] {
+                error["summary"] = .string(summary.isEmpty ? reason : reason + "\n" + summary)
                 output["error"] = .object(error)
                 continuation.yield(try event("error", .object(output)))
             } else {
@@ -677,6 +677,7 @@ final class NativePreviewTool {
                 programRootNames = try NativePreviewBinary.previewSymbols(in: programLibraries).programRootNames
             }
         }
+        let environment = NativePreviewStaging.executionEnvironment(target.rendererEnvironment, in: directory)
         var request = PreviewRendererRequest(libraryNames: libraryPaths, registryNames: names,
             fileName: source.lastPathComponent, moduleName: selection.source.moduleName, lineNumber: location.line, columnNumber: location.column,
             definitionIndex: input.index, localization: input.localization, widgetFamily: input.widgetFamily,
@@ -687,7 +688,7 @@ final class NativePreviewTool {
             activityViewStyle: input.activityViewStyle, activityViewContext: input.activityViewContext,
             activityToggleState: input.activityToggleState,
             appName: try NativePreviewStaging.appName(product: product, containingApp: containingApp, localization: input.localization),
-            nativeEnvironment: target.rendererEnvironment.isEmpty ? nil : target.rendererEnvironment,
+            nativeEnvironment: environment,
             metadataOnly: metadataOnly, isLegacyComplication: isLegacyComplication)
         if !selection.source.resourceURLs.isEmpty {
             request.packageResourceDirectory = "../" + products.pathComponents
@@ -707,7 +708,7 @@ final class NativePreviewTool {
             throw NativeRuntimeError.invocation("Build products changed while preparing the preview; render again")
         }
         return RendererPreparation(request: request, app: app, product: product, containingApp: containingApp,
-            environment: target.rendererEnvironment, selection: selection, staticProduct: staticProduct,
+            environment: environment, selection: selection, staticProduct: staticProduct,
             additionalProducts: copiedProducts, productSignature: productSignature)
     }
 

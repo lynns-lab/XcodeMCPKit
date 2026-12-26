@@ -174,7 +174,9 @@ final class NativePreviewBuild {
             return try linkedInputs().files.contains { $0.resolvingSymlinksInPath().path == productPath }
         }
 
-        static let linkOutputOptions: Set<String> = ["-o", "-install_name", "-dependency_info", "-object_path_lto", "-map"]
+        static let linkOutputOptions: Set<String> = [
+            "-o", "-install_name", "-dependency_info", "-object_path_lto", "-map", "-trace_symbol_layout_file",
+        ]
         static let driverOptions: Set<String> = [
             "-target", "-target-variant", "-arch", "-isysroot", "--sysroot", "-sdk", "-module-name", "-resource-dir",
             "-I", "-isystem", "-iquote", "-include",
@@ -193,7 +195,7 @@ final class NativePreviewBuild {
             return switch option {
             case "-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
                  "-u", "-U", "-undefined", "-mllvm", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
-                 "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant": 1
+                 "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant", "-add_ast_path": 1
             case "-alias": 2
             case "-sectcreate", "-sectalign": 3
             default: 0
@@ -469,7 +471,8 @@ final class NativePreviewBuild {
                 case "-l": libraries += [.init(argument, .driver), .init(try operand(for: argument), .driver)]
                 case "-o": swift += [.init(argument, .driver), .init(try operand(for: argument), .driver)]
                 default:
-                    if argument == "-link-objc-runtime" || argument == "-no-link-objc-runtime" || argument.hasPrefix("-sanitize=") {
+                    if argument == "-link-objc-runtime" || argument == "-no-link-objc-runtime"
+                        || argument == "-profile-generate" || argument.hasPrefix("-sanitize=") {
                         runtime.append(.init(argument, .driver))
                     } else if swiftLinkOptions.isLibrary(argument) {
                         libraries.append(.init(argument, .driver))

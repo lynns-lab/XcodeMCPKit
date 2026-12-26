@@ -66,7 +66,9 @@ struct NativePreviewToolTests {
         var objects: [(file: URL, sources: Set<URL>)] = [(object, [source])]
         if script { objects.append((root.appendingPathComponent("main.o"), [main])) }
         let thinLink = root.appendingPathComponent("Thin Link.bc")
-        let products = objects.map(\.file) + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product, thinLink]
+        let notes = root.appendingPathComponent("Generated.gcno")
+        let counts = root.appendingPathComponent("Registration.gcda")
+        let products = objects.map(\.file) + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product, thinLink, notes]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -190,7 +192,8 @@ struct NativePreviewToolTests {
             + (int)value { return std::stoi(marker()) + preview_fixture_value(); }
             @end
             """.write(to: code, atomically: true, encoding: .utf8)
-            try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", code.path, "-o", member.path])
+            try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-fprofile-arcs", "-Xclang", "-coverage-data-file=" + counts.path,
+                "-c", code.path, "-o", member.path])
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
             for (name, value) in [("First", 0), ("Second", 10)] {
                 let library = vendor.appendingPathComponent("lib\(name).a")
@@ -215,6 +218,7 @@ struct NativePreviewToolTests {
             link += ["-iframework", vendor.path, "-DLINK_SETTING=7", "-MMD", "-MF", dependenciesFile.path,
                      "-MJ", references.path, "--serialize-diagnostics", diagnostics.path, "-ftime-trace=" + optimizationRecord.path,
                      "-Xclang", "-header-include-file", "-Xclang", strings.path,
+                     "-fprofile-arcs", "-ftest-coverage", "-Xclang", "-coverage-notes-file=" + notes.path,
                      "-fno-integrated-as", generated.path, "-lstdc++", "@Outer.rsp"]
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue() + linkedValue() - 7)"#
         }
@@ -263,6 +267,7 @@ struct NativePreviewToolTests {
         #expect(output == "\(primary) 42 URL import NotAModule dev.lynnswap.App\n")
         #expect(try String(contentsOf: source, encoding: .utf8) == original)
         #expect(try Data(contentsOf: overlay) == overlayData)
+        #expect(!FileManager.default.fileExists(atPath: counts.path))
         for file in products {
             #expect(try Data(contentsOf: file) == Data("original".utf8), "\(file.lastPathComponent)")
         }
@@ -1037,6 +1042,7 @@ struct NativePreviewToolTests {
         let dependencyInfo = root.appendingPathComponent("Host_dependency_info.dat")
         let ltoOutput = root.appendingPathComponent("Host_lto.o")
         let linkMap = root.appendingPathComponent("Host.map")
+        let layout = root.appendingPathComponent("Host Layout.txt")
         try FileManager.default.copyItem(at: mergedArchive, to: root.appendingPathComponent("libSupport.a"))
         var appCommand = [compiler, "-D", "DEBUG", "-U", "RELEASE", "-Xlinker", linkMap.path,
             "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk, "-dynamiclib", "-fobjc-link-runtime",
@@ -1047,6 +1053,8 @@ struct NativePreviewToolTests {
             "-lRuntimeOnly", "-Wl,-force-lRuntimeOnly", "-Xlinker", "-alias", "-Xlinker", "_main",
             "-Xlinker", "___debug_main_executable_dylib_entry_point", "-install_name", "@rpath/Host.debug.dylib",
             "-Xlinker", "-dependency_info", "-Xlinker", dependencyInfo.path, "-Xlinker", "-object_path_lto", "-Xlinker", ltoOutput.path,
+            "-Xlinker", "-trace_symbol_layout_file", "-Xlinker", layout.path,
+            "-Xlinker", "-headerpad", "-Xlinker", "0x2000",
             "-Xlinker", "-no_adhoc_codesign", "-o", appImage.path]
         if forceLoad {
             let response = root.appendingPathComponent("Host arguments.rsp")
@@ -1075,7 +1083,7 @@ struct NativePreviewToolTests {
         #expect(appSymbols.contains("_static_preview_value") == forceLoad)
         #expect(!NativePreviewStaging.registryNames(in: appSymbols).isEmpty == forceLoad)
         try Data(contentsOf: packageObject).write(to: ltoOutput)
-        let protectedFiles = [binary, support, appImage, fileList, dependencyInfo, mergedArchive, ltoOutput, linkMap, marker]
+        let protectedFiles = [binary, support, appImage, fileList, dependencyInfo, mergedArchive, ltoOutput, linkMap, layout, marker]
         let originals = try protectedFiles.map { try Data(contentsOf: $0) }
         let app = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: appCommand,
@@ -1944,6 +1952,23 @@ struct NativePreviewToolTests {
                 }
                 #expect(output == "registered\n\(expected)\n")
             }
+            // A constructor can disappear without causing an undefined symbol.
+            let registrationObject = registration.appendingPathExtension("o")
+            var stripped = host
+            stripped.linkCommandLine = command.map { $0 == hostOutput.path ? root.appendingPathComponent("Stripped.dylib").path : $0 }
+            stripped.linkCommandLine += [registrationObject.path, "-Xlinker", "-dependency_info", "-Xlinker",
+                root.appendingPathComponent("Stripped.dat").path]
+            _ = try await process.run(compiler, Array(stripped.linkCommandLine.dropFirst()))
+            try FileManager.default.removeItem(at: registrationObject)
+            let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: swift.lastPathComponent,
+                codeSnippet: "print(readSource())", purpose: "Retain registration", timeout: nil)
+            let failure = await #expect(throws: NativePipelineRequired.self) {
+                try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+                    _ = try await snippet.build(source: swift, selection: .init(source: stripped, host: stripped),
+                        platform: .macOS, directory: directory, process: process)
+                }
+            }
+            #expect(failure?.reason?.contains(registrationObject.lastPathComponent) == true)
             for (file, original) in zip(protectedFiles, originals) { #expect(try Data(contentsOf: file) == original, "\(file.path)") }
             selectedSource = selection.source
             selectedHost = selection.host

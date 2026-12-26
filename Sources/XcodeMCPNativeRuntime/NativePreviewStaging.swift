@@ -4,6 +4,16 @@ import Foundation
 /// Stages preview products into renderer applications: target selection, framework dependencies, static linking, and bundle assembly.
 @MainActor
 enum NativePreviewStaging {
+    static func executionEnvironment(_ environment: [String: String], in directory: URL) -> [String: String] {
+        // Instrumented objects can contain absolute paths to the project's
+        // counters. gcov uses a separate runtime from LLVM's raw profiles.
+        var environment = environment
+        environment["LLVM_PROFILE_FILE"] = "/dev/null"
+        environment["GCOV_PREFIX"] = directory.appendingPathComponent("Coverage", isDirectory: true).path
+        environment["GCOV_PREFIX_STRIP"] = "0"
+        return environment
+    }
+
     static func removeStagedApp(_ app: URL) throws {
         try FileManager.default.removeItem(at: app)
         let products = app.deletingLastPathComponent().appendingPathComponent("Products", isDirectory: true)

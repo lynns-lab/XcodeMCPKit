@@ -104,7 +104,7 @@ struct NativeCodeSnippet: Decodable {
         }
         try Task.checkCancellation()
 
-        var environment = ["LLVM_PROFILE_FILE": "/dev/null", "XCODE_RUNNING_FOR_PREVIEWS": "1"]
+        var environment = NativePreviewStaging.executionEnvironment(["XCODE_RUNNING_FOR_PREVIEWS": "1"], in: directory)
         if !target.resourceURLs.isEmpty { environment["PACKAGE_RESOURCE_BUNDLE_PATH"] = directory.path }
         return Program(executable: executable, environment: environment)
     }
@@ -1005,6 +1005,20 @@ struct NativeCodeSnippet: Decodable {
         return objects
     }
 
+    // A C object can require a profiling or sanitizer runtime even if
+    // instrumentation is disabled for the selected Swift file.
+    private func isClangRuntimeOption(_ flag: String) -> Bool {
+        guard flag.hasPrefix("-") else { return false }
+        switch flag.prefix(while: { $0 != "=" }) {
+        case "-fsanitize", "-fno-sanitize", "-fsanitize-link-runtime", "-fno-sanitize-link-runtime",
+             "-fsanitize-minimal-runtime", "-fno-sanitize-minimal-runtime", "-shared-libsan", "-static-libsan",
+             "-coverage", "--coverage", "-fprofile-arcs", "-fno-profile-arcs", "-fprofile-instr-generate",
+             "-fno-profile-instr-generate", "-fprofile-generate", "-fno-profile-generate", "-fcs-profile-generate":
+            return true
+        default: return false
+        }
+    }
+
     @MainActor
     private func linkExecutable(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
                                 entry: String, driver: URL, replacement: Replacement, executable: URL,
@@ -1084,11 +1098,10 @@ struct NativeCodeSnippet: Decodable {
                 // OTHER_LDFLAGS can select a runtime independently of the
                 // scheme. Preserve driver options in order, including opt-outs.
                 let destination = inputs.arguments[index].destination
-                if destination == .driver || destination == .clang,
-                   flag.hasPrefix("-fsanitize=") || flag.hasPrefix("-fno-sanitize=")
-                    || ["-fsanitize-link-runtime", "-fno-sanitize-link-runtime", "-fsanitize-minimal-runtime",
-                        "-fno-sanitize-minimal-runtime", "-shared-libsan", "-static-libsan"].contains(flag) {
+                if destination == .driver || destination == .clang, isClangRuntimeOption(flag) {
                     driverArguments += ["-Xclang-linker", flag]
+                } else if destination == .driver, flag == "-profile-generate", !compiler.contains(flag) {
+                    driverArguments += ["-Xclang-linker", "-fprofile-instr-generate"]
                 } else if destination == .driver, flag.hasPrefix("-sanitize=") {
                     driverArguments += ["-Xclang-linker", "-f" + flag.dropFirst()]
                 } else if ["-ObjC", "-all_load", "-noall_load", "-dead_strip", "-dead_strip_dylibs",
@@ -1135,6 +1148,13 @@ struct NativeCodeSnippet: Decodable {
             }
             let compiled = try await compileLinkSources(of: owner, inputs: inputs, substituting: substitutions,
                 in: driver.deletingLastPathComponent(), sdk: platform.sdk, process: process)
+            // An unrecognized ld option can have a non-file operand (a size
+            // or section name). Consult the completed link only when needed.
+            lazy var recordedInputs: Set<URL>? = {
+                guard let index = flags.lastIndex(of: "-dependency_info"), flags.indices.contains(index + 1),
+                      let url = owner.url(for: flags[index + 1]), let data = try? Data(contentsOf: url) else { return nil }
+                return try? NativePreviewBuildInputs.dependencyInfoInputs(data, relativeTo: owner.linkerDirectory).files
+            }()
             let previouslyLinked = linked
             for item in inputs.items {
                 let path = item.file?.resolvingSymlinksInPath()
@@ -1161,10 +1181,15 @@ struct NativeCodeSnippet: Decodable {
                     if let option { arguments.append(option) }
                     else {
                         var directory: ObjCBool = false
-                        guard unsafe FileManager.default.fileExists(atPath: file.path, isDirectory: &directory), !directory.boolValue,
-                              try ["o", "a", "dylib", "tbd", "bc"].contains(file.pathExtension)
-                                || NativePreviewBinary.isStaticLibrary(at: file, architecture: target.architecture)
-                                || NativePreviewBinary.isDynamicLibrary(at: file, architecture: target.architecture) else { continue }
+                        // An object containing only initializers can disappear
+                        // without causing a link error, even with no .o suffix.
+                        guard unsafe FileManager.default.fileExists(atPath: file.path, isDirectory: &directory) else {
+                            if let recordedInputs, !recordedInputs.contains(file.standardizedFileURL) { continue }
+                            throw NativePipelineRequired(reason: "The build did not retain the link input \(file.path) for \(owner.buildableName).")
+                        }
+                        guard !directory.boolValue, try ["o", "a", "dylib", "tbd", "bc"].contains(file.pathExtension)
+                            || NativePreviewBinary.isStaticLibrary(at: file, architecture: target.architecture)
+                            || NativePreviewBinary.isDynamicLibrary(at: file, architecture: target.architecture) else { continue }
                     }
                     arguments.append(file.path)
                 case .library(let library):
