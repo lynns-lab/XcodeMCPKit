@@ -204,6 +204,11 @@ struct NativeCodeSnippet: Decodable {
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
                          paths: CompilerPaths, process: NativePreviewProcess) async throws -> [URL] {
         var command = target.compileCommandLine
+        func fileList(_ operand: String) throws -> [String] {
+            let physical = paths.physical(operand)
+            let url = target.url(for: physical) ?? URL(filePath: physical)
+            return try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
+        }
         // Preview commands can also write dependency files and other outputs for
         // the original build. Only the selected source's object is needed here.
         let auxiliaryOutputs: Set<String> = [
@@ -214,7 +219,16 @@ struct NativeCodeSnippet: Decodable {
         ]
         for index in command.indices.reversed() {
             let option = command[index]
-            if command.indices.contains(index + 1),
+            if option == "-primary-filelist", command.indices.contains(index + 1) {
+                let primaries = try fileList(command[index + 1])
+                if primaries.count == 1, let input = primaries.first {
+                    command[index] = "-primary-file"
+                    command[index + 1] = input
+                }
+            } else if option == "-output-filelist" {
+                // The single output is replaced below. Never write into Xcode's file list.
+                command[index] = "-o"
+            } else if command.indices.contains(index + 1),
                auxiliaryOutputs.contains(option) || (option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir"))) {
                 command.removeSubrange(index...index + 1)
             } else if option == "-emit-localized-strings" || option == "-save-optimization-record"
@@ -228,7 +242,7 @@ struct NativeCodeSnippet: Decodable {
                 command.removeSubrange(index...index + 1)
             }
         }
-        guard !command.contains("-primary-filelist"), !command.contains("-output-filelist"),
+        guard !command.contains("-primary-filelist"),
               let primary = command.firstIndex(of: "-primary-file"), primary == command.lastIndex(of: "-primary-file"),
               command.indices.contains(primary + 1),
               let file = target.url(for: paths.physical(command[primary + 1])),
@@ -259,9 +273,21 @@ struct NativeCodeSnippet: Decodable {
         let original = try String(contentsOf: source, encoding: .utf8)
         let generated = try await sourceText(original: original, entry: entry, compiler: command,
             directory: directory, process: process)
-        if script != nil { command.remove(at: primary) }
+        let main: String?
+        if script != nil {
+            let sources: [String]
+            if let list = command.firstIndex(of: "-filelist"), command.indices.contains(list + 1) {
+                // The list already includes the primary file. Swift rejects a
+                // positional source alongside it when compiling the whole script.
+                sources = try fileList(command[list + 1])
+                command.removeSubrange(primary...primary + 1)
+            } else {
+                command.remove(at: primary)
+                sources = command
+            }
+            main = sources.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" }
+        } else { main = nil }
         if !command.contains("-parse-as-library") { command.append("-parse-as-library") }
-        let main = script.flatMap { _ in command.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" } }
         var explicitImports: [String: String] = [:]
         var scriptInput: URL?
         var roots = [[String: String]]()

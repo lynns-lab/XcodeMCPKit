@@ -91,8 +91,14 @@ struct NativePreviewToolTests {
                 NativePreviewPlatform.macOS.triple, "-sdk", sdk, main.path, "-primary-file", helper.path, "-o", caller.path])
             objects.append(caller)
             expression = "indirect()"
+            let fileList = root.appendingPathComponent("Source Files.SwiftFileList")
+            try "\(primary)\n/^source/main.swift\n/^source/Helper.swift\n"
+                .write(to: fileList, atomically: true, encoding: .utf8)
+            try primary.write(to: root.appendingPathComponent("Primary"), atomically: true, encoding: .utf8)
+            try object.path.write(to: root.appendingPathComponent("Outputs"), atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-require-explicit-availability=error", "-warnings-as-errors",
-                "-enable-upcoming-feature", "InternalImportsByDefault", "/^source/main.swift", "/^source/Helper.swift"]
+                "-enable-upcoming-feature", "InternalImportsByDefault", "-filelist", fileList.lastPathComponent,
+                "-primary-filelist", "Primary", "-output-filelist", "Outputs"]
             let base = root.appendingPathComponent("Base.c")
             try "extern int preview_fixture_value(void); int base(void) { return preview_fixture_value(); }"
                 .write(to: base, atomically: true, encoding: .utf8)
@@ -152,7 +158,7 @@ struct NativePreviewToolTests {
             }
             try "private import Dispatch\ntypealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-disable-implicit-concurrency-module-import",
-                "-sanitize=address", "-F", root.path, "/^source/Helper.swift"]
+                "-sanitize=address", "-F", root.path, "/^source/Helper.swift", "-primary-file", primary, "-o", object.path]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
             -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
@@ -172,12 +178,12 @@ struct NativePreviewToolTests {
             linkerWorkingDirectory: root.path, objectFiles: objects, sourceFiles: script ? [source, main, helper] : [source, helper],
             debugDylibEnabled: false, isRunnable: true, compileCommandLine: [compiler, "-frontend", "-c"] + inputs + [
                 "-cache-replay-prefix-map", "/^source", root.path,
-                "-primary-file", primary, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
+                "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
                 "@Compile.rsp", "-emit-reference-dependencies-path", references.path,
                 "-save-optimization-record-path", optimizationRecord.path,
                 "-emit-localized-strings", "-emit-localized-strings-path", root.path,
-                "-o", object.path, "-vfsoverlay", overlay.path],
+                "-vfsoverlay", overlay.path],
             enableAddressSanitizer: !script, dependencies: dependencies)
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
             codeSnippet: """
