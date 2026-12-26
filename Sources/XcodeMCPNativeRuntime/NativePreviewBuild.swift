@@ -348,24 +348,38 @@ final class NativePreviewBuild {
             descriptions: descriptions, startedAt: buildStartedAt, completedAt: buildCompletedAt)
     }
 
+    static func snippetTargetIndex(in targets: [Target], source: URL, platform: NativePreviewPlatform,
+                                   architecture: String?) throws -> Int {
+        let file = source.resolvingSymlinksInPath()
+        let matches = targets.indices.filter { index in
+            let target = targets[index]
+            return NativePreviewPlatform(sdkRoot: target.sdkRoot, sdkVariant: target.sdkVariant) == platform
+                && target.sourceFiles.contains { $0.resolvingSymlinksInPath() == file }
+        }
+        guard !matches.isEmpty else {
+            throw NativePipelineRequired(reason: "Xcode did not provide per-file build information for \(source.lastPathComponent). Select an unoptimized scheme that builds this file.")
+        }
+        let runnable = matches.filter { targets[$0].isRunnable }
+        let candidates = runnable.isEmpty ? matches : runnable
+        // A universal build describes the same source once per architecture.
+        // A single translated Mac target can still run without an arm64 slice.
+        if candidates.count == 1, let index = candidates.first { return index }
+        let preferred = candidates.filter { targets[$0].architecture == (architecture ?? "arm64") }
+        guard preferred.count == 1, let index = preferred.first else {
+            throw NativePipelineRequired(reason: "Select a scheme that builds the file in a single target for this destination.")
+        }
+        return index
+    }
+
     func snippetSelection(workspace: AnyObject, destination: AnyObject, platform: NativePreviewPlatform,
                           source: URL) async throws -> NativePreviewStaging.Selection {
         let image = installation.framework("PreviewsIDEAPI", in: "PlugIns")
         let build = try await buildScheme(workspace: workspace, destination: destination, image: image)
         let records = try await targetRecords(build.descriptions, image: image, runnable: build.runnable)
-        let file = source.resolvingSymlinksInPath()
-        let matches = records.filter { record in
-            NativePreviewPlatform(sdkRoot: record.target.sdkRoot, sdkVariant: record.target.sdkVariant) == platform
-                && record.target.sourceFiles.contains { $0.resolvingSymlinksInPath() == file }
-        }
-        guard !matches.isEmpty else {
-            throw NativePipelineRequired(reason: "Xcode did not provide per-file build information for \(source.lastPathComponent). Select an unoptimized scheme that builds this file.")
-        }
-        let runnable = matches.filter { $0.target.isRunnable }
-        let candidates = runnable.isEmpty ? matches : runnable
-        guard candidates.count == 1, let record = candidates.first else {
-            throw NativePipelineRequired(reason: "Select a scheme that builds the file in a single target for this destination.")
-        }
+        let targets = records.map(\.target)
+        let index = try Self.snippetTargetIndex(in: targets, source: source, platform: platform,
+            architecture: NativeObjCGetters.optionalString(destination, selector: "targetArchitecture"))
+        let record = records[index]
         var target = record.target
         target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: build.operation,
             workspace: workspace, source: source, image: image)
@@ -377,7 +391,7 @@ final class NativePreviewBuild {
             target.resourceURLs = graph.resources
             if try NativePreviewBinary.isStaticLibrary(at: output) {
                 target.dependencies = graph.linkDependencies
-                let selection = try NativePreviewStaging.selectTarget(records.map(\.target), source: source, platform: platform)
+                let selection = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform)
                 return .init(source: target, host: selection.host)
             }
         }

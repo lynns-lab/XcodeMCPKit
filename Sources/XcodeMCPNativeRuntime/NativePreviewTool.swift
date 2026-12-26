@@ -171,7 +171,12 @@ final class NativePreviewTool {
         }
         return try await Self.withStagedDirectory(in: context.artifactsDirectory) { directory in
             let process = NativePreviewProcess(installation: self.installation, artifacts: directory)
-            let program = try await snippet.build(source: source, selection: selection, platform: platform, directory: directory, process: process)
+            let program: NativeCodeSnippet.Program
+            do {
+                program = try await snippet.build(source: source, selection: selection, platform: platform, directory: directory, process: process)
+            } catch NativeRuntimeError.unsupportedContract(let reason) {
+                throw NativePipelineRequired(reason: reason)
+            }
             if !platform.isSimulator {
                 let output = try await process.run(program.executable.path, [], environment: program.environment, directory: directory,
                     retainingLargeLogsIn: context.artifactsDirectory)

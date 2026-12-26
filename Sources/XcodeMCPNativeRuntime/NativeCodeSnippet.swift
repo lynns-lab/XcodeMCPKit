@@ -45,12 +45,12 @@ struct NativeCodeSnippet: Decodable {
         let selection = NativePreviewStaging.Selection(source: target, host: selection.host)
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let paths = CompilerPaths(target.compileCommandLine)
-        let objects = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
+        let replacement = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
         let executable = try stageResources(selection: selection, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
         let link = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
-            objects: objects, executable: executable, paths: paths)
+            replacement: replacement, executable: executable, paths: paths)
         _ = try await process.run("/usr/bin/xcrun", link.arguments, directory: directory)
         try await NativePreviewStaging.relocateFrameworkDependencies(link.dependencies, in: executable.deletingLastPathComponent(), process: process)
         try Task.checkCancellation()
@@ -200,9 +200,14 @@ struct NativeCodeSnippet: Decodable {
         }
     }
 
+    private struct Replacement {
+        let object: URL
+        let originals: Set<URL>
+    }
+
     @MainActor
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
-                         paths: CompilerPaths, process: NativePreviewProcess) async throws -> [URL] {
+                         paths: CompilerPaths, process: NativePreviewProcess) async throws -> Replacement {
         var command = target.compileCommandLine
         func fileList(_ operand: String) throws -> [String] {
             let physical = paths.physical(operand)
@@ -264,8 +269,8 @@ struct NativeCodeSnippet: Decodable {
         let script = command.contains("-parse-as-library") ? nil : swiftFiles.first { $0.lastPathComponent == "main.swift" }
         let inputs = script == nil ? [source] : Array(swiftFiles)
         let names = Set(inputs.map { $0.deletingPathExtension().appendingPathExtension("o").lastPathComponent })
-        let retained = target.objectFiles.filter { !names.contains($0.lastPathComponent) }
-        guard target.objectFiles.count - retained.count == inputs.count else {
+        let originals = target.objectFiles.filter { names.contains($0.lastPathComponent) }
+        guard originals.count == inputs.count else {
             throw NativePipelineRequired(reason: "Xcode did not identify the compiled objects for \(source.lastPathComponent).")
         }
         let object = directory.appendingPathComponent("Snippet.o")
@@ -308,7 +313,7 @@ struct NativeCodeSnippet: Decodable {
             do {
                 try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Snippet.rsp"),
                     directory: workingDirectory)
-                return retained + [object]
+                return Replacement(object: object, originals: Set(originals.map { $0.resolvingSymlinksInPath() }))
             } catch NativeRuntimeError.invocation(let diagnostic) {
                 if !generated.imports.isEmpty {
                     let levels = importLevels(diagnostic, original: original, imports: generated.imports)
@@ -431,7 +436,7 @@ struct NativeCodeSnippet: Decodable {
 
     @MainActor
     private func linkCommand(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
-                             entry: String, driver: URL, objects: [URL], executable: URL,
+                             entry: String, driver: URL, replacement: Replacement, executable: URL,
                              paths: CompilerPaths) throws -> (arguments: [String], dependencies: NativePreviewStaging.FrameworkDependencies) {
         let target = selection.source
         let compiler = target.compileCommandLine
@@ -447,13 +452,16 @@ struct NativeCodeSnippet: Decodable {
         driverArguments += NativePreviewStaging.sanitizerArguments(for: owners + target.dependencies)
         if compiler.contains("-profile-generate") { driverArguments.append("-profile-generate") }
         let dependencies = try NativePreviewStaging.staticLinkInputs(for: target.dependencies)
-        var linked = dependencies.merged.union(target.objectFiles.map { $0.resolvingSymlinksInPath() })
-        // Host object descriptions can include the constituents of a relocatable
-        // product. Only the host link command knows which of them to link directly.
+        var linked = dependencies.merged.union(replacement.originals)
+        // Object descriptions include constituents of relocatable products.
+        // Replay only direct inputs, substituting the new object once.
         for owner in owners {
             if let output = owner.outputURL { linked.insert(output.resolvingSymlinksInPath()) }
         }
-        var arguments = objects.map(\.path)
+        var arguments: [String] = []
+        func insertReplacement() {
+            if linked.insert(replacement.object).inserted { arguments.append(replacement.object.path) }
+        }
         var runPaths: Set<String> = ["/usr/lib/swift"]
         func addRunPath(_ path: String) {
             if runPaths.insert(path).inserted { arguments += ["-rpath", path] }
@@ -563,6 +571,10 @@ struct NativeCodeSnippet: Decodable {
                 }
                 if let file = item.file {
                     let path = file.resolvingSymlinksInPath()
+                    if replacement.originals.contains(path) {
+                        insertReplacement()
+                        continue
+                    }
                     if forceLoad, try loadReplacedArchive(path) { continue }
                     guard !previouslyLinked.contains(path) else { continue }
                     if forceLoad { forceLoaded.insert(path) }
@@ -571,6 +583,7 @@ struct NativeCodeSnippet: Decodable {
                 arguments += operands
             }
         }
+        insertReplacement()
         for (name, data) in simulatorSections.sorted(by: { $0.key < $1.key }) {
             let section = driver.deletingLastPathComponent().appendingPathComponent(name)
             try data.write(to: section)

@@ -394,6 +394,11 @@ struct NativePreviewToolTests {
         let selected = try NativePreviewStaging.selectTarget(targets, source: source, platform: .iOS)
         #expect(selected.source.architecture == "arm64")
         #expect(selected.host.architecture == "arm64")
+        let index = try NativePreviewBuild.snippetTargetIndex(in: targets, source: source, platform: .iOS, architecture: "arm64")
+        #expect(targets[index].architecture == "arm64")
+        #expect(throws: NativePipelineRequired.self) {
+            try NativePreviewBuild.snippetTargetIndex(in: targets + targets, source: source, platform: .iOS, architecture: "arm64")
+        }
         #expect(throws: NativePipelineRequired.self) {
             try NativePreviewStaging.selectTarget(targets.filter { $0.architecture == "x86_64" }, source: source, platform: .iOS)
         }
@@ -1299,23 +1304,30 @@ struct NativePreviewToolTests {
             try FileManager.default.createDirectory(at: hostOutput.deletingLastPathComponent(), withIntermediateDirectories: true)
             let compiler = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "clang"]).trimmingCharacters(in: .whitespacesAndNewlines)
             let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let hostObject = root.appendingPathComponent("Host/ReadSource.o")
+            try FileManager.default.createDirectory(at: hostObject.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let hostCompile = compile.dropLast() + [hostObject.path]
+            _ = try await process.run(hostCompile[0], Array(hostCompile.dropFirst()))
             let command = [compiler, "-dynamiclib", "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk,
-                sourceOutput.path, dependencyOutput.path, archive.path, "-o", hostOutput.path]
+                hostObject.path, sourceOutput.path, dependencyOutput.path, archive.path, "-o", hostOutput.path]
             _ = try await process.run(command[0], Array(command.dropFirst()))
             let host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: command, linkerWorkingDirectory: root.path,
-                objectFiles: [sourceObject], sourceFiles: [], debugDylibEnabled: true, isRunnable: true)
+                objectFiles: [sourceObject, hostObject], sourceFiles: [swift], debugDylibEnabled: true, isRunnable: true,
+                compileCommandLine: Array(hostCompile))
             let selection = try NativePreviewStaging.selectTarget([dependency, host], source: dependencyObject.appendingPathExtension("c"), platform: .macOS)
             #expect(selection.source.outputURL == dependencyOutput)
             #expect(selection.host.outputURL == hostOutput)
             let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: swift.lastPathComponent,
                 codeSnippet: "print(readSource())", purpose: "Use the host's relocatable object", timeout: nil)
-            let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
-                let program = try await snippet.build(source: swift, selection: selection,
-                    platform: .macOS, directory: directory, process: process)
-                return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
+            for context in [selection, .init(source: host, host: host)] {
+                let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+                    let program = try await snippet.build(source: swift, selection: context,
+                        platform: .macOS, directory: directory, process: process)
+                    return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
+                }
+                #expect(output == "11\n")
             }
-            #expect(output == "11\n")
             selectedSource = selection.source
             selectedHost = selection.host
         } else {
