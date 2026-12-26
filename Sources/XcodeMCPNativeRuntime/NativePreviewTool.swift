@@ -138,10 +138,7 @@ final class NativePreviewTool {
                 }
             } catch {
                 if Task.isCancelled { throw error }
-                continuation.yield(try self.event("error", .object(["error": .object([
-                    "message": .string("Could not run the snippet in \(snippet.sourceFilePath)"),
-                    "summary": .string(String(describing: error)),
-                ])])))
+                continuation.yield(try self.event("error", snippet.failure(error, in: context.artifactsDirectory)))
             }
         }
     }

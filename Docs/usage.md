@@ -86,7 +86,8 @@ Pass `RunCodeSnippet` the `workspaceIdentifier`, the file's path in the project
 navigator as `sourceFilePath`, a `purpose`, and the Swift statements in
 `codeSnippet`. The snippet can read `fileprivate` declarations in that file.
 Read `executionResults` for console output. On failure, check `isError` and
-the diagnostic in `error`.
+the diagnostic in `error`. If the response includes `error.detailsPath`,
+open that file for the full compiler output.
 
 The headless host builds the selected scheme for the active Mac or Simulator
 destination. It compiles a temporary copy of the source with the snippet and

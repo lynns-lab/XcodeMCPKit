@@ -50,12 +50,21 @@ struct NativeHostLiveTests {
             let schemes = try await client.callTool("XcodeListSchemes", arguments: ["workspaceIdentifier": .string(manifest.path)])
             #expect(!schemes.isError)
             #expect(schemes.structuredContent?["activeSchemeName"] == .string("PackageWorkspaceProbe"))
-            let snippet = try await client.callTool("RunCodeSnippet", arguments: [
+            var arguments: [String: MCPJSONValue] = [
                 "workspaceIdentifier": .string(manifest.path),
                 "sourceFilePath": "PackageWorkspaceProbe/Sources/PackageWorkspaceProbe/Probe.swift",
                 "purpose": "Read a file-private value and its package dependency",
-                "codeSnippet": "print(value + dependencyValue)",
-            ])
+                "codeSnippet": "print(missingValue)",
+            ]
+            let failure = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(failure.isError)
+            let error = try #require(failure.structuredContent?["error"])
+            #expect(error["summary"]?.stringValue?.contains("missingValue") == true)
+            let path = try #require(error["detailsPath"]?.stringValue)
+            #expect(try String(contentsOfFile: path, encoding: .utf8).contains("print(missingValue)"))
+
+            arguments["codeSnippet"] = "print(value + dependencyValue)"
+            let snippet = try await client.callTool("RunCodeSnippet", arguments: arguments)
             #expect(!snippet.isError)
             #expect(snippet.structuredContent?["executionResults"] == .string("42\n"))
             #expect(try String(contentsOf: source, encoding: .utf8) == contents)

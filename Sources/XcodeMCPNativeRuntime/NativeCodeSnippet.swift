@@ -1,4 +1,5 @@
 import Foundation
+import XcodeMCPWire
 
 /// Compiles a snippet in the selected source file with Xcode's preview compilation command.
 /// Only the snippet executable links the replacement object. The project's sources and build products stay intact.
@@ -8,6 +9,26 @@ struct NativeCodeSnippet: Decodable {
     let codeSnippet: String
     let purpose: String
     let timeout: Int?
+
+    func failure(_ cause: any Error, in directory: URL) -> JSONValue {
+        let details = String(describing: cause)
+        var fields: [String: JSONValue] = [
+            "message": .string("Could not run the snippet in \(sourceFilePath)"),
+            "summary": .string(details),
+        ]
+        // Module-map warnings can precede the first source diagnostic by many lines.
+        if let diagnostic = details.split(whereSeparator: \.isNewline).first(where: { $0.contains(": error: ") }) {
+            let file = directory.appendingPathComponent("RunCodeSnippet-ErrorDetails.txt")
+            do {
+                try details.write(to: file, atomically: true, encoding: .utf8)
+                fields["detailsPath"] = .string(file.path)
+                fields["summary"] = .string(String(diagnostic))
+            } catch {
+                fields["summary"] = .string("\(details)\nCould not save the diagnostic details: \(error)")
+            }
+        }
+        return .object(["error": .object(fields)])
+    }
 
     struct Program {
         let executable: URL
