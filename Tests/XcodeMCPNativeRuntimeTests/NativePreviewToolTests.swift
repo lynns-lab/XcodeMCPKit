@@ -15,6 +15,9 @@ struct NativePreviewToolTests {
         let original = "fileprivate let base = 40\n" + (script ? "" : """
         import Foundation
         struct Task {}
+        struct Swift {}
+        struct Darwin {}
+        struct CoreFoundation {}
         @main struct App {
             static let addition = 2
             static func main() { print("app entry point") }
@@ -43,8 +46,12 @@ struct NativePreviewToolTests {
         var dependencies: [NativePreviewBuild.Target] = []
         let expression: String
         if script {
-            try #"let addition = Int("2") ?? 0"#.write(to: main, atomically: true, encoding: .utf8)
-            try "@MainActor func indirect() -> Int { addition }".write(to: helper, atomically: true, encoding: .utf8)
+            try #"var addition = Int("2") ?? 0"#.write(to: main, atomically: true, encoding: .utf8)
+            try """
+            @MainActor func indirect() -> Int { addition }
+            func constant() -> Int { 2 }
+            nonisolated func readConstant() -> Int { constant() }
+            """.write(to: helper, atomically: true, encoding: .utf8)
             let caller = root.appendingPathComponent("Helper.o")
             try await previewBinaryOutput(compiler, ["-frontend", "-c", "-module-name", "App", "-target",
                 NativePreviewPlatform.macOS.triple, "-sdk", sdk, main.path, "-primary-file", helper.path, "-o", caller.path])
@@ -53,7 +60,7 @@ struct NativePreviewToolTests {
             let mapping = root.appendingPathComponent("prefix-map.json")
             let remap = ["type": "directory-remap", "name": "/^source", "external-contents": root.path]
             try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [remap]]).write(to: mapping)
-            inputs = ["/^source/main.swift", "/^source/Helper.swift", "-cache-replay-prefix-map", "/^source",
+            inputs = ["-swift-version", "6", "/^source/main.swift", "/^source/Helper.swift", "-cache-replay-prefix-map", "/^source",
                 root.path, "-vfsoverlay", mapping.path]
             let base = root.appendingPathComponent("Base.c")
             try "int base(void) { return 1; }".write(to: base, atomically: true, encoding: .utf8)
@@ -1256,10 +1263,17 @@ struct NativePreviewToolTests {
             try Data((name + " resource").utf8).write(to: resources.appendingPathComponent("Marker.txt"))
             resourceURLs.append(resource)
         }
-        if kind == .staticFrameworkDependency {
-            targets[1].dependencies = [NativePreviewBuild.Target(moduleName: nil, buildableName: "PrivateSupport", sdkRoot: "macosx",
+        if frameworkSupport {
+            let source = NSObject(), support = NSObject(), library = NSObject()
+            let dependencies = [ObjectIdentifier(source): [support], ObjectIdentifier(support): [library]]
+            let privateTarget = NativePreviewBuild.Target(moduleName: nil, buildableName: "PrivateSupport", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", "-dynamiclib", "-o", privateSupport.path],
-                linkerWorkingDirectory: root.path, objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false)]
+                linkerWorkingDirectory: root.path, objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false)
+            if kind == .staticFrameworkDependency { targets[1].dependencies = [privateTarget] }
+            let inputs = try NativePreviewBuild.linkDependencies(for: source, dependencies: dependencies,
+                jitBuildables: [ObjectIdentifier(support)], targets: [ObjectIdentifier(support): targets[1], ObjectIdentifier(library): privateTarget],
+                forSnippet: true)
+            #expect(inputs.compactMap(\.outputURL).contains(privateSupport) == (kind == .staticFrameworkDependency))
         }
         targets[0].dependencies = [targets[1]]
         targets[0].resourceURLs = resourceURLs

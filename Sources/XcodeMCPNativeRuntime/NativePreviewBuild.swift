@@ -255,7 +255,7 @@ final class NativePreviewBuild {
             workspace: workspace, source: source, image: image)
         if let output = target.outputURL, try NativePreviewBinary.isStaticLibrary(at: output) {
             let graph = try await dependencies(for: record, records: records, buildables: build.buildables, image: image,
-                priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination)
+                priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination, forSnippet: true)
             target.dependencies = graph.linkDependencies
             target.resourceURLs = graph.resources
         }
@@ -697,7 +697,7 @@ final class NativePreviewBuild {
     }
 
     private func dependencies(for source: TargetRecord, records: [TargetRecord], buildables: NativeSwiftValue, image: URL, priorBuild: AnyObject,
-                              workspace: AnyObject, scheme: AnyObject, destination: AnyObject) async throws ->
+                              workspace: AnyObject, scheme: AnyObject, destination: AnyObject, forSnippet: Bool = false) async throws ->
         (targets: [Target], roots: [Target], linkDependencies: [Target], resources: [URL]) {
         let (graph, canonicalBuildables) = try await dependencyGraph(for: buildables, workspace: workspace, priorBuild: priorBuild)
         let canonicalSource = try canonicalBuildable(source.buildable)
@@ -855,9 +855,26 @@ final class NativePreviewBuild {
         guard !roots.isEmpty else {
             throw NativeRuntimeError.unsupportedContract("The native preview graph has no available linked roots for \(source.target.buildableName)")
         }
-        let linkDependencies = Self.linkBuildables(for: canonicalSource, dependencies: codeEdges, jitBuildables: jitBuildables)
-            .compactMap { targetsByBuildable[ObjectIdentifier($0)] }
+        let linkDependencies = try Self.linkDependencies(for: canonicalSource, dependencies: codeEdges, jitBuildables: jitBuildables,
+            targets: targetsByBuildable, forSnippet: forSnippet)
         return (targets, roots, linkDependencies, resources)
+    }
+
+    static func linkDependencies(for source: NSObject, dependencies: [ObjectIdentifier: [NSObject]],
+                                 jitBuildables: Set<ObjectIdentifier>, targets: [ObjectIdentifier: Target],
+                                 forSnippet: Bool) throws -> [Target] {
+        // The renderer gives a static framework its own image. A standalone executable
+        // must instead link through that archive to the libraries it references.
+        var boundaries = jitBuildables
+        if forSnippet {
+            for id in jitBuildables {
+                if let file = targets[id]?.outputURL, try NativePreviewBinary.isStaticLibrary(at: file) {
+                    boundaries.remove(id)
+                }
+            }
+        }
+        return linkBuildables(for: source, dependencies: dependencies, jitBuildables: boundaries)
+            .compactMap { targets[ObjectIdentifier($0)] }
     }
 
     static func previewRootBuildables(for source: NSObject, dependencies: [ObjectIdentifier: [NSObject]],
