@@ -654,27 +654,33 @@ enum NativePreviewStaging {
         for index in original.indices.dropFirst() {
             let (value, destination) = original[index]
             guard destination != .compiler else { continue }
-            // Clang sends bare inputs and -Xlinker operands to the same
-            // linker. Its own options consume their operands first.
-            let clang = destination == .clang || (!swift && destination == .driver)
-            let bare = clang && !value.hasPrefix("-") && options[destination] == nil && remaining[destination, default: 0] == 0
-            let layer = bare || destination == .clangLinker ? NativePreviewBuild.Target.LinkDestination.linker : destination
+            // Swift and Clang pass positional inputs to ld. Values consumed
+            // by the driver itself never supply operands to linker options.
+            let bare = (destination == .clang || destination == .driver) && !value.hasPrefix("-")
+                && options[destination] == nil && remaining[destination, default: 0] == 0
+            let layer: NativePreviewBuild.Target.LinkDestination =
+                bare || destination == .clangLinker || destination == .architectureLinker ? .linker : destination
             if let count = remaining[layer], count > 0 {
                 remaining[layer] = count - 1
                 continue
             }
             if let start = options.removeValue(forKey: layer) {
                 let option = original[start].value
-                let outputDestination = bare ? (swift ? NativePreviewBuild.Target.LinkDestination.clangLinker : .linker) : destination
                 if NativePreviewBuild.Target.linkOutputOptions.contains(option) {
                     let path = option == "-o" ? output.path : option == "-install_name" ? installName ?? value
                         : directory.appendingPathComponent(URL(filePath: value).lastPathComponent).path
-                    staged[index] = (path, outputDestination)
+                    // This may be Swift's only input. Clang checks positional
+                    // paths for existence before ld sees the output option.
+                    let positional = swift && bare && destination == .driver
+                    if positional && option != "-install_name" && option != "-o" {
+                        try Data().write(to: URL(filePath: path), options: .withoutOverwriting)
+                    }
+                    staged[index] = (path, bare && !positional ? original[start].destination : destination)
                 } else if option == "-filelist" {
                     let entries = try target.fileListEntries(value).compactMap(transformFile)
                     let copy = directory.appendingPathComponent("PreviewLinkFileList-\(start).txt")
                     try (entries.joined(separator: "\n") + "\n").write(to: copy, atomically: true, encoding: .utf8)
-                    staged[index] = (copy.path, outputDestination)
+                    staged[index] = (copy.path, destination)
                 } else if NativePreviewBuild.Target.fileOptions.contains(option) {
                     staged[index] = transformFile(value).map { ($0, destination) }
                     if staged[index] == nil { staged[start] = nil }

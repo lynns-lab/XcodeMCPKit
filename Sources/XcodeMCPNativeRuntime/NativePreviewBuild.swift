@@ -5,6 +5,63 @@ import Foundation
 import XcodeMCPWire
 
 @safe
+package struct SwiftLinkOptions: Codable {
+    var operands: [String: UInt] = [:]
+    var joinedOptionsStartingWithL: [String] = []
+
+    // A longer option spelling takes precedence over a joined library name.
+    func isLibrary(_ argument: String) -> Bool {
+        argument.hasPrefix("-l") && operands[argument] == nil
+            && !joinedOptionsStartingWithL.contains(where: { argument.hasPrefix($0) })
+    }
+
+    // The driver can compile additional sources while linking. Its option
+    // table distinguishes those inputs from paths consumed by compiler flags.
+    @MainActor
+    package static func read(from installation: NativeXcodeInstallation) throws -> Self {
+        let runtime = ABIRuntime.shared
+        let libraries = installation.developerDirectory.appendingPathComponent("Toolchains/XcodeDefault.xctoolchain/usr/lib")
+        // The driver's rpath assumes it runs inside the toolchain's bin directory.
+        let support = unsafe dlopen(libraries.appendingPathComponent("libSwiftToolsSupport.dylib").path, RTLD_LAZY | RTLD_LOCAL)
+        defer { if let support = unsafe support { _ = unsafe dlclose(support) } }
+        let driver = libraries.appendingPathComponent("libSwiftDriver.dylib")
+        let type = try runtime.resolveAndWait(.swift(.type("SwiftOptions.Option")), in: .path(driver))
+        let array = try runtime.resolveAndWait(.swift(.type("Swift.Array", genericArguments: [.type(type)])))
+        let getter = try type.resolveAndWait(
+            .swift(.staticGetter("allOptions.getter : [SwiftOptions.Option]", as: (() -> NativeSwiftValue).self, valueABIs: [array: .pointer])))
+        let options = try unsafe getter.unsafeInvoke()
+        return try options.withCopy { value -> SwiftLinkOptions in
+            guard let options = value as? [Any] else {
+                throw NativeRuntimeError.unsupportedContract("Swift's driver option table is not an array.")
+            }
+            var result = SwiftLinkOptions()
+            for option in options {
+                let fields = Mirror(reflecting: option)
+                guard let spelling = fields.descendant("spelling") as? String, let kind = fields.descendant("kind"),
+                      let attributes = fields.descendant("attributes", "rawValue") as? UInt,
+                      let count = fields.descendant("numArgs") as? UInt else {
+                    throw NativeRuntimeError.unsupportedContract("Swift's driver option table has an unsupported layout.")
+                }
+                // SwiftOptions.OptionTable.parse omits .noDriver entries
+                // before matching prefixes, so -location links libocation.
+                let noDriver: UInt = 1 << 2
+                if attributes & noDriver != 0 { continue }
+                switch String(describing: kind) {
+                case "separate", "joinedOrSeparate": result.operands[spelling] = 1
+                case "multiArg": result.operands[spelling] = count
+                case "flag":
+                    if spelling.hasPrefix("-l") { result.operands[spelling] = 0 }
+                case "joined", "commaJoined":
+                    if spelling.hasPrefix("-l") { result.joinedOptionsStartingWithL.append(spelling) }
+                default: break
+                }
+            }
+            return result
+        }
+    }
+}
+
+@safe
 @MainActor
 final class NativePreviewBuild {
     struct Result {
@@ -52,6 +109,7 @@ final class NativePreviewBuild {
         var containsPreviewSource = false
         var dependencies: [Target] = []
         var resourceURLs: [URL] = []
+        var swiftLinkOptions = SwiftLinkOptions()
 
         var objectFiles: [URL] { objects.map(\.file) }
         var sourceFiles: Set<URL> { Set(objects.flatMap(\.sources)) }
@@ -67,10 +125,14 @@ final class NativePreviewBuild {
         }
 
         @MainActor
-        mutating func resolveLinkCommand(productDirectory: () async throws -> URL?) async throws {
+        mutating func resolveLinkCommand(swiftOptions: () async throws -> SwiftLinkOptions,
+                                         productDirectory: () async throws -> URL?) async throws {
             // Resolve the output before target selection and bundle staging, even
             // when the compiler driver receives its arguments in a response file.
             linkCommandLine = try expandedCommand(linkCommandLine, in: linkerDirectory)
+            if NativePreviewBuildInputs.ResponseFileSyntax.driver(linkCommandLine) == .swiftDriver {
+                swiftLinkOptions = try await swiftOptions()
+            }
             guard let outputIndex, let output = outputURL else { return }
             // Universal links write each slice into <arch>/Binary before lipo
             // installs the product. Resolve it where the consuming target links it.
@@ -87,12 +149,17 @@ final class NativePreviewBuild {
         }
 
         static let linkOutputOptions: Set<String> = ["-o", "-install_name", "-dependency_info", "-object_path_lto", "-map"]
+        static let driverOptions: Set<String> = [
+            "-target", "-target-variant", "-arch", "-isysroot", "--sysroot", "-sdk", "-module-name", "-resource-dir",
+            "-I", "-isystem", "-iquote", "-include",
+        ]
 
         static func nonInputOperandCount(for option: String) -> Int {
-            switch option {
+            if driverOptions.contains(option) { return 1 }
+            return switch option {
             case "-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
                  "-u", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
-                 "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant", "-target", "-arch", "-isysroot", "-sdk": 1
+                 "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant": 1
             case "-alias": 2
             case "-sectcreate", "-sectalign": 3
             default: 0
@@ -164,6 +231,15 @@ final class NativePreviewBuild {
             let items: [LinkInput]
             let arguments: [LinkArgument]
             let driverArguments: [LinkArgument]
+
+            var linksObjectiveCRuntime: Bool {
+                let swift = arguments.last { argument in
+                    argument.destination == .driver && (argument.value == "-link-objc-runtime" || argument.value == "-no-link-objc-runtime")
+                }
+                return swift?.value == "-link-objc-runtime" || arguments.contains {
+                    ($0.destination == .driver || $0.destination == .clang) && $0.value == "-fobjc-link-runtime"
+                }
+            }
         }
 
         func linkedInputs(in rawCommand: [String]? = nil) throws -> LinkInputs {
@@ -257,34 +333,61 @@ final class NativePreviewBuild {
 
         private func linkArguments(in raw: [String]) throws -> [LinkArgument] {
             let command = try expandedCommand(raw, in: linkerDirectory)
+            guard let executable = command.first else { return [] }
+            let driver: LinkArgument = (executable, .driver)
             guard NativePreviewBuildInputs.ResponseFileSyntax.driver(command) == .swiftDriver else {
-                return try clangLinkArguments(command, forwarded: false)
+                let clang = try clangLinkArguments(command.dropFirst(), forwarded: false)
+                return [driver] + clang.scoped + clang.ordinary
             }
 
-            // Swift groups -Xlinker arguments ahead of the Clang command
-            // supplied by -Xclang-linker, even when the flags are interleaved.
-            var driver: [LinkArgument] = []
+            // Swift sends positional inputs to Clang first, then frameworks,
+            // libraries, -Xlinker and -Xclang-linker, even when interleaved.
+            var swift: [LinkArgument] = []
+            var runtime: [LinkArgument] = []
+            var frameworks: [LinkArgument] = []
+            var libraries: [LinkArgument] = []
             var linker: [LinkArgument] = []
-            var clang: [String] = []
-            var arguments = command.makeIterator()
+            var forwarded: [String] = []
+            var arguments = command.dropFirst().makeIterator()
+            func operand(for option: String) throws -> String {
+                guard let value = arguments.next() else {
+                    throw NativeRuntimeError.unsupportedContract("Missing argument for \(option) in \(buildableName).")
+                }
+                return value
+            }
             while let argument = arguments.next() {
                 switch argument {
-                case "-Xcc", "-Xfrontend", "-Xllvm", "-Xlinker", "-Xclang-linker":
-                    guard let operand = arguments.next() else {
-                        throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
-                    }
-                    if argument == "-Xlinker" { linker.append((operand, .linker)) }
-                    else if argument == "-Xclang-linker" { clang.append(operand) }
-                    else { driver += [(argument, .compiler), (operand, .compiler)] }
+                case "-Xlinker": linker.append((try operand(for: argument), .linker))
+                case "-Xclang-linker": forwarded.append(try operand(for: argument))
+                case "-framework", "-F", "-Fsystem": frameworks += [(argument, .driver), (try operand(for: argument), .driver)]
+                case "-l": libraries += [(argument, .driver), (try operand(for: argument), .driver)]
+                case "-o", "-L": swift += [(argument, .driver), (try operand(for: argument), .driver)]
                 default:
-                    driver.append((argument, .driver))
+                    if argument == "-link-objc-runtime" || argument == "-no-link-objc-runtime" || argument.hasPrefix("-sanitize=") {
+                        runtime.append((argument, .driver))
+                    } else if swiftLinkOptions.isLibrary(argument) {
+                        libraries.append((argument, .driver))
+                    } else if argument.hasPrefix("-F") {
+                        frameworks.append((argument, .driver))
+                    } else if !argument.hasPrefix("-") || argument.hasPrefix("-L") {
+                        swift.append((argument, .driver))
+                    } else {
+                        swift.append((argument, .compiler))
+                        let count = swiftLinkOptions.operands[argument] ?? (Self.driverOptions.contains(argument) ? 1 : 0)
+                        for _ in 0..<count { swift.append((try operand(for: argument), .compiler)) }
+                    }
                 }
             }
-            return try driver + linker + clangLinkArguments(clang, forwarded: true)
+            let clang = try clangLinkArguments(forwarded[...], forwarded: true)
+            return [driver] + clang.scoped + swift + runtime + frameworks + libraries + linker + clang.ordinary
         }
 
-        private func clangLinkArguments(_ command: [String], forwarded: Bool) throws -> [LinkArgument] {
+        // The last -Xarch linker option can take the first ordinary linker
+        // input as its operand. Both analysis and staging use that order.
+        private func clangLinkArguments(_ command: ArraySlice<String>, forwarded: Bool) throws
+            -> (scoped: [LinkArgument], ordinary: [LinkArgument]) {
             let linker: LinkDestination = forwarded ? .clangLinker : .linker
+            var priority: [LinkArgument] = []
             var result: [LinkArgument] = []
             var arguments = command.makeIterator()
             while var argument = arguments.next() {
@@ -311,12 +414,14 @@ final class NativePreviewBuild {
                     result.append((operand, linker))
                 } else if argument.hasPrefix("-Wl,") {
                     let values = argument.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-                    result += try expand(values, syntax: .llvmGNU, in: linkerDirectory).map { ($0, scoped ? .architectureLinker : linker) }
+                    let expanded = try expand(values, syntax: .llvmGNU, in: linkerDirectory)
+                    if scoped { priority += expanded.map { ($0, .architectureLinker) } }
+                    else { result += expanded.map { ($0, linker) } }
                 } else {
                     result.append((argument, forwarded ? .clang : .driver))
                 }
             }
-            return result
+            return (priority, result)
         }
 
         // Keep the driver command intact for replay. When we construct a link
@@ -327,18 +432,20 @@ final class NativePreviewBuild {
                   !["ld", "ld-classic", "libtool"].contains(URL(filePath: driver.value).lastPathComponent) else { return command }
             var forced: [LinkArgument] = []
             var paths: [LinkArgument] = []
-            var scoped: [LinkArgument] = []
             var remaining: [LinkArgument] = []
             var operands: [LinkDestination: String] = [:]
             for argument in command.dropFirst() {
                 switch argument.destination {
                 case .compiler: continue
-                case .architectureLinker: scoped.append(argument)
-                case .linker, .clangLinker: remaining.append(argument)
+                case .linker, .clangLinker, .architectureLinker: remaining.append(argument)
                 case .driver, .clang:
                     if let option = operands.removeValue(forKey: argument.destination) {
                         if option == "-force_load" { forced.append(argument) }
-                        else { paths.append(argument) }
+                        else if option == "-L" { paths.append(argument) }
+                    } else if driverOptions.contains(argument.value) || argument.value == "-o" {
+                        // These values are consumed by the driver before ld
+                        // binds a scoped option to its first positional input.
+                        operands[argument.destination] = argument.value
                     } else if argument.value == "-force_load" {
                         forced.append(argument)
                         operands[argument.destination] = argument.value
@@ -350,7 +457,7 @@ final class NativePreviewBuild {
                     }
                 }
             }
-            return [driver] + forced + paths + scoped + remaining
+            return [driver] + forced + paths + remaining
         }
 
         var compilerSearchPaths: [(argument: String, url: URL)] {
@@ -393,11 +500,29 @@ final class NativePreviewBuild {
 
     private let runtime = ABIRuntime.shared
     private let installation: NativeXcodeInstallation
+    private var cachedSwiftLinkOptions: SwiftLinkOptions?
     private var clients: [UUID: Cancellation] = [:]
     private var performMethod: NativeSwiftMethod<@concurrent (AnyObject, AnyObject) async throws -> AnyObject>?
 
     init(installation: NativeXcodeInstallation) {
         self.installation = installation
+    }
+
+    // SwiftPM in IDEKit and the toolchain's driver ship separate copies of
+    // TSCBasic. Read the options in a child before loading IDEKit there.
+    private func swiftLinkOptions() async throws -> SwiftLinkOptions {
+        if let cachedSwiftLinkOptions { return cachedSwiftLinkOptions }
+        guard let executable = Bundle.main.executableURL else {
+            throw NativeRuntimeError.unavailable("Cannot find the native host executable to load Swift driver options.")
+        }
+        let options = try await NativePreviewTool.withStagedDirectory(in: FileManager.default.temporaryDirectory) { directory in
+            let process = NativePreviewProcess(installation: installation, artifacts: directory)
+            let data = try await process.run(executable.path, ["--developer-dir", installation.developerDirectory.path,
+                "--print-swift-link-options"])
+            return try JSONDecoder().decode(SwiftLinkOptions.self, from: Data(data.utf8))
+        }
+        cachedSwiftLinkOptions = options
+        return options
     }
 
     func prepare(workspace: AnyObject) async throws -> NativeSwiftMethod<@concurrent (AnyObject, AnyObject) async throws -> AnyObject> {
@@ -769,7 +894,7 @@ final class NativePreviewBuild {
                     enableAddressSanitizer: address.unsafeInvoke(on: record), enableThreadSanitizer: thread.unsafeInvoke(on: record),
                     enableUndefinedBehaviorSanitizer: undefined.unsafeInvoke(on: record),
                     isDynamicPackageProduct: isDynamicPackageProduct)
-                try await target.resolveLinkCommand {
+                try await target.resolveLinkCommand(swiftOptions: swiftLinkOptions) {
                     if productDirectory == nil {
                         productDirectory = try await executableDirectory(for: buildable, workspace: workspace, priorBuild: priorBuild)
                     }

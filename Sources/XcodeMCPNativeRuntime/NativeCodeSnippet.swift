@@ -787,7 +787,7 @@ struct NativeCodeSnippet: Decodable {
                 for path in owner.searchPaths(in: flags) { addSearchPath(path) }
                 continue
             }
-            if flags.contains("-link-objc-runtime") || flags.contains("-fobjc-link-runtime") {
+            if inputs.linksObjectiveCRuntime {
                 driverArguments += ["-Xclang-linker", "-fobjc-link-runtime"]
             }
             for (index, flag) in flags.enumerated() {
