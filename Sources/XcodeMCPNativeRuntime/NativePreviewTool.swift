@@ -167,12 +167,13 @@ final class NativePreviewTool {
             let process = NativePreviewProcess(installation: self.installation, artifacts: directory)
             let program = try await snippet.build(source: source, target: target, platform: platform, directory: directory, process: process)
             if !platform.isSimulator {
-                let output = try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
+                let output = try await process.run(program.executable.path, [], environment: program.environment, directory: directory,
+                    retainingLargeLogsIn: context.artifactsDirectory)
                 return .object(["executionResults": .string(output)])
             }
             return try await self.withSession(workspace: snippet.workspaceIdentifier, artifacts: context.artifactsDirectory,
                 artifactsRoot: context.artifactsRoot) { session in
-                let output = try await session.runSnippet(program, destination: destination, process: process)
+                let output = try await session.runSnippet(program, destination: destination, process: process, artifacts: context.artifactsDirectory)
                 return .object(["executionResults": .string(output)])
             }
         }

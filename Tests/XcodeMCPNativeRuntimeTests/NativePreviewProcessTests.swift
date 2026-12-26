@@ -104,16 +104,33 @@ struct NativePreviewProcessTests {
         }
     }
 
+    @Test func oversizedSnippetOutputSurvivesBuildCleanup() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let limit = NativeMCPSession.defaultMessageBytes
+        let result = try await NativePreviewTool.withStagedDirectory(in: fixture.root) { directory in
+            try await fixture.process.run("/bin/dd", ["if=/dev/zero", "bs=1", "count=1", "seek=\(limit)"],
+                outputLog: directory.appendingPathComponent("out.log"), retainingLargeLogsIn: fixture.root)
+        }
+        let saved = fixture.root.appendingPathComponent("out.log")
+        #expect(result.contains(saved.path))
+        #expect(result.contains("\(limit + 1) bytes"))
+        #expect(try saved.resourceValues(forKeys: [.fileSizeKey]).fileSize == limit + 1)
+    }
+
     @Test func cancelledCommandFinishesAfterItsChildExits() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
         let marker = fixture.root.appendingPathComponent("pid")
         let command = "echo $$ > '\(marker.path)'; exec /bin/sleep 60"
-        let task = Task { try await fixture.process.run("/bin/sh", ["-c", command]) }
+        let log = fixture.root.appendingPathComponent("out.log")
+        let task = Task { try await fixture.process.run("/bin/sh", ["-c", command], outputLog: log) }
         while !FileManager.default.fileExists(atPath: marker.path) {
             try await Task.sleep(for: .milliseconds(10))
         }
         let pid = try #require(Int32(String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        // Cancelling must not try to read the output, even if the log has disappeared.
+        try FileManager.default.removeItem(at: log)
         task.cancel()
         do {
             _ = try await task.value

@@ -2,6 +2,7 @@ import Foundation
 import XcodeMCPWire
 
 package actor NativeMCPSession {
+    package static let defaultMessageBytes = 32 * 1024 * 1024
     private let backend: any NativeToolBackend
     private let output: @Sendable (Data) throws -> Void
     private var onFailure: (@Sendable (any Error) -> Void)?

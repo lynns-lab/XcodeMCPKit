@@ -29,7 +29,7 @@ final class NativePreviewProcess {
     }
 
     func run(_ executable: String, _ arguments: [String], environment launchEnvironment: [String: String] = [:],
-             directory: URL? = nil, outputLog: URL? = nil) async throws -> String {
+             directory: URL? = nil, outputLog: URL? = nil, retainingLargeLogsIn destination: URL? = nil) async throws -> String {
         try Task.checkCancellation()
         let logURL = outputLog ?? artifacts.appendingPathComponent("process-\(UUID().uuidString).log")
         try Data().write(to: logURL)
@@ -108,16 +108,34 @@ final class NativePreviewProcess {
                 }
             }
         }
-        let text = String(decoding: try Data(contentsOf: logURL), as: UTF8.self)
+        try Task.checkCancellation()
+        let text = try read(logURL, retainingLargeLogsIn: destination)
         try Task.checkCancellation()
         guard status == 0 else {
-            let diagnostic = String(decoding: try Data(contentsOf: errorURL), as: UTF8.self)
+            let diagnostic = try read(errorURL, retainingLargeLogsIn: destination)
             throw NativeRuntimeError.invocation("\(URL(filePath: executable).lastPathComponent) exited with \(status): \(text)\(diagnostic)")
         }
         return text
     }
 
-    func xcrun(_ arguments: [String], environment: [String: String] = [:]) async throws -> String {
-        try await run("/usr/bin/xcrun", arguments, environment: environment)
+    private func read(_ file: URL, retainingLargeLogsIn destination: URL?) throws -> String {
+        guard let destination else { return String(decoding: try Data(contentsOf: file), as: UTF8.self) }
+        // MCP carries tool output twice, as text and as structured content. Keep large
+        // snippet logs outside the temporary build instead of serializing both copies.
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        guard size <= NativeMCPSession.defaultMessageBytes else {
+            let saved = destination.appendingPathComponent(file.lastPathComponent)
+            try FileManager.default.moveItem(at: file, to: saved)
+            return "Full output (\(size) bytes) saved to \(saved.path)\n"
+        }
+        try handle.seek(toOffset: 0)
+        return String(decoding: try handle.read(upToCount: Int(size)) ?? Data(), as: UTF8.self)
+    }
+
+    func xcrun(_ arguments: [String], environment: [String: String] = [:],
+               retainingLargeLogsIn destination: URL? = nil) async throws -> String {
+        try await run("/usr/bin/xcrun", arguments, environment: environment, retainingLargeLogsIn: destination)
     }
 }

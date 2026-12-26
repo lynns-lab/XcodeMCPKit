@@ -243,11 +243,12 @@ final class NativePreviewSession {
     }
 
     func runSnippet(_ program: NativeCodeSnippet.Program, destination: NativePreviewDestinations.RunDestination,
-                    process: NativePreviewProcess) async throws -> String {
+                    process: NativePreviewProcess, artifacts: URL) async throws -> String {
         try await prepareSimulator(destination: SimulatorDestination(destination), process: process)
         guard let simulator else { throw NativeRuntimeError.unavailable("No Simulator is running for the snippet") }
         let child = Dictionary(uniqueKeysWithValues: program.environment.map { ("SIMCTL_CHILD_" + $0.key, $0.value) })
-        return try await process.xcrun(simctlArguments + ["spawn", simulator.identifier, program.executable.path], environment: child)
+        return try await process.xcrun(simctlArguments + ["spawn", simulator.identifier, program.executable.path],
+            environment: child, retainingLargeLogsIn: artifacts)
     }
 
     func prepareSimulator(destination: NativePreviewDestinations.Destination,

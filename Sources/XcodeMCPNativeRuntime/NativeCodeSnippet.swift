@@ -109,15 +109,38 @@ struct NativeCodeSnippet: Decodable {
         return items
     }
 
+    // SwiftSyntax includes inactive branches. Ask the original compilation which
+    // import declarations are active before copying an explicit access level.
     @MainActor
-    private func sourceText(original: String, entry: String, compiler: String, directory: URL, process: NativePreviewProcess) async throws -> String {
+    private func activeImportOffsets(_ original: [String], workingDirectory: URL?, directory: URL,
+                                     process: NativePreviewProcess) async throws -> Set<Int> {
+        var command = original
+        let unsupported = NativePipelineRequired(reason: "Xcode could not determine the active imports for \(sourceFilePath).")
+        guard let action = command.firstIndex(of: "-c"), let output = command.lastIndex(of: "-o") else { throw unsupported }
+        let ast = directory.appendingPathComponent("Imports.json")
+        command[action] = "-dump-ast"
+        command[output + 1] = ast.path
+        if let index = command.lastIndex(of: "-vfsoverlay") { command.removeSubrange(index...index + 1) }
+        command += ["-dump-ast-format", "json"]
+        try await invokeCompiler(command, workingDirectory: workingDirectory, directory: directory, process: process)
+        guard let tree = try JSONSerialization.jsonObject(with: Data(contentsOf: ast)) as? [String: Any],
+              let items = tree["items"] as? [[String: Any]] else { throw unsupported }
+        return Set(try items.filter { $0["_kind"] as? String == "import_decl" }.map {
+            guard let range = $0["range"] as? [String: Int], let offset = range["start"] else { throw unsupported }
+            return offset
+        })
+    }
+
+    @MainActor
+    private func sourceText(original: String, entry: String, compiler: [String], workingDirectory: URL?,
+                            directory: URL, process: NativePreviewProcess) async throws -> String {
         var imports = ""
         var body = codeSnippet
         if codeSnippet.contains("import") {
             var statements = Data((original + "\n\n").utf8)
             let offset = statements.count
             statements.append(contentsOf: codeSnippet.utf8)
-            let source = try await sourceItems(statements, compiler: compiler, directory: directory, process: process)
+            let source = try await sourceItems(statements, compiler: compiler[0], directory: directory, process: process)
             let items = source.filter { $0.start >= offset }
             if items.contains(where: { $0.kind == "import" }) {
                 // Keep directives and newlines in both copies, including a conditional
@@ -131,9 +154,17 @@ struct NativeCodeSnippet: Decodable {
                 }
                 // Swift 6 diagnoses an implicit import if the file already imports
                 // the same module at a different access level, even for a single type.
+                let modules = Set(items.filter { $0.access == nil }.compactMap(\.module))
+                var existing = source.filter { item in
+                    item.start < offset && item.access != nil && item.module.map(modules.contains) == true
+                }
+                if !existing.isEmpty, original.contains("#if") {
+                    let active = try await activeImportOffsets(compiler, workingDirectory: workingDirectory, directory: directory, process: process)
+                    existing = existing.filter { $0.keyword.map(active.contains) == true }
+                }
                 for item in items.reversed() where item.access == nil {
                     if let module = item.module, let keyword = item.keyword, (item.start..<item.end).contains(keyword),
-                       let access = source.first(where: { $0.start < offset && $0.module == module && $0.access != nil })?.access {
+                       let access = existing.first(where: { $0.module == module })?.access {
                         declarations.insert(contentsOf: (access + " ").utf8, at: keyword)
                     }
                 }
@@ -201,6 +232,15 @@ struct NativeCodeSnippet: Decodable {
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
                          paths: CompilerPaths, process: NativePreviewProcess) async throws -> [URL] {
         var command = target.compileCommandLine
+        // Xcode resolves explicit imports before the snippet can introduce additional ones.
+        for index in command.indices.reversed() {
+            if command[index] == "-disable-implicit-swift-modules" {
+                command.remove(at: index)
+            } else if command[index] == "-Xcc", command.indices.contains(index + 1),
+                      ["-fno-implicit-modules", "-fno-implicit-module-maps"].contains(command[index + 1]) {
+                command.removeSubrange(index...index + 1)
+            }
+        }
         guard let primary = command.lastIndex(of: "-primary-file"), command.indices.contains(primary + 1),
               let file = target.url(for: paths.physical(command[primary + 1])),
               file.resolvingSymlinksInPath() == source.resolvingSymlinksInPath(),
@@ -211,11 +251,8 @@ struct NativeCodeSnippet: Decodable {
 
         let replacement = directory.appendingPathComponent("Snippet.swift")
         let mapping = directory.appendingPathComponent("Snippet.json")
-        let original = try String(contentsOf: source, encoding: .utf8)
-        let text = try await sourceText(original: original, entry: entry, compiler: command[0], directory: directory, process: process)
-        try text.write(to: replacement, atomically: true, encoding: .utf8)
+        let workingDirectory = target.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) }
         let primaryPath = command[primary + 1]
-        var roots = [["type": "file", "name": primaryPath, "external-contents": replacement.path]]
         command[overlay + 1] = mapping.path
         // Script globals use a different access convention when compiled as a library.
         // Every Swift caller must see it, including indirect callers in other source files.
@@ -232,29 +269,19 @@ struct NativeCodeSnippet: Decodable {
         if let index = command.lastIndex(of: "-serialize-diagnostics-path"), command.indices.contains(index + 1) {
             command[index + 1] = directory.appendingPathComponent("Snippet.dia").path
         }
+        let original = try String(contentsOf: source, encoding: .utf8)
+        let text = try await sourceText(original: original, entry: entry, compiler: command, workingDirectory: workingDirectory,
+            directory: directory, process: process)
+        try text.write(to: replacement, atomically: true, encoding: .utf8)
+        var roots = [["type": "file", "name": primaryPath, "external-contents": replacement.path]]
         if script != nil { command.remove(at: primary) }
         if !command.contains("-parse-as-library") { command.append("-parse-as-library") }
-        // Xcode resolves explicit imports before the snippet can introduce additional ones.
-        for index in command.indices.reversed() {
-            if command[index] == "-disable-implicit-swift-modules" {
-                command.remove(at: index)
-            } else if command[index] == "-Xcc", command.indices.contains(index + 1),
-                      ["-fno-implicit-modules", "-fno-implicit-module-maps"].contains(command[index + 1]) {
-                command.removeSubrange(index...index + 1)
-            }
-        }
-        let workingDirectory = target.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) }
-        let arguments = directory.appendingPathComponent("Snippet.rsp")
-        let flags = command.dropFirst().map { argument in
-            "\"" + argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
-        }
-        try flags.joined(separator: "\n").write(to: arguments, atomically: true, encoding: .utf8)
         let main = script.flatMap { _ in command.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" } }
         var scriptInput = main == primaryPath ? replacement : script
         while true {
             try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": roots]).write(to: mapping)
             do {
-                _ = try await process.run(command[0], ["@" + arguments.path], directory: workingDirectory)
+                try await invokeCompiler(command, workingDirectory: workingDirectory, directory: directory, process: process)
                 return retained + [object]
             } catch NativeRuntimeError.invocation(let diagnostic) {
                 guard let input = scriptInput, let main else {
@@ -267,6 +294,16 @@ struct NativeCodeSnippet: Decodable {
                 roots.append(["type": "file", "name": main, "external-contents": copy.path])
             }
         }
+    }
+
+    @MainActor
+    private func invokeCompiler(_ command: [String], workingDirectory: URL?, directory: URL, process: NativePreviewProcess) async throws {
+        let arguments = directory.appendingPathComponent("Snippet.rsp")
+        let flags = command.dropFirst().map { argument in
+            "\"" + argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        }
+        try flags.joined(separator: "\n").write(to: arguments, atomically: true, encoding: .utf8)
+        _ = try await process.run(command[0], ["@" + arguments.path], directory: workingDirectory)
     }
 
     // Only script globals have implicit main-actor isolation. Applying -default-isolation

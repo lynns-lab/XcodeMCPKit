@@ -95,6 +95,8 @@ destination. It compiles a temporary copy of the source with the snippet and
 runs it in a separate process. Simulator runs use a temporary device owned by
 the workspace. The snippet runs on the main actor and can use `try` and `await`.
 Standard input is closed, so `readLine()` returns `nil`.
+For console output over 32 MiB, `executionResults` reports the byte count
+and the path to a file containing the complete output on the host.
 The program's entry point does not run. If `main.swift` contains executable
 statements at the top level, move those statements into an entry point before
 running a snippet.

@@ -106,7 +106,8 @@ final class NativePreviewBuild {
         private func linkArguments(in raw: [String]) throws -> [(value: String, forwarded: Bool)] {
             let tool = raw.first.map { URL(filePath: $0).lastPathComponent }
             let syntax: NativePreviewBuildInputs.ResponseFileSyntax = tool == "swiftc" || tool == "swift" ? .swiftDriver : .llvmGNU
-            func expand(_ arguments: [String], visiting: Set<URL> = []) throws -> [String] {
+            func expand(_ arguments: [String], syntax: NativePreviewBuildInputs.ResponseFileSyntax,
+                        visiting: Set<URL> = []) throws -> [String] {
                 var expanded: [String] = []
                 for argument in arguments {
                     // Install names such as @rpath/Foo are literal linker operands.
@@ -122,11 +123,11 @@ final class NativePreviewBuild {
                         throw NativeRuntimeError.invocation("Recursive linker response file: \(file.path)")
                     }
                     let nested = try NativePreviewBuildInputs.responseArguments(Data(contentsOf: file), syntax: syntax)
-                    expanded += try expand(nested, visiting: visiting.union([path]))
+                    expanded += try expand(nested, syntax: syntax, visiting: visiting.union([path]))
                 }
                 return expanded
             }
-            let command = try expand(raw)
+            let command = try expand(raw, syntax: syntax)
             var result: [(value: String, forwarded: Bool)] = []
             var index = 0
             while index < command.count {
@@ -135,7 +136,8 @@ final class NativePreviewBuild {
                     result.append((command[index + 1], true))
                     index += 2
                 } else if argument.hasPrefix("-Wl,") {
-                    result += argument.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map { (String($0), true) }
+                    let forwarded = argument.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+                    result += try expand(forwarded, syntax: .llvmGNU).map { ($0, true) }
                     index += 1
                 } else {
                     result.append((argument, false))

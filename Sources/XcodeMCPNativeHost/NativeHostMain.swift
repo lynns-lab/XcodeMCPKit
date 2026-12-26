@@ -10,7 +10,7 @@ private struct HostArguments {
     var developerDirectory: String?
     var artifactsDirectory: String?
     var crashCacheDirectory: String?
-    var maxMessageBytes = 32 * 1024 * 1024
+    var maxMessageBytes = NativeMCPSession.defaultMessageBytes
     var sharesCompilationCache = false
     var includesGUIBridgeTools = false
     var help = false

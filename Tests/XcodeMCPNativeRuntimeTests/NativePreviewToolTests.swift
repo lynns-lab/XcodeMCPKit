@@ -12,8 +12,12 @@ struct NativePreviewToolTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("App.swift")
-        let original = "fileprivate let base = 40\n" + (script ? "" : """
+        let original = "fileprivate let base = 40\n" + (script ? "private import Foundation" : """
+        #if os(iOS)
         private import Foundation
+        #else
+        import Foundation
+        #endif
         struct Task {}
         struct Swift {}
         struct Darwin {}
@@ -111,9 +115,9 @@ struct NativePreviewToolTests {
             inputs = ["-swift-version", "6", "-parse-as-library", "-sanitize=address"]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
-            -Xlinker -force_load -Xlinker "\(archive.path)" "\(library.path)" "-Wl,-rpath,\(vendor.path)"
+            -force_load "\(archive.path)" "\(library.path)" -rpath "\(vendor.path)"
             """.write(to: flags, atomically: true, encoding: .utf8)
-            try #"@"Link Flags.rsp""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
+            try #""-Wl,@Link Flags.rsp""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
             link.append("@Outer.rsp")
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : App.addition"#
         }
