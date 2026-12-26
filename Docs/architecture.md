@@ -16,7 +16,7 @@ original installation.
 
 Each installation shares a headless host across MCP sessions. The server
 tracks the scheme, run destination, and test plan for each session.
-Standard crash tools use native tab IDs from a running GUI Xcode through
+Standard crash tools and `XcodeMessageSend` use native tab IDs from a running GUI Xcode through
 Apple's bridge. See [Workspace and tool usage](usage.md) for details.
 
 ## Recover from a disconnection

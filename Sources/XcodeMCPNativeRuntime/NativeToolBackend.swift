@@ -111,7 +111,9 @@ package final class NativeXcodeBackend: NativeToolBackend {
         let registered = try bridge.registeredActions()
         var nextActions: [String: NativeActionClass] = unsafe [:]
         var nextTools: [String: NativeTool] = [:]
-        let published = includesGUIBridgeTools ? names.union(GUIXcodeTools.names) : names.subtracting(GUIXcodeTools.names)
+        let published = includesGUIBridgeTools
+            ? names.union(GUIXcodeTools.supplementalNames)
+            : names.subtracting(GUIXcodeTools.names)
         for name in published.sorted() {
             guard let metadata = registered[name] else {
                 throw NativeRuntimeError.unsupportedContract("Public native tool '\(name)' is not registered")

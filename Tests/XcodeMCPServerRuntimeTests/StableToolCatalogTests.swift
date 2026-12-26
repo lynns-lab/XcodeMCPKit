@@ -3,8 +3,8 @@ import Testing
 @testable import XcodeMCPServerRuntime
 
 struct StableToolCatalogTests {
-    @Test(arguments: ["XcodeListWindows", "GetTopCrashIssues", "GetCrashIssueLogs"])
-    func appleCrashToolsPreserveGUIContextAndNativeSchemas(name: String) throws {
+    @Test(arguments: ["XcodeListWindows", "XcodeMessageSend", "GetTopCrashIssues", "GetCrashIssueLogs"])
+    func bridgeToolsPreserveGUIContextAndNativeSchemas(name: String) throws {
         let native = tool(name, properties: ["tabIdentifier": string, "bundle_id": string],
             required: [], extra: ["description": .string("Native GUI contract.")])
         let result = try XcodeToolCatalog.publicResult(from: catalog([native]), managementTools: [])

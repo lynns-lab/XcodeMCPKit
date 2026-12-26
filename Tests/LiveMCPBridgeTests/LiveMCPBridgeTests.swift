@@ -66,7 +66,7 @@ struct NativeHostLiveTests {
             #expect(!workspaces.isError)
             let documents = try await client.callTool("DocumentationSearch", arguments: ["query": "SwiftUI NavigationStack"])
             #expect(!documents.isError)
-            for name in ["XcodeListWindows", "GetTopCrashIssues", "GetCrashIssueLogs"] {
+            for name in ["XcodeListWindows", "XcodeMessageSend", "GetTopCrashIssues", "GetCrashIssueLogs"] {
                 #expect(!tools.contains { $0.name == name })
             }
             await client.close()
@@ -87,6 +87,11 @@ struct NativeHostLiveTests {
                 #expect(tools.contains { $0.name == "XcodeOpenWorkspace" })
                 for name in ["XcodeListWindows", "GetTopCrashIssues", "GetCrashIssueLogs"] {
                     #expect(tools.contains { $0.name == name })
+                }
+                if let messages = tools.first(where: { $0.name == "XcodeMessageSend" }) {
+                    let input = try #require(messages.inputSchema)
+                    #expect(input["properties"]?["workspaceIdentifier"] == nil)
+                    #expect(input["required"]?.arrayValue?.contains("tabIdentifier") == true)
                 }
                 #expect(tools.contains { $0.name == "DocumentationSearch" })
                 let documents = try await client.callTool("DocumentationSearch", arguments: ["query": "SwiftUI NavigationStack"])
