@@ -1266,8 +1266,10 @@ private func verificationStatus(
             return try? JSONDecoder().decode(MCPJSONValue.self, from: Data(text.utf8)).objectValue
         }.first
     switch toolName {
-    case "RunCodeSnippet" where object?["error"]?.objectValue != nil:
-        return .toolError
+    case "RunCodeSnippet":
+        // The fixture prints its localized title, so a successful run always has output.
+        guard object?["error"]?.objectValue == nil,
+              object?["executionResults"]?.stringValue?.isEmpty == false else { return .toolError }
     case "LocalizationPlanner" where object?["stepsFailed"]?.stringValue?.isEmpty == false:
         return .toolError
     case "StringCatalogReadMetadata":

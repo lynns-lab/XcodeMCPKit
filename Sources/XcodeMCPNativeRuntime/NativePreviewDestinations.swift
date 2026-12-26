@@ -102,7 +102,22 @@ final class NativePreviewDestinations {
         return preparation
     }
 
-    private func destinationInfo(_ destination: AnyObject, recipe: NativeSwiftValue, prepared: DestinationPreparation) throws -> Destination {
+    struct RunDestination {
+        let value: AnyObject
+        let identifier: String
+        let platformIdentifier: String?
+        let platform: NativePreviewPlatform?
+    }
+
+    func activeRunDestination(workspace: AnyObject) throws -> RunDestination {
+        guard let manager = try NativeObjCGetters.object(workspace, selector: "runContextManager"),
+              let destination = try NativeObjCGetters.object(manager, selector: "activeRunDestination") else {
+            throw NativeRuntimeError.invalidRequest("The workspace has no active run destination")
+        }
+        return try runDestination(destination)
+    }
+
+    private func runDestination(_ destination: AnyObject) throws -> RunDestination {
         let device = try NativeObjCGetters.object(destination, selector: "targetDevice")
         let sdk = try NativeObjCGetters.object(destination, selector: "targetSDK")
         let platform = try sdk.flatMap { try NativeObjCGetters.object($0, selector: "platform") }
@@ -117,6 +132,12 @@ final class NativePreviewDestinations {
             let getter = try runtime.object(destination).resolveAndWait(.objc(.method("isMacCatalyst", as: (() -> Bool).self)))
             isMacCatalyst = try unsafe getter.unsafeInvoke()
         } else { isMacCatalyst = false }
+        return RunDestination(value: destination, identifier: identifier, platformIdentifier: platformIdentifier,
+            platform: NativePreviewPlatform(platformIdentifier: platformIdentifier, isMacCatalyst: isMacCatalyst))
+    }
+
+    private func destinationInfo(_ destination: AnyObject, recipe: NativeSwiftValue, prepared: DestinationPreparation) throws -> Destination {
+        let run = try runDestination(destination)
         let properties = try unsafe prepared.properties.unsafeInvoke(on: recipe)
         let nativePlatform = try unsafe prepared.platform.unsafeInvoke(on: properties)
         let nativeIdentifier = try unsafe prepared.identifier.unsafeInvoke(on: properties)
@@ -126,9 +147,8 @@ final class NativePreviewDestinations {
         let previewIdentifier = try unsafe prepared.identifierString.unsafeInvoke(on: nativeIdentifier)
         let platformName = try unsafe prepared.platformName.unsafeInvoke(on: nativePlatform)
         let systemVersion = try unsafe prepared.versionString.unsafeInvoke(on: version)
-        return Destination(value: destination, recipe: recipe, identifier: identifier, previewIdentifier: previewIdentifier,
-                           platformIdentifier: platformIdentifier,
-                           previewPlatform: NativePreviewPlatform(platformIdentifier: platformIdentifier, isMacCatalyst: isMacCatalyst),
+        return Destination(value: destination, recipe: recipe, identifier: run.identifier, previewIdentifier: previewIdentifier,
+                           platformIdentifier: run.platformIdentifier, previewPlatform: run.platform,
                            platformName: platformName,
                            deviceModelName: model, systemVersion: systemVersion)
     }

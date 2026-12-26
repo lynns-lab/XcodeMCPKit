@@ -172,11 +172,18 @@ final class NativePreviewBuild {
         return buildable.isEqual(runnable)
     }
 
-    func build(workspace: AnyObject, destination selection: NativePreviewDestinations.Selection, source: URL) async throws -> Result {
+    private struct SchemeBuild {
+        let scheme: AnyObject
+        let runnable: AnyObject?
+        let buildables: NativeSwiftValue
+        let operation: AnyObject
+        let descriptions: NativeSwiftValue
+        let startedAt: Date
+        let completedAt: Date
+    }
+
+    private func buildScheme(workspace: AnyObject, destination: AnyObject, image: URL) async throws -> SchemeBuild {
         try Task.checkCancellation()
-        let info = selection.selected
-        let destination = info.value
-        let image = installation.framework("PreviewsIDEAPI", in: "PlugIns")
         let buildSystem = try await runtime.resolve(.swift(.type("PreviewsIDEAPI.BuildSystem")), in: .path(image))
         let buildables = try await buildSystem.resolve(
             .swift(
@@ -193,7 +200,6 @@ final class NativePreviewBuild {
         defer { clients[identifier] = nil }
 
         let perform = try await prepare(workspace: workspace)
-        let workspaceBuilder = try? selection.workspaceBuilder()
         try Task.checkCancellation()
         // Match BuildSystem.buildScheme: capture the selection before the task can update the model.
         guard let manager = try NativeObjCGetters.object(workspace, selector: "runContextManager"),
@@ -221,14 +227,51 @@ final class NativePreviewBuild {
         try checkBuildResults(operations)
         let descriptions = try await targetDescriptions(for: selectedBuildables, workspace: workspace, priorBuild: priorBuild, image: image)
         try Task.checkCancellation()
-        let records = try await targets(descriptions, buildables: selectedBuildables, image: image, runnable: runnable, priorBuild: priorBuild,
-            workspace: workspace, source: source, platform: info.previewPlatform, scheme: scheme, destination: destination)
+        return SchemeBuild(scheme: scheme, runnable: runnable, buildables: selectedBuildables, operation: priorBuild,
+            descriptions: descriptions, startedAt: buildStartedAt, completedAt: buildCompletedAt)
+    }
+
+    func snippetTarget(workspace: AnyObject, destination: AnyObject, platform: NativePreviewPlatform, source: URL) async throws -> Target {
+        let image = installation.framework("PreviewsIDEAPI", in: "PlugIns")
+        let build = try await buildScheme(workspace: workspace, destination: destination, image: image)
+        let records = try await targetRecords(build.descriptions, image: image, runnable: build.runnable)
+        let file = source.resolvingSymlinksInPath()
+        let matches = records.filter { record in
+            NativePreviewPlatform(sdkRoot: record.target.sdkRoot, sdkVariant: record.target.sdkVariant) == platform
+                && record.target.sourceFiles.contains { $0.resolvingSymlinksInPath() == file }
+        }
+        guard !matches.isEmpty else {
+            throw NativeRuntimeError.invalidRequest("The active scheme did not build \(source.path)")
+        }
+        let runnable = matches.filter { $0.target.isRunnable }
+        let candidates = runnable.isEmpty ? matches : runnable
+        guard candidates.count == 1, let record = candidates.first else { throw NativePipelineRequired() }
+        var target = record.target
+        target.compileCommandLine = try await compileCommandLine(for: record, priorBuild: build.operation,
+            workspace: workspace, source: source, image: image)
+        if let output = target.outputURL, try NativePreviewBinary.isStaticLibrary(at: output) {
+            let graph = try await dependencies(for: record, records: records, buildables: build.buildables, image: image,
+                priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination)
+            target.dependencies = graph.linkDependencies
+            target.resourceURLs = graph.resources
+        }
+        return target
+    }
+
+    func build(workspace: AnyObject, destination selection: NativePreviewDestinations.Selection, source: URL) async throws -> Result {
+        let info = selection.selected
+        let image = installation.framework("PreviewsIDEAPI", in: "PlugIns")
+        let workspaceBuilder = try? selection.workspaceBuilder()
+        let build = try await buildScheme(workspace: workspace, destination: info.value, image: image)
+        let records = try await targets(build.descriptions, buildables: build.buildables, image: image,
+            runnable: build.runnable, priorBuild: build.operation, workspace: workspace, source: source,
+            platform: info.previewPlatform, scheme: build.scheme, destination: info.value)
         var result = Result(targets: records.targets, previewRoots: records.previewRoots, destinationIdentifier: info.identifier,
                       previewDestinationIdentifier: info.previewIdentifier,
                       platformIdentifier: info.platformIdentifier, previewPlatform: info.previewPlatform,
                       platformName: info.platformName, deviceModelName: info.deviceModelName, systemVersion: info.systemVersion)
-        result.buildStartedAt = buildStartedAt
-        result.buildCompletedAt = buildCompletedAt
+        result.buildStartedAt = build.startedAt
+        result.buildCompletedAt = build.completedAt
         result.workspaceBuilder = workspaceBuilder
         do {
             var compilerCommands: [NativePreviewBuildInputs.CompilerCommand] = []
@@ -240,7 +283,7 @@ final class NativePreviewBuild {
                 }
                 pendingInputs += target.dependencies
             }
-            if let inputs = try await declaredInputs(for: selectedBuildables, workspace: workspace, priorBuild: priorBuild,
+            if let inputs = try await declaredInputs(for: build.buildables, workspace: workspace, priorBuild: build.operation,
                 compilerCommands: compilerCommands) {
                 result.declaredInputFiles = inputs.files
                 result.missingInputFiles = inputs.missing

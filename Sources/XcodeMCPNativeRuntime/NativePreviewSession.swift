@@ -25,6 +25,11 @@ final class NativePreviewSession {
         let identifier: String
         let systemVersion: String?
 
+        init(identifier: String, systemVersion: String?) {
+            self.identifier = identifier
+            self.systemVersion = systemVersion
+        }
+
         init(_ build: NativePreviewBuild.Result) {
             identifier = build.destinationIdentifier
             systemVersion = build.systemVersion
@@ -232,6 +237,17 @@ final class NativePreviewSession {
             self.simulatorDestination = nil
             self.installedApplications.removeAll()
         }
+    }
+
+    func runSnippet(_ program: NativeCodeSnippet.Program, destination: String, process: NativePreviewProcess) async throws -> String {
+        if simulatorDestination?.identifier != destination || simulator == nil {
+            if simulator != nil { try await resetStages(process: process) }
+            try await prepareSimulator(destination: .init(identifier: destination, systemVersion: nil),
+                platformName: nil, deviceModelName: nil, process: process)
+        }
+        guard let simulator else { throw NativeRuntimeError.unavailable("No Simulator is running for the snippet") }
+        let child = Dictionary(uniqueKeysWithValues: program.environment.map { ("SIMCTL_CHILD_" + $0.key, $0.value) })
+        return try await process.xcrun(simctlArguments + ["spawn", simulator.identifier, program.executable.path], environment: child)
     }
 
     func prepareSimulator(destination: NativePreviewDestinations.Destination,

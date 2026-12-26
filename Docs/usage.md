@@ -80,6 +80,25 @@ Simulator; code, resource, or destination changes invalidate the corresponding
 state. Failure, timeout, cancellation, workspace close, and host shutdown clean up
 those headless resources.
 
+## Run a Swift snippet
+
+Pass `RunCodeSnippet` the `workspaceIdentifier`, the file's path in the project
+navigator as `sourceFilePath`, a `purpose`, and the Swift statements in
+`codeSnippet`. The snippet can read `fileprivate` declarations in that file.
+Read `executionResults` for console output. On failure, check `isError` and
+the diagnostic in `error`.
+
+The headless host builds the selected scheme for the active Mac or Simulator
+destination. It compiles a temporary copy of the source with the snippet and
+runs it in a separate process. Simulator runs use a temporary device owned by
+the workspace. The snippet runs on the main actor and can use `try` and `await`.
+The program's entry point does not run. If `main.swift` contains executable
+statements at the top level, move those statements into an entry point before
+running a snippet.
+
+When the destination or compiler does not support this path, the host uses
+Xcode's native action. The host never retries code that has started running.
+
 ## Device and launch sessions
 
 `RunProject` returns a `launchSessionReference`. Pass it to `GetConsoleOutput`

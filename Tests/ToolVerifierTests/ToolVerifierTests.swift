@@ -61,6 +61,7 @@ struct ToolVerifierTests {
     }
 
     @Test(arguments: [
+        ("RunCodeSnippet", ["executionResults": ""]),
         ("RunCodeSnippet", ["error": ["message": "Unknown Error", "summary": ""]]),
         ("LocalizationPlanner", ["stepsFailed": "Catalog sync failed"]),
         ("StringCatalogReadMetadata", ["metadata": [], "unresolvedKeys": ["verifier.title"]]),

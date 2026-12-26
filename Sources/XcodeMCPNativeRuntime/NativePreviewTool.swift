@@ -109,6 +109,68 @@ final class NativePreviewTool {
         // available when the direct renderer cannot bind its input contract.
         catch is ABIResolutionError { return try await native() }
         catch NativeRuntimeError.unsupportedContract { return try await native() }
+        return start(request: request, message: "Building the preview target...") { continuation in
+            if parameters.requiresNativePipeline {
+                try await self.relayNative(native, continuation: continuation)
+                return
+            }
+            try await self.produce(timeout: parameters.timeout, name: "Preview rendering", continuation: continuation, native: native) {
+                guard let workspace = parameters.workspaceIdentifier else {
+                    throw NativeRuntimeError.invalidRequest("A workspaceIdentifier is required")
+                }
+                let artifacts = URL(filePath: parameters.artifacts, directoryHint: .isDirectory)
+                let result = try await self.withSession(workspace: workspace, artifacts: artifacts, artifactsRoot: artifactsRoot) { session in
+                    let prepared = try await self.prepare(parameters, session: session)
+                    return try await self.renderApp(parameters, prepared: prepared, session: session)
+                }
+                return Self.formatResult(result, outputSchema: outputSchema)
+            }
+        }
+    }
+
+    func runCodeSnippet(input: Data, context: NativeToolContext,
+                        native: @escaping @MainActor @Sendable () async throws -> AsyncStream<Data>) async throws -> AsyncStream<Data> {
+        guard let snippet = try? JSONDecoder().decode(NativeCodeSnippet.self, from: input) else { return try await native() }
+        return start(request: context.artifactsDirectory, message: "Building the snippet target...") { continuation in
+            do {
+                try await self.produce(timeout: snippet.timeout ?? 600, name: "Snippet execution", continuation: continuation, native: native) {
+                    try await self.run(snippet, context: context)
+                }
+            } catch {
+                if Task.isCancelled { throw error }
+                continuation.yield(try self.event("error", .object(["error": .object([
+                    "message": .string("Could not run the snippet in \(snippet.sourceFilePath)"),
+                    "summary": .string(String(describing: error)),
+                ])])))
+            }
+        }
+    }
+
+    private func run(_ snippet: NativeCodeSnippet, context: NativeToolContext) async throws -> JSONValue {
+        let workspace = try await workspace(snippet.workspaceIdentifier)
+        try await NativeWorkspaceRegistry.waitForSourcePackages(in: workspace)
+        let source = try await definitions.sourceURL(snippet.sourceFilePath, workspace: workspace)
+        let destination = try destinations.activeRunDestination(workspace: workspace)
+        guard let platform = destination.platform else { throw NativePipelineRequired() }
+        let target = try await builder.snippetTarget(workspace: workspace, destination: destination.value,
+            platform: platform, source: source)
+        return try await Self.withStagedDirectory(in: context.artifactsDirectory) { directory in
+            let process = NativePreviewProcess(installation: self.installation, artifacts: directory)
+            let program = try await snippet.build(source: source, target: target, platform: platform, directory: directory, process: process)
+            if !platform.isSimulator {
+                let output = try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
+                return .object(["executionResults": .string(output)])
+            }
+            return try await self.withSession(workspace: snippet.workspaceIdentifier, artifacts: context.artifactsDirectory,
+                artifactsRoot: context.artifactsRoot) { session in
+                let output = try await session.runSnippet(program, destination: destination.identifier, process: process)
+                return .object(["executionResults": .string(output)])
+            }
+        }
+    }
+
+    private func start(request: URL?, message: String,
+                       operation: @escaping @MainActor (AsyncStream<Data>.Continuation) async throws -> Void) -> AsyncStream<Data> {
         let identifier = UUID()
         let stream = AsyncStream<Data>.makeStream()
         let task = Task { @MainActor in
@@ -118,10 +180,9 @@ final class NativePreviewTool {
             }
             do {
                 stream.continuation.yield(try event("update", .object([
-                    "message": .string("Building the preview target..."), "progress": .number(.int(10)), "total": .number(.int(100)),
+                    "message": .string(message), "progress": .number(.int(10)), "total": .number(.int(100)),
                 ])))
-                try await produce(parameters, artifactsRoot: artifactsRoot, outputSchema: outputSchema,
-                    continuation: stream.continuation, native: native)
+                try await operation(stream.continuation)
             } catch {
                 if !Task.isCancelled {
                     stream.continuation.yield(errorEvent(error))
@@ -182,22 +243,18 @@ final class NativePreviewTool {
         }
     }
 
-    private func produce(_ input: Input, artifactsRoot: URL, outputSchema: JSONValue?, continuation: AsyncStream<Data>.Continuation,
-                         native: @escaping @MainActor @Sendable () async throws -> AsyncStream<Data>) async throws {
-        if input.requiresNativePipeline {
-            try await relayNative(native, continuation: continuation)
-            return
-        }
-        let result: JSONValue? = try await Self.withTimeout(seconds: input.timeout) {
-            do {
-                return try await self.render(input, artifactsRoot: artifactsRoot)
-            } catch is NativePipelineRequired {
+    private func produce(timeout: Int, name: String, continuation: AsyncStream<Data>.Continuation,
+                         native: @escaping @MainActor @Sendable () async throws -> AsyncStream<Data>,
+                         operation: @escaping @MainActor @Sendable () async throws -> JSONValue) async throws {
+        let result: JSONValue? = try await Self.withTimeout(seconds: timeout, name: name) {
+            do { return try await operation() }
+            catch is NativePipelineRequired {
                 try await self.relayNative(native, continuation: continuation)
                 return nil
             }
         }
         try Task.checkCancellation()
-        if let result { continuation.yield(try event("completed", Self.formatResult(result, outputSchema: outputSchema))) }
+        if let result { continuation.yield(try event("completed", result)) }
     }
 
     private func relayNative(_ native: @MainActor @Sendable () async throws -> AsyncStream<Data>,
@@ -215,7 +272,8 @@ final class NativePreviewTool {
         case timer(any Error)
     }
 
-    static func withTimeout<Output: Sendable>(seconds: Int, operation: @escaping @MainActor @Sendable () async throws -> Output) async throws -> Output {
+    static func withTimeout<Output: Sendable>(seconds: Int, name: String = "Preview rendering",
+                                              operation: @escaping @MainActor @Sendable () async throws -> Output) async throws -> Output {
         let result = await withTaskGroup(of: TimedResult<Output>.self, returning: Result<Output, any Error>.self) { group in
             group.addTask {
                 do {
@@ -225,7 +283,7 @@ final class NativePreviewTool {
             group.addTask {
                 do {
                     try await Task.sleep(for: .seconds(seconds))
-                    return .timer(NativeRuntimeError.invocation("Preview rendering exceeded \(seconds) seconds"))
+                    return .timer(NativeRuntimeError.invocation("\(name) exceeded \(seconds) seconds"))
                 } catch { return .timer(error) }
             }
             defer { group.cancelAll() }
@@ -362,8 +420,8 @@ final class NativePreviewTool {
             inputs: inputs, generatedInputs: generatedInputs)
     }
 
-    private func render(_ input: Input, artifactsRoot: URL) async throws -> JSONValue {
-        guard let workspace = input.workspaceIdentifier else { throw NativeRuntimeError.invalidRequest("A workspaceIdentifier is required") }
+    private func withSession(workspace: String, artifacts: URL, artifactsRoot: URL,
+                             operation: @escaping @MainActor (NativePreviewSession) async throws -> JSONValue) async throws -> JSONValue {
         let identifier = UUID()
         let task = Task { @MainActor in
             try await self.renderQueue.withAccess(to: workspace) {
@@ -371,16 +429,12 @@ final class NativePreviewTool {
                 let session: NativePreviewSession
                 if let existing = self.sessions[workspace] { session = existing }
                 else {
-                    let directory = URL(filePath: input.artifacts, directoryHint: .isDirectory)
-                        .appendingPathComponent("PreviewSession-\(UUID().uuidString)", isDirectory: true)
+                    let directory = artifacts.appendingPathComponent("PreviewSession-\(UUID().uuidString)", isDirectory: true)
                     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
                     session = NativePreviewSession(directory: directory, artifactsRoot: artifactsRoot)
                     self.sessions[workspace] = session
                 }
-                do {
-                    let prepared = try await self.prepare(input, session: session)
-                    return try await self.renderApp(input, prepared: prepared, session: session)
-                }
+                do { return try await operation(session) }
                 catch {
                     let original = error
                     let cleanup = Task { @MainActor in try await session.close(installation: self.installation) }

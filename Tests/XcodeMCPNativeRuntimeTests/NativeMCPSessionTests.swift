@@ -346,6 +346,22 @@ struct NativeMCPSessionTests {
         }
     }
 
+    @Test func snippetCompilationFailureKeepsTheNativeDiagnosticAndFailsTheCall() async throws {
+        try await withNativeSession { harness in
+            _ = try await harness.initialize()
+            try await harness.call("RunCodeSnippet", id: "snippet")
+            let execution = try await harness.backend.nextExecution()
+            let output = JSONValue.object(["error": .object([
+                "message": .string("Failed to build App.swift"), "summary": .string("Cannot find 'unknown' in scope"),
+                "detailsPath": .string("/diagnostics.txt"),
+            ])])
+            try execution.complete(output)
+            let response = try await harness.nextMessage()
+            #expect(try nativeTestField(response, "result", "isError") == .bool(true))
+            #expect(try nativeTestField(response, "result", "structuredContent") == output)
+        }
+    }
+
     @Test func completedOutputDoesNotChangeTheMeaningOfAnErrorField() async throws {
         try await withNativeSession { harness in
             _ = try await harness.initialize()

@@ -34,7 +34,8 @@ struct NativeHostLiveTests {
             .target(name: "PackageWorkspaceProbe", dependencies: [.product(name: "SlowDependency", package: "Dependency")])
         ])
         """.write(to: manifest, atomically: true, encoding: .utf8)
-        try "public let value = 1".write(to: source, atomically: true, encoding: .utf8)
+        let contents = "import SlowDependency\nfileprivate let value = 41\n"
+        try contents.write(to: source, atomically: true, encoding: .utf8)
 
         let client = try await XcodeMCP(configuration: .init(transport: .nativeHost(), requestTimeout: .seconds(120)))
         do {
@@ -49,6 +50,15 @@ struct NativeHostLiveTests {
             let schemes = try await client.callTool("XcodeListSchemes", arguments: ["workspaceIdentifier": .string(manifest.path)])
             #expect(!schemes.isError)
             #expect(schemes.structuredContent?["activeSchemeName"] == .string("PackageWorkspaceProbe"))
+            let snippet = try await client.callTool("RunCodeSnippet", arguments: [
+                "workspaceIdentifier": .string(manifest.path),
+                "sourceFilePath": "PackageWorkspaceProbe/Sources/PackageWorkspaceProbe/Probe.swift",
+                "purpose": "Read a file-private value and its package dependency",
+                "codeSnippet": "print(value + dependencyValue)",
+            ])
+            #expect(!snippet.isError)
+            #expect(snippet.structuredContent?["executionResults"] == .string("42\n"))
+            #expect(try String(contentsOf: source, encoding: .utf8) == contents)
             await client.close()
         } catch {
             await client.close()

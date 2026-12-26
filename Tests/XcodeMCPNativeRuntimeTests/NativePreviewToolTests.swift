@@ -6,6 +6,64 @@ import XcodeMCPWire
 @Suite
 @MainActor
 struct NativePreviewToolTests {
+    @Test(arguments: [false, true])
+    func snippetUsesTheSelectedFileWithoutRunningTheAppOrOverwritingItsProducts(script: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Snippet \(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("App.swift")
+        let original = "fileprivate let base = 40\n" + (script ? "" : """
+        @main struct App {
+            static let addition = 2
+            static func main() { print("app entry point") }
+        }
+        """)
+        let main = root.appendingPathComponent("main.swift")
+        if script { try "let addition = 2".write(to: main, atomically: true, encoding: .utf8) }
+        try original.write(to: source, atomically: true, encoding: .utf8)
+        let object = root.appendingPathComponent("App.o")
+        let diagnostics = root.appendingPathComponent("App.dia")
+        let overlay = root.appendingPathComponent("App.json")
+        let product = root.appendingPathComponent("App")
+        let objects = script ? [object, root.appendingPathComponent("main.o")] : [object]
+        let products = objects + [diagnostics, overlay, product]
+        for file in products { try Data("original".utf8).write(to: file) }
+        let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let compiler = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let developer = try await previewBinaryOutput("/usr/bin/xcode-select", ["-p"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let installation = try NativeXcodeInstallation(developerDirectory: URL(filePath: developer))
+        let primary = script ? "/^source/App.swift" : source.path
+        var inputs = ["-parse-as-library"]
+        if script {
+            let mapping = root.appendingPathComponent("prefix-map.json")
+            let remap = ["type": "directory-remap", "name": "/^source", "external-contents": root.path]
+            try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [remap]]).write(to: mapping)
+            inputs = ["/^source/main.swift", "-cache-replay-prefix-map", "/^source", root.path, "-vfsoverlay", mapping.path]
+        }
+        let target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", object.path, "-o", product.path],
+            linkerWorkingDirectory: root.path, objectFiles: objects, sourceFiles: script ? [source, main] : [source],
+            debugDylibEnabled: false, isRunnable: true, compileCommandLine: [compiler, "-frontend", "-c"] + inputs + [
+                "-primary-file", primary, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
+                "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
+                "-serialize-diagnostics-path", diagnostics.path, "-o", object.path, "-vfsoverlay", overlay.path])
+        let addition = script ? "addition" : "App.addition"
+        let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
+            codeSnippet: "await Task.yield()\nprint(#filePath, base + \(addition))", purpose: "Read a file-private value", timeout: nil)
+        let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+            let process = NativePreviewProcess(installation: installation, artifacts: directory)
+            let program = try await snippet.build(source: source, target: target, platform: .macOS, directory: directory, process: process)
+            return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
+        }
+        #expect(output == "\(primary) 42\n")
+        #expect(try String(contentsOf: source, encoding: .utf8) == original)
+        for file in products {
+            #expect(try String(contentsOf: file, encoding: .utf8) == "original")
+        }
+    }
+
     @Test func previewResultMatchesTheAdvertisedOutputContract() {
         let result: JSONValue = .object([
             "previewSnapshotPath": .string("/preview.png"),

@@ -143,7 +143,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
         if Self.bypassesCrashWorkspace(name, arguments: arguments) {
             return NativeExecutionResource()
         }
-        let heavy = ["BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "RenderPreview"].contains(name)
+        let heavy = ["BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "RenderPreview", "RunCodeSnippet"].contains(name)
         if name == "XcodeOpenWorkspace", case .string(let path) = arguments["path"] {
             return NativeExecutionResource(workspace: try workspaces.executionKey(for: path), heavy: heavy)
         }
@@ -230,17 +230,21 @@ package final class NativeXcodeBackend: NativeToolBackend {
         guard let action = unsafe actions[name] else {
             throw NativeRuntimeError.invalidRequest("Unknown native tool '\(name)'")
         }
-        if isPreview {
-            let outputSchema: JSONValue?
-            if case .object(let descriptor) = tools[name]?.descriptor { outputSchema = descriptor["outputSchema"] }
-            else { outputSchema = nil }
-            return try unsafe await previewTool.execute(inputType: scope.inputType(for: action), input: input,
-                artifactsRoot: context.artifactsRoot, request: context.artifactsDirectory, outputSchema: outputSchema) { [self] in
+        if isPreview || name == "RunCodeSnippet" {
+            let native: @MainActor @Sendable () async throws -> AsyncStream<Data> = { [self] in
                 guard let action = unsafe actions[name] else {
                     throw NativeRuntimeError.invalidRequest("Unknown native tool '\(name)'")
                 }
                 return try unsafe await bridge.execute(action: action, input: input, context: context)
             }
+            if name == "RunCodeSnippet" {
+                return try await previewTool.runCodeSnippet(input: input, context: context, native: native)
+            }
+            let outputSchema: JSONValue?
+            if case .object(let descriptor) = tools[name]?.descriptor { outputSchema = descriptor["outputSchema"] }
+            else { outputSchema = nil }
+            return try unsafe await previewTool.execute(inputType: scope.inputType(for: action), input: input,
+                artifactsRoot: context.artifactsRoot, request: context.artifactsDirectory, outputSchema: outputSchema, native: native)
         }
         return try unsafe await bridge.execute(action: action, input: input, context: context)
     }
