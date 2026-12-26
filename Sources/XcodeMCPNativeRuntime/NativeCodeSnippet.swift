@@ -1104,17 +1104,20 @@ struct NativeCodeSnippet: Decodable {
                 } else if flag == "-rdynamic" {
                     // Clang translates this driver option before invoking ld.
                     arguments.append("-export_dynamic")
-                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol"].contains(flag), flags.indices.contains(index + 1) {
-                    arguments += [flag, flags[index + 1]]
+                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-sectalign",
+                           "-add_empty_section", "-rename_section", "-rename_segment"].contains(flag) {
+                    let end = index + NativePreviewBuild.Target.nonInputOperandCount(for: flag)
+                    if flags.indices.contains(end) { arguments += flags[index...end] }
                 } else if ["-exported_symbols_list", "-unexported_symbols_list"].contains(flag),
                           flags.indices.contains(index + 1), let list = owner.url(for: flags[index + 1]) {
                     arguments += [flag, paths.physical(list.path)]
+                } else if ["-move_to_ro_segment", "-move_to_rw_segment"].contains(flag),
+                          flags.indices.contains(index + 2), let list = owner.url(for: flags[index + 2]) {
+                    arguments += [flag, flags[index + 1], paths.physical(list.path)]
                 } else if flag == "-sectcreate", flags.indices.contains(index + 3),
                           let file = owner.url(for: flags[index + 3]) {
                     if flags[index + 1] == "__TEXT" { simulatorSections[flags[index + 2]] = nil }
                     arguments += [flag, flags[index + 1], flags[index + 2], paths.physical(file.path)]
-                } else if flag == "-sectalign", flags.indices.contains(index + 3) {
-                    arguments += flags[index...index + 3]
                 } else if flag == "-alias", flags.indices.contains(index + 2) {
                     // Xcode's debug dylib entry point belongs to the app launcher.
                     if flags[index + 2] != "___debug_main_executable_dylib_entry_point" {
@@ -1206,6 +1209,14 @@ struct NativeCodeSnippet: Decodable {
             for path in owner.compilerSearchPaths { addSearchPath(path) }
         }
         for path in dependencies.searchPaths { addSearchPath(path) }
+        // A standalone archive or relocatable object has no final driver
+        // command. Its autolinks still use the consumer's search environment.
+        if !hosted, !target.inheritedLibraryPaths.isEmpty, let output = target.outputURL,
+           try NativePreviewBinary.isStaticLibrary(at: output, architecture: target.architecture) {
+            for directory in target.inheritedLibraryPaths {
+                if let path = target.url(for: directory) { addSearchPath(("-L", path)) }
+            }
+        }
         for library in dependencies.libraries { arguments += library.linkerArguments }
         func link(_ file: URL) throws {
             guard linked.insert(file.resolvingSymlinksInPath()).inserted else { return }
@@ -1268,7 +1279,10 @@ struct NativeCodeSnippet: Decodable {
                 command.insert(contentsOf: ["-Xclang-linker", "-fsanitize=" + sanitizers.joined(separator: ",")], at: runtimeIndex)
             }
             do {
-                _ = try await process.run("/usr/bin/xcrun", command, directory: directory, errorLog: trace)
+                // The response file already includes inherited directories in
+                // their original order. Clang would put them before the file.
+                _ = try await process.run("/usr/bin/xcrun", command, environment: ["LIBRARY_PATH": ""],
+                    directory: directory, errorLog: trace)
                 // A prebuilt dylib may need another library at launch even if
                 // the first link could resolve all its direct inputs.
                 if hasDependencies {

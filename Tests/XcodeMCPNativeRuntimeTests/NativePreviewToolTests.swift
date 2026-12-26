@@ -211,10 +211,20 @@ struct NativePreviewToolTests {
             -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -needed_framework Marker
             -L "\(vendor.path)" "\(vendor.path)/libFirst.a" -lSecond
             -alias _sourceValue _aliasedValue -dead_strip -unexported_symbol _privateEntry
+            -init _registerValue -rename_section __VALUES __input __CONFIG __table -rename_segment __CONFIG __APP
             """.write(to: flags, atomically: true, encoding: .utf8)
             try #""-Wl,@Link Flags.rsp" -o "\#(product.path)""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
             let generated = root.appendingPathComponent("Generated Link.cpp")
-            try #"extern "C" int linkedValue() { return LINK_SETTING; }"#.write(to: generated, atomically: true, encoding: .utf8)
+            try """
+            #include <mach-o/getsect.h>
+            #include <mach-o/ldsyms.h>
+            __attribute__((used,section("__VALUES,__input"))) int value;
+            extern "C" void registerValue() { value = LINK_SETTING; }
+            extern "C" int linkedValue() {
+                unsigned long size = 0;
+                return getsectiondata(&_mh_execute_header, "__APP", "__table", &size) ? value : -1;
+            }
+            """.write(to: generated, atomically: true, encoding: .utf8)
             link += ["-iframework", vendor.path, "-Wp,-dependency-file," + dependenciesFile.path + ",-MT,Link,-DLINK_SETTING=7",
                      "-MMD", "-MF", dependenciesFile.path,
                      "-MJ", references.path, "--serialize-diagnostics", diagnostics.path, "-ftime-trace=" + optimizationRecord.path,
@@ -611,12 +621,14 @@ struct NativePreviewToolTests {
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.o", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang", "-F", "Driver", "-Wl,-F,Forwarded", "Main.o", "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
+                "-Wl,-L,Last", "-L", "First", "-Xarch_arm64", "-Wl,-L,Scoped",
                 "-Wl,-platform_version,macos,15.4,27.3,-headerpad,0x2000,-compatibility_version,1.0,-current_version,1.1",
                 "-Xarch_arm64", "Omitted.o", "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a", "-o", "Host.o"],
-            linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false)
+            linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false,
+            inheritedLibraryPaths: ["Env", "Other"])
         let inputs = try target.linkedInputs()
         #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a"])
-        #expect(inputs.searchPaths.map(\.url.lastPathComponent) == ["Forwarded", "Driver"])
+        #expect(inputs.searchPaths.map(\.url.lastPathComponent) == ["First", "Scoped", "Env", "Other", "Forwarded", "Last", "Driver"])
     }
 
     @Test func clangOnlyTranslatesStandardLibraryRequestsInTheDriver() throws {

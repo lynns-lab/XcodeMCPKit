@@ -129,6 +129,7 @@ final class NativePreviewBuild {
         var swiftLinkOptions = SwiftLinkOptions()
         var clangWorkingDirectory: URL?
         var buildManifest: URL?
+        var inheritedLibraryPaths: [String] = []
 
         var objectFiles: [URL] { objects.map(\.file) }
         var sourceFiles: Set<URL> { Set(objects.flatMap(\.sources)) }
@@ -345,7 +346,16 @@ final class NativePreviewBuild {
 
         private func linkedInputs(in rawCommand: [String], fileList: (String, [String]) throws -> [String]) throws -> LinkInputs {
             let driverArguments = try linkArguments(in: rawCommand).arguments
-            let arguments = Self.linkerOrder(driverArguments).map { driverArguments[$0] }
+            // Darwin Clang inserts LIBRARY_PATH after driver -L and -Xarch
+            // arguments and before the ordinary inputs forwarded to ld.
+            var effective = driverArguments
+            if !inheritedLibraryPaths.isEmpty, let driver = driverArguments.first,
+               !Self.linkTools.contains(URL(filePath: driver.value).lastPathComponent) {
+                let firstInput = driverArguments.dropFirst().firstIndex { $0.destination != .architectureLinker }
+                let inherited = inheritedLibraryPaths.map { LinkArgument("-L" + $0, .linker) }
+                effective.insert(contentsOf: inherited, at: firstInput ?? effective.endIndex)
+            }
+            let arguments = Self.linkerOrder(effective).map { effective[$0] }
             let command = arguments.map(\.value)
             var items: [LinkInput] = []
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
@@ -1103,6 +1113,10 @@ final class NativePreviewBuild {
         }
         var result: [TargetRecord] = []
         let manifest = try? await buildManifest(workspace: workspace, priorBuild: priorBuild)
+        let libraryPath = ProcessInfo.processInfo.environment["LIBRARY_PATH"] ?? ""
+        let inherited = libraryPath.isEmpty ? [] : libraryPath.split(separator: ":", omittingEmptySubsequences: false).map {
+            $0.isEmpty ? "." : String($0)
+        }
         for (buildable, records) in entries {
             let isRunnable = Self.isRunnable(buildable, runnable: runnable)
             let isDynamicPackageProduct = try self.isDynamicPackageProduct(buildable)
@@ -1124,7 +1138,7 @@ final class NativePreviewBuild {
                     debugDylibEnabled: dylib.unsafeInvoke(on: record), isRunnable: isRunnable,
                     enableAddressSanitizer: address.unsafeInvoke(on: record), enableThreadSanitizer: thread.unsafeInvoke(on: record),
                     enableUndefinedBehaviorSanitizer: undefined.unsafeInvoke(on: record),
-                    isDynamicPackageProduct: isDynamicPackageProduct, buildManifest: manifest)
+                    isDynamicPackageProduct: isDynamicPackageProduct, buildManifest: manifest, inheritedLibraryPaths: inherited)
                 try await target.resolveLinkCommand(swiftOptions: swiftLinkOptions) {
                     if productDirectory == nil {
                         productDirectory = try await executableDirectory(for: buildable, workspace: workspace, priorBuild: priorBuild)
