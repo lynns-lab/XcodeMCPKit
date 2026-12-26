@@ -21,7 +21,10 @@ struct NativeSchemaConverterTests {
             == .string("Absolute path to the .xcworkspace, .xcodeproj, Swift package directory, or Package.swift to open."))
     }
 
-    @Test(arguments: ["GetBuildLog", "GetTestList", "XcodeRead"])
+    @Test(arguments: [
+        "GetBuildLog", "GetTestList", "XcodeRead", "GetCodeCoverage", "LocalizationStatus",
+        "StringCatalogReadMetadata", "StringCatalogTranslationContext",
+    ])
     func nativeQueriesPreservePreviewBuildsWithoutAddingAnnotations(name: String) throws {
         let tool = try NativeSchemaConverter.tool(from: Data(#"{"name":"\#(name)","inputSchema":{"properties":[]}}"#.utf8), workspaceScoped: false)
         #expect(!tool.requiresPreviewBuildInvalidation)
