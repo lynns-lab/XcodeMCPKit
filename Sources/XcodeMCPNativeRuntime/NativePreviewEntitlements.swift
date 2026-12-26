@@ -32,6 +32,16 @@ struct NativePreviewEntitlements {
         return try SecStaticCodeCheckValidity(staticCode(at: file), flags, nil) == errSecCSUnsigned
     }
 
+    static func executableEntitlements(for target: NativePreviewBuild.Target) throws -> Data? {
+        guard let output = target.outputURL else { return nil }
+        // A Debug build can link the app's code into a dylib. The launcher
+        // carries the process entitlements in that case.
+        let bundle = NativePreviewStaging.productBundle(containing: output)
+        let executable = bundle.flatMap { Bundle(url: $0)?.executableURL } ?? output
+        guard try NativePreviewBinary.file(at: executable, architecture: target.architecture)?.header.fileType == .execute else { return nil }
+        return try signedEntitlements(in: bundle ?? executable)
+    }
+
     private static func signedEntitlements(in bundle: URL) throws -> Data? {
         let code = try staticCode(at: bundle)
         var information: CFDictionary?

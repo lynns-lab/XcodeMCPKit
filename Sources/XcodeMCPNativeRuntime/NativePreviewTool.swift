@@ -706,12 +706,7 @@ final class NativePreviewTool {
         }
         // UUID-less source identity relies on unchanged bytes; relocate copies only after resolving their library paths.
         try await NativePreviewStaging.relocateFrameworkDependencies(dependencies, in: products, process: process)
-        var signing = ["--force", "--sign", "-"]
-        if let signedEntitlements = entitlements.signed {
-            let plist = app.deletingLastPathComponent().appendingPathComponent("signed-entitlements.plist")
-            try signedEntitlements.write(to: plist)
-            signing += ["--entitlements", plist.path]
-        }
+        let signing = try NativePreviewStaging.signingArguments(entitlements: entitlements.signed, in: app.deletingLastPathComponent())
         try await writeRendererRequest(request, app: app, platform: platform, signing: signing, process: process)
         guard try await originalSignature.matchesCurrentFiles(digestCache: digestCache),
               try await productSignature.matchesCurrentFiles(digestCache: digestCache) else {

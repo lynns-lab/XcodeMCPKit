@@ -18,6 +18,7 @@ struct NativePreviewToolTests {
         #else
         internal import Foundation
         #endif
+        @_implementationOnly import CoreFoundation
         struct Task {}
         struct Swift {}
         struct Darwin {}
@@ -161,6 +162,7 @@ struct NativePreviewToolTests {
             }
             try "private import Dispatch\ntypealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-disable-implicit-concurrency-module-import",
+                "-enable-experimental-feature", "CheckImplementationOnly",
                 "-sanitize=address", "-F", root.path, "/^source/Helper.swift", "-primary-file", primary, "-o", object.path]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
@@ -1304,9 +1306,23 @@ struct NativePreviewToolTests {
         var dependencyCommand = ["clang", "-target", NativePreviewPlatform.macOS.triple]
             + (dynamicDependency ? ["-dynamiclib"] : ["-r", "-nostdlib"])
         let swift = root.appendingPathComponent("ReadSource.swift")
+        let registration = root.appendingPathComponent("Registration.a")
+        let competing = root.appendingPathComponent("Competing.a")
         var objects: [(file: URL, sources: Set<URL>)] = [(dependencyObject, [dependencyObject.appendingPathExtension("c")])]
         var compile: [String] = []
         if kind == .hostedObject {
+            for (library, body) in [
+                (registration, "extern int puts(const char *); __attribute__((constructor)) static void start(void) { puts(\"registered\"); }"),
+                (competing, "int base_dependency_value(void) { return 13; }"),
+            ] {
+                let code = library.appendingPathExtension("c")
+                let member = library.appendingPathExtension("o")
+                try Data(body.utf8).write(to: code)
+                try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-target",
+                    NativePreviewPlatform.macOS.triple, "-c", code.path, "-o", member.path])
+                try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", library.path])
+            }
+            dependencyCommand += ["-Xlinker", "-force_load", "-Xlinker", registration.path]
             let object = root.appendingPathComponent("ReadSource.o")
             let compiler = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1318,7 +1334,15 @@ struct NativePreviewToolTests {
             try await previewBinaryOutput(compiler, Array(compile.dropFirst()))
             objects.append((object, [swift]))
         }
-        dependencyCommand += objects.map(\.file.path) + [archive.path, "-o", dependencyOutput.path]
+        let dependencyInputs = root.appendingPathComponent("Dependency.LinkFileList")
+        let dependencyMap = root.appendingPathComponent("Dependency.map")
+        if kind == .hostedObject {
+            try objects.map(\.file.path).joined(separator: "\n").write(to: dependencyInputs, atomically: true, encoding: .utf8)
+            dependencyCommand += ["-filelist", dependencyInputs.path, "-Xlinker", "-map", "-Xlinker", dependencyMap.path]
+        } else {
+            dependencyCommand += objects.map(\.file.path)
+        }
+        dependencyCommand += [archive.path, "-o", dependencyOutput.path]
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + dependencyCommand)
         let dependency = NativePreviewBuild.Target(moduleName: "Dependency", buildableName: dependencyOutput.lastPathComponent,
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: dependencyCommand,
@@ -1348,7 +1372,7 @@ struct NativePreviewToolTests {
             let hostCompile = compile.dropLast() + [hostObject.path]
             _ = try await process.run(hostCompile[0], Array(hostCompile.dropFirst()))
             let command = [compiler, "-dynamiclib", "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk,
-                hostObject.path, sourceOutput.path, dependencyOutput.path, archive.path, "-o", hostOutput.path]
+                hostObject.path, sourceOutput.path, registration.path, competing.path, dependencyOutput.path, archive.path, "-o", hostOutput.path]
             _ = try await process.run(command[0], Array(command.dropFirst()))
             let host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: command, linkerWorkingDirectory: root.path,
@@ -1359,14 +1383,17 @@ struct NativePreviewToolTests {
             #expect(selection.host.outputURL == hostOutput)
             let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: swift.lastPathComponent,
                 codeSnippet: "print(readSource())", purpose: "Use the host's relocatable object", timeout: nil)
+            let protectedFiles = [dependencyInputs, dependencyOutput, dependencyMap, hostOutput]
+            let originals = try protectedFiles.map { try Data(contentsOf: $0) }
             for context in [selection, .init(source: host, host: host)] {
                 let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
                     let program = try await snippet.build(source: swift, selection: context,
                         platform: .macOS, directory: directory, process: process)
                     return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
                 }
-                #expect(output == "11\n")
+                #expect(output == "registered\n11\n")
             }
+            for (file, original) in zip(protectedFiles, originals) { #expect(try Data(contentsOf: file) == original, "\(file.path)") }
             selectedSource = selection.source
             selectedHost = selection.host
         } else {

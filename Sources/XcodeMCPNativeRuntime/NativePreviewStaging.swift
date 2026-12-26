@@ -573,9 +573,6 @@ enum NativePreviewStaging {
 
     private static func hostedStaticProductCommand(source: NativePreviewBuild.Target, host: NativePreviewBuild.Target,
                                                        product: URL, image: URL, installName: String?) throws -> [String] {
-        guard let executable = host.linkCommandLine.first else {
-            throw NativeRuntimeError.unsupportedContract("The static preview host has no link command")
-        }
         let directory = product.deletingLastPathComponent().appendingPathComponent("PreviewLink", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let inputs = try host.linkedInputs()
@@ -593,41 +590,8 @@ enum NativePreviewStaging {
                 return owned.contains(file.resolvingSymlinksInPath())
             }
         }
-        func encode(_ argument: (value: String, forwarded: Bool), replacing value: String? = nil) -> [String] {
-            let value = value ?? argument.value
-            return argument.forwarded ? ["-Xlinker", value] : [value]
-        }
-        let arguments = Array(inputs.arguments.dropFirst())
-        var result = [executable]
-        var index = 0
-        while index < arguments.count {
-            let argument = arguments[index]
-            let next = arguments.indices.contains(index + 1) ? arguments[index + 1] : nil
-            if NativePreviewBuild.Target.linkOutputOptions.contains(argument.value), let next {
-                let value = argument.value == "-o" ? image.path : argument.value == "-install_name" ? installName ?? next.value
-                    : directory.appendingPathComponent(URL(filePath: next.value).lastPathComponent).path
-                result += encode(argument) + encode(next, replacing: value)
-                index += 2
-            } else if argument.value == "-filelist", let next {
-                let entries = try host.fileListEntries(next.value)
-                let copy = directory.appendingPathComponent("PreviewLinkFileList-\(index).txt")
-                try (entries.filter { !owns($0) }.joined(separator: "\n") + "\n").write(to: copy, atomically: true, encoding: .utf8)
-                result += encode(argument) + encode(next, replacing: copy.path)
-                index += 2
-            } else if NativePreviewBuild.Target.fileOptions.contains(argument.value), let next, owns(next.value) {
-                index += 2
-            } else if NativePreviewBuild.Target.frameworkOptions.contains(argument.value), let next,
-                      ownsLibrary(framework: true, name: next.value) {
-                index += 2
-            } else if let option = NativePreviewBuild.Target.libraryOption(for: argument.value),
-                      let name = argument.value == option ? next?.value : String(argument.value.dropFirst(option.count)),
-                      ownsLibrary(framework: false, name: name) {
-                index += argument.value == option ? 2 : 1
-            } else {
-                if !owns(argument.value) { result += encode(argument) }
-                index += 1
-            }
-        }
+        var result = try stagedLinkCommand(host, arguments: inputs.arguments, output: image, directory: directory,
+            installName: installName, excludingLibrary: ownsLibrary) { owns($0) ? nil : $0 }
         let sourceFlags = try source.linkedInputs().arguments.map(\.value)
         for path in source.searchPaths(in: sourceFlags) + source.searchPaths(in: source.compileCommandLine) {
             result += [path.argument == "-L" ? "-L" : "-F", path.url.path]
@@ -635,6 +599,54 @@ enum NativePreviewStaging {
         let sourceArguments = mergesArchives
             ? ["-Xlinker", "-force_load", "-Xlinker", product.path] : [product.path]
         return result + sourceArguments + ["-Xlinker", "-headerpad_max_install_names"]
+    }
+
+    // Keep the driver's argument order and redirect its auxiliary outputs and
+    // file lists away from Xcode's build directory.
+    static func stagedLinkCommand(_ target: NativePreviewBuild.Target, arguments original: [(value: String, forwarded: Bool)],
+                                  output: URL, directory: URL, installName: String? = nil,
+                                  excludingLibrary: (Bool, String) -> Bool = { _, _ in false },
+                                  transformFile: (String) -> String?) throws -> [String] {
+        guard let executable = original.first?.value else {
+            throw NativeRuntimeError.unsupportedContract("The target has no link command")
+        }
+        func encode(_ argument: (value: String, forwarded: Bool), replacing value: String? = nil) -> [String] {
+            let value = value ?? argument.value
+            return argument.forwarded ? ["-Xlinker", value] : [value]
+        }
+        let arguments = Array(original.dropFirst())
+        var result = [executable]
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            let next = arguments.indices.contains(index + 1) ? arguments[index + 1] : nil
+            if NativePreviewBuild.Target.linkOutputOptions.contains(argument.value), let next {
+                let value = argument.value == "-o" ? output.path : argument.value == "-install_name" ? installName ?? next.value
+                    : directory.appendingPathComponent(URL(filePath: next.value).lastPathComponent).path
+                result += encode(argument) + encode(next, replacing: value)
+                index += 2
+            } else if argument.value == "-filelist", let next {
+                let entries = try target.fileListEntries(next.value).compactMap(transformFile)
+                let copy = directory.appendingPathComponent("PreviewLinkFileList-\(index).txt")
+                try (entries.joined(separator: "\n") + "\n").write(to: copy, atomically: true, encoding: .utf8)
+                result += encode(argument) + encode(next, replacing: copy.path)
+                index += 2
+            } else if NativePreviewBuild.Target.fileOptions.contains(argument.value), let next {
+                if let value = transformFile(next.value) { result += encode(argument) + encode(next, replacing: value) }
+                index += 2
+            } else if NativePreviewBuild.Target.frameworkOptions.contains(argument.value), let next,
+                      excludingLibrary(true, next.value) {
+                index += 2
+            } else if let option = NativePreviewBuild.Target.libraryOption(for: argument.value),
+                      let name = argument.value == option ? next?.value : String(argument.value.dropFirst(option.count)),
+                      excludingLibrary(false, name) {
+                index += argument.value == option ? 2 : 1
+            } else {
+                if let value = transformFile(argument.value) { result += encode(argument, replacing: value) }
+                index += 1
+            }
+        }
+        return result
     }
 
     static func copyFrameworkDependencies(_ dependencies: FrameworkDependencies, into products: URL) throws {
@@ -646,7 +658,7 @@ enum NativePreviewStaging {
     }
 
     static func relocateFrameworkDependencies(_ dependencies: FrameworkDependencies, in products: URL,
-                                             executable: URL? = nil, process: NativePreviewProcess) async throws {
+                                             executable: URL? = nil, entitlements: Data? = nil, process: NativePreviewProcess) async throws {
         var changedFrameworks: Set<URL> = []
         var executableChanged = false
         for path in Set(dependencies.relocations.map(\.library)).sorted() {
@@ -664,10 +676,22 @@ enum NativePreviewStaging {
         for framework in changedFrameworks.sorted(by: { $0.path.count > $1.path.count }) {
             _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", framework.path])
         }
-        if executableChanged, let executable {
+        if let executable, executableChanged || entitlements != nil {
             try await signNestedCode(in: products, excluding: executable, process: process)
-            _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", executable.path])
+            let directory = (productBundle(containing: executable) ?? executable).deletingLastPathComponent()
+            let signing = try signingArguments(entitlements: entitlements, in: directory)
+            _ = try await process.run("/usr/bin/codesign", signing + [executable.path])
         }
+    }
+
+    static func signingArguments(entitlements: Data?, in directory: URL) throws -> [String] {
+        var signing = ["--force", "--sign", "-"]
+        if let entitlements {
+            let plist = directory.appendingPathComponent("signed-entitlements.plist")
+            try entitlements.write(to: plist)
+            signing += ["--entitlements", plist.path]
+        }
+        return signing
     }
 
     // Signing an executable inside Contents/MacOS seals the other code in

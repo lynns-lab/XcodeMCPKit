@@ -31,36 +31,44 @@ struct NativePreviewEntitlementsTests {
         #expect(entitlements.simulator == nil)
     }
 
-    @Test func unsignedSimulatorCapabilitiesRemainAvailable() async throws {
-        let simulator = try plist(["application-identifier": "FIXTURE.dev.lynnswap.Preview"])
-        let product = try await Product(simulator: simulator)
+    @Test(arguments: [NativePreviewPlatform.iOS, .macOS])
+    func snippetPreservesHostCapabilities(platform: NativePreviewPlatform) async throws {
+        let simulator = platform.isSimulator ? try plist(["application-identifier": "FIXTURE.dev.lynnswap.Preview"]) : nil
+        let product = try await Product(simulator: simulator, platform: platform)
         defer { try? FileManager.default.removeItem(at: product.root) }
+        if !platform.isSimulator {
+            let signed = product.root.appendingPathComponent("signed.plist")
+            try plist(["com.apple.security.app-sandbox": true, "com.apple.security.network.client": true]).write(to: signed)
+            try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", "--entitlements", signed.path, product.bundle.path])
+        }
         let entitlements = try NativePreviewEntitlements.read(from: product.bundle)
-        #expect(entitlements.signed == nil)
+        #expect((entitlements.signed == nil) == platform.isSimulator)
         #expect(entitlements.simulator == simulator)
 
         let source = product.root.appendingPathComponent("Value.swift")
         try Data("let value = 42".utf8).write(to: source)
         let object = product.root.appendingPathComponent("Value.o")
-        let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "iphonesimulator", "--show-sdk-path"])
+        let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", platform.sdk, "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let frontend = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let target = NativePreviewBuild.Target(moduleName: "Fixture", buildableName: "Fixture.app", sdkRoot: "iphonesimulator",
+        let target = NativePreviewBuild.Target(moduleName: "Fixture", buildableName: "Fixture.app", sdkRoot: platform.sdk,
             sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: ["clang", object.path, "-o", product.bundle.appendingPathComponent("Original").path],
+            linkCommandLine: ["clang", object.path, "-o", platform.executableDirectory(in: product.bundle).appendingPathComponent("Original").path],
             linkerWorkingDirectory: product.root.path, objects: [(object, [source])], debugDylibEnabled: false, isRunnable: true,
             compileCommandLine: [frontend, "-frontend", "-c", "-parse-as-library", "-module-name", "Fixture",
-                "-primary-file", source.path, "-sdk", sdk, "-target", NativePreviewPlatform.iOS.triple, "-o", object.path])
+                "-primary-file", source.path, "-sdk", sdk, "-target", platform.triple, "-o", object.path])
         let snippet = NativeCodeSnippet(workspaceIdentifier: "fixture", sourceFilePath: source.lastPathComponent,
-            codeSnippet: "print(value)", purpose: "Check Simulator capabilities", timeout: nil)
+            codeSnippet: "print(value)", purpose: "Check host capabilities", timeout: nil)
         let developer = try await previewBinaryOutput("/usr/bin/xcode-select", ["-p"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let installation = try NativeXcodeInstallation(developerDirectory: URL(filePath: developer))
         try await NativePreviewTool.withStagedDirectory(in: product.root) { directory in
-            let program = try await snippet.build(source: source, selection: .init(source: target, host: target), platform: .iOS,
+            let program = try await snippet.build(source: source, selection: .init(source: target, host: target), platform: platform,
                 directory: directory, process: NativePreviewProcess(installation: installation, artifacts: directory))
-            let copy = try NativePreviewEntitlements.read(from: program.executable.deletingLastPathComponent())
+            let app = try #require(NativePreviewStaging.productBundle(containing: program.executable))
+            let copy = try NativePreviewEntitlements.read(from: app)
             #expect(copy.simulator == simulator)
+            #expect(copy.signed == entitlements.signed)
         }
     }
 
@@ -74,24 +82,25 @@ private struct Product {
     let root: URL
     let bundle: URL
 
-    init(simulator: Data?, universal: Bool = false) async throws {
+    init(simulator: Data?, universal: Bool = false, platform: NativePreviewPlatform = .iOS) async throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("preview-entitlements-\(UUID().uuidString)", isDirectory: true)
         bundle = root.appendingPathComponent("Fixture.app", isDirectory: true)
-        try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+        let binaries = platform.executableDirectory(in: bundle)
+        try FileManager.default.createDirectory(at: binaries, withIntermediateDirectories: true)
         do {
             let info = ["CFBundleIdentifier": "dev.lynnswap.PreviewEntitlementsFixture",
                         "CFBundleExecutable": "Original", "CFBundlePackageType": "APPL"]
             try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
-                .write(to: bundle.appendingPathComponent("Info.plist"))
+                .write(to: platform.infoURL(in: bundle))
             let source = root.appendingPathComponent("main.c")
             try Data("int main(void) { return 0; }\n".utf8).write(to: source)
-            let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "iphonesimulator", "--show-sdk-path"])
+            let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", platform.sdk, "--show-sdk-path"])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            let executable = bundle.appendingPathComponent("Original")
+            let executable = binaries.appendingPathComponent("Original")
             let arm64 = universal ? root.appendingPathComponent("arm64") : executable
-            let baseArguments = ["--sdk", "iphonesimulator", "clang", "-isysroot", sdk, source.path,
+            let baseArguments = ["--sdk", platform.sdk, "clang", "-isysroot", sdk, source.path,
                                  "-Wl,-no_adhoc_codesign"]
-            var arguments = baseArguments + ["-target", "arm64-apple-ios18.4-simulator", "-o", arm64.path]
+            var arguments = baseArguments + ["-target", platform.triple, "-o", arm64.path]
             if let simulator {
                 let entitlements = root.appendingPathComponent("simulator.plist")
                 try simulator.write(to: entitlements)

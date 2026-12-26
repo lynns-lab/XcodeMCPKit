@@ -58,7 +58,13 @@ struct NativeCodeSnippet: Decodable {
         let selection = NativePreviewStaging.Selection(source: target, host: selection.host, dependencyTargets: selection.dependencyTargets)
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let paths = CompilerPaths(target.compileCommandLine)
-        let replacement = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
+        var replacement = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
+        if let output = target.outputURL, selection.host.outputURL != output,
+           try NativePreviewBinary.file(at: output, architecture: target.architecture)?.header.fileType == .object,
+           try selection.host.linksProduct(at: output) {
+            replacement = try await partialLink(target, output: output, replacing: replacement, directory: directory,
+                sdk: platform.sdk, process: process)
+        }
         let executable = try stageResources(selection: selection, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
@@ -74,7 +80,9 @@ struct NativeCodeSnippet: Decodable {
                 targets: selection.dependencyTargets, platform: platform, in: app,
                 linkedImages: [output.resolvingSymlinksInPath(): link.image], nativeApp: app)
             try NativePreviewStaging.copyFrameworkDependencies(dependencies, into: app)
-            try await NativePreviewStaging.relocateFrameworkDependencies(dependencies, in: app, executable: executable, process: process)
+            let entitlements = platform.isSimulator ? nil : try NativePreviewEntitlements.executableEntitlements(for: selection.host)
+            try await NativePreviewStaging.relocateFrameworkDependencies(dependencies, in: app, executable: executable,
+                entitlements: entitlements, process: process)
         }
         try Task.checkCancellation()
 
@@ -113,7 +121,9 @@ struct NativeCodeSnippet: Decodable {
                                                "end": item.endPositionBeforeTrailingTrivia.utf8Offset]
                     if let decl = item.item.as(ImportDeclSyntax.self) {
                         span["kind"] = "import"
-                        if decl.modifiers.isEmpty {
+                        if decl.modifiers.isEmpty && !decl.attributes.contains(where: {
+                            $0.as(AttributeSyntax.self)?.attributeName.trimmedDescription == "_implementationOnly"
+                        }) {
                             span["module"] = decl.path.first?.name.text
                             span["keyword"] = decl.importKeyword.positionAfterSkippingLeadingTrivia.utf8Offset
                         }
@@ -165,12 +175,14 @@ struct NativeCodeSnippet: Decodable {
                 body = String(decoding: statements[offset...], as: UTF8.self)
             }
         }
+        // A partial link can localize private externs before the driver is
+        // linked. Export only the temporary entry as SPI for that driver.
         let text = """
         \(original)
 
         \(imports)
         @_silgen_name("\(entry)_body")
-        @_Concurrency.MainActor func \(entry)_body() async throws {
+        @_spi(XcodeMCP) @_Concurrency.MainActor public func \(entry)_body() async throws {
         \(body)
         }
 
@@ -226,6 +238,7 @@ struct NativeCodeSnippet: Decodable {
     private struct Replacement {
         let object: URL
         let originals: Set<URL>
+        var isPartialLink = false
     }
 
     @MainActor
@@ -344,7 +357,7 @@ struct NativeCodeSnippet: Decodable {
                 return Replacement(object: object, originals: Set(originals.map { $0.file.resolvingSymlinksInPath() }))
             } catch NativeRuntimeError.invocation(let diagnostic) {
                 if !generated.imports.isEmpty {
-                    let levels = importLevels(diagnostic, original: original, imports: generated.imports)
+                    let levels = importModifiers(diagnostic, original: original, imports: generated.imports)
                     if levels.keys.contains(where: { explicitImports[$0] == nil }) {
                         explicitImports.merge(levels) { current, _ in current }
                         scriptInput = nil
@@ -366,12 +379,16 @@ struct NativeCodeSnippet: Decodable {
     // Only the compiler sees which imports are active across source files. In the
     // same file, Swift diagnoses the weaker declaration, which can be either one
     // when the target enables InternalImportsByDefault.
-    private func importLevels(_ diagnostic: String, original: String, imports: [SourceItem]) -> [String: String] {
+    private func importModifiers(_ diagnostic: String, original: String, imports: [SourceItem]) -> [String: String] {
         let modules = Set(imports.compactMap(\.module))
         var levels: [String: String] = [:]
         for match in diagnostic.matches(of: /: error: ambiguous implicit access level for import of '([^']+)'/) {
             let module = String(match.1)
             if modules.contains(module) { levels[module] = "private" }
+        }
+        for match in diagnostic.matches(of: /: error: '([^']+)' inconsistently imported as implementation-only/) {
+            let module = String(match.1)
+            if modules.contains(module) { levels[module] = "@_implementationOnly" }
         }
         let originalLines = original.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
         let conflict = /:(\d+):\d+: (?:error|warning): module '([^']+)' is imported as '([a-z]+)' from the same file; this '([a-z]+)' access level/
@@ -462,6 +479,30 @@ struct NativeCodeSnippet: Decodable {
         return executableDirectory.appendingPathComponent(name)
     }
 
+    // A relocatable link resolves symbols and can incorporate force-loaded
+    // members before the consuming app sees any of its own archives.
+    @MainActor
+    private func partialLink(_ target: NativePreviewBuild.Target, output: URL, replacing replacement: Replacement,
+                             directory: URL, sdk: String, process: NativePreviewProcess) async throws -> Replacement {
+        let file = directory.appendingPathComponent("Partial.o")
+        var inserted = false
+        let command = try NativePreviewStaging.stagedLinkCommand(target, arguments: target.linkedInputs().arguments,
+            output: file, directory: directory) { path in
+            guard let original = target.url(for: path), replacement.originals.contains(original.resolvingSymlinksInPath()) else {
+                return path
+            }
+            guard !inserted else { return nil }
+            inserted = true
+            return replacement.object.path
+        }
+        guard inserted else {
+            throw NativePipelineRequired(reason: "Xcode did not identify the snippet's input to \(target.buildableName).")
+        }
+        try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Partial.rsp"), sdk: sdk,
+            directory: target.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) })
+        return Replacement(object: file, originals: [output.resolvingSymlinksInPath()], isPartialLink: true)
+    }
+
     private struct Archive {
         let original: URL
         let file: URL
@@ -538,7 +579,8 @@ struct NativeCodeSnippet: Decodable {
         let owners = selection.host.outputURL == target.outputURL ? [target] : [selection.host, target]
         driverArguments += NativePreviewStaging.sanitizerArguments(for: owners + target.dependencies)
         if compiler.contains("-profile-generate") { driverArguments.append("-profile-generate") }
-        let dependencies = try NativePreviewStaging.staticLinkInputs(for: target.dependencies)
+        let staticTargets = replacement.isPartialLink ? [target] + target.dependencies : target.dependencies
+        let dependencies = try NativePreviewStaging.staticLinkInputs(for: staticTargets)
         var linked = dependencies.merged.union(replacement.originals)
         // Object descriptions include constituents of relocatable products.
         // Replay only direct inputs, substituting the new object once.
@@ -580,6 +622,7 @@ struct NativeCodeSnippet: Decodable {
             simulatorSections = try NativePreviewEntitlements.simulatorSections(in: original, architecture: target.architecture)
         }
         for owner in owners {
+            if replacement.isPartialLink, owner.outputURL == target.outputURL { continue }
             let inputs = try owner.linkedInputs()
             let flags = inputs.arguments.map(\.value)
             if flags.contains("-link-objc-runtime") || flags.contains("-fobjc-link-runtime") {
