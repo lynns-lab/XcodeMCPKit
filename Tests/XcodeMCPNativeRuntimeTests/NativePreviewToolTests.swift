@@ -549,6 +549,22 @@ struct NativePreviewToolTests {
         #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a"])
     }
 
+    @Test func swiftForwardsDirectLinkerInputsBeforeClangArguments() throws {
+        let root = FileManager.default.temporaryDirectory
+        let host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64",
+            linkCommandLine: ["swiftc", "Main.o", "-Xclang-linker", "Source.a", "-Xclang-linker", "-Xlinker",
+                "-Xcc", "-DFIXTURE", "-Xclang-linker", "Nested.a", "-Xlinker", "Direct.a", "-Xlinker", "-force_load", "-o", "Host"],
+            linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: true)
+        let inputs = try host.linkedInputs()
+        #expect(inputs.files.map(\.lastPathComponent) == ["Main.o", "Direct.a", "Source.a", "Nested.a"])
+        let command = try NativePreviewStaging.stagedLinkCommand(host, arguments: inputs.driverArguments,
+            output: root.appendingPathComponent("Staged"), directory: root) { $0 == "Source.a" ? nil : $0 }
+        let staged = try host.linkedInputs(in: command)
+        #expect(staged.files.map(\.lastPathComponent) == ["Main.o", "Direct.a", "Nested.a"])
+        #expect(!command.contains("-force_load"))
+    }
+
     @Test(arguments: [false, true])
     func stagedAppCleanupPreservesArtifacts(fails: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1358,8 +1374,7 @@ struct NativePreviewToolTests {
             }
             dependencyCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple,
                 "-Xclang-linker", "-serialize-diagnostics", "-Xlinker", "-r", "-Xclang-linker", root.appendingPathComponent("Dependency.dia").path,
-                "-Xclang-linker", "-nostdlib", "-L", root.path,
-                "-Xlinker", "-force_load", "-Xlinker", registration.path]
+                "-Xclang-linker", "-nostdlib", "-L", root.path]
             let object = root.appendingPathComponent("ReadSource.o")
             let compiler = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1377,9 +1392,11 @@ struct NativePreviewToolTests {
         if kind == .hostedObject {
             try objects.map(\.file.path).joined(separator: "\n").write(to: dependencyInputs, atomically: true, encoding: .utf8)
             dependencyCommand += ["-Xlinker", "-filelist", "-Xlinker", dependencyInputs.path,
-                "-Xclang-linker", "-Wl,-map," + dependencyMap.path,
-                "-Xclang-linker", "-Xlinker", "-Xclang-linker", "-dependency_info",
-                "-Xclang-linker", "-Xlinker", "-Xclang-linker", dependencyInfo.path,
+                "-Xlinker", "-force_load",
+                "-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl,-map," + dependencyMap.path,
+                "-Xlinker", registration.path, "-Xlinker", "-rpath", "-Xclang-linker", root.path,
+                "-Xclang-linker", "-Xlinker", "-Xcc", "-DFIXTURE", "-Xclang-linker", "-dependency_info",
+                "-Xclang-linker", "-Xlinker", "-Xcc", "-DCLIENT", "-Xclang-linker", dependencyInfo.path,
                 competing.path, "-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl," + archive.path,
                 "-Xcc", "-L" + root.path]
         } else {
@@ -1490,7 +1507,7 @@ struct NativePreviewToolTests {
             var merged = host
             merged.linkCommandLine = command.flatMap { $0 == linked.path ? [baseSource.path, wrapper.path] : [$0] } + ["-u", "_linked_value"]
             var partial = dependency
-            partial.linkCommandLine += ["-Xlinker", linked.path]
+            partial.linkCommandLine += ["-Xclang-linker", "-Xlinker", "-Xclang-linker", linked.path]
             var partialHost = host
             partialHost.linkCommandLine.removeAll { $0 == linked.path }
             let existing = root.appendingPathComponent("Existing.o")
@@ -1498,9 +1515,10 @@ struct NativePreviewToolTests {
             let existingDiagnostics = root.appendingPathComponent("Existing.dia")
             let existingDatabase = root.appendingPathComponent("Existing.json")
             let statistics = root.appendingPathComponent("Statistics.txt")
+            try Data("prior map".utf8).write(to: existingMap)
             let existingCommand = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-r", "-nostdlib",
-                "-Xarch_arm64", "-Wl,-u,_linked_value", "-Xarch_x86_64", "-all_load",
-                wrapper.path, "-Xlinker", "-map", "-Xlinker", existingMap.path, "-fproc-stat-report=" + statistics.path,
+                "-Xarch_x86_64", "-all_load", wrapper.path, "-Xlinker", "-rpath", root.path, "-Xlinker", "-map",
+                "-Xarch_arm64", "-Wl,-u,_linked_value", "-L", root.path, existingMap.path, "-fproc-stat-report=" + statistics.path,
                 "-serialize-diagnostics", existingDiagnostics.path, "-Xarch_arm64", "-MJ" + existingDatabase.path,
                 "-o", existing.path]
             _ = try await process.run(compiler, Array(existingCommand.dropFirst()))

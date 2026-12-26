@@ -88,6 +88,17 @@ final class NativePreviewBuild {
 
         static let linkOutputOptions: Set<String> = ["-o", "-install_name", "-dependency_info", "-object_path_lto", "-map"]
 
+        static func nonInputOperandCount(for option: String) -> Int {
+            switch option {
+            case "-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
+                 "-u", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
+                 "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant", "-target", "-arch", "-isysroot", "-sdk": 1
+            case "-alias": 2
+            case "-sectcreate", "-sectalign": 3
+            default: 0
+            }
+        }
+
         struct LinkedLibrary {
             let option: String
             let name: String
@@ -181,14 +192,11 @@ final class NativePreviewBuild {
                 let argument = command[index]
                 let next = command.indices.contains(index + 1) ? command[index + 1] : nil
                 index += 1
-                if Self.linkOutputOptions.contains(argument) || ["-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
-                    "-u", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
-                    "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant"].contains(argument) {
+                let operands = Self.nonInputOperandCount(for: argument)
+                if Self.linkOutputOptions.contains(argument) {
                     index += 1
-                } else if argument == "-alias" {
-                    index += 2
-                } else if argument == "-sectcreate" || argument == "-sectalign" {
-                    index += 3
+                } else if operands > 0 {
+                    index += operands
                 } else if argument == "-filelist", let next {
                     for entry in try fileListEntries(next) {
                         if let file = url(for: entry) { items.append(.file(file)) }
@@ -244,71 +252,68 @@ final class NativePreviewBuild {
             return expanded
         }
 
-        enum LinkDestination { case driver, compiler, clang, linker, architectureLinker }
+        enum LinkDestination { case driver, compiler, clang, linker, clangLinker, architectureLinker }
         typealias LinkArgument = (value: String, destination: LinkDestination)
 
         private func linkArguments(in raw: [String]) throws -> [LinkArgument] {
             let command = try expandedCommand(raw, in: linkerDirectory)
-            let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver(command) == .swiftDriver
+            guard NativePreviewBuildInputs.ResponseFileSyntax.driver(command) == .swiftDriver else {
+                return try clangLinkArguments(command, forwarded: false)
+            }
+
+            // Swift groups -Xlinker arguments ahead of the Clang command
+            // supplied by -Xclang-linker, even when the flags are interleaved.
+            var driver: [LinkArgument] = []
+            var linker: [LinkArgument] = []
+            var clang: [String] = []
+            var arguments = command.makeIterator()
+            while let argument = arguments.next() {
+                switch argument {
+                case "-Xcc", "-Xfrontend", "-Xllvm", "-Xlinker", "-Xclang-linker":
+                    guard let operand = arguments.next() else {
+                        throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
+                    }
+                    if argument == "-Xlinker" { linker.append((operand, .linker)) }
+                    else if argument == "-Xclang-linker" { clang.append(operand) }
+                    else { driver += [(argument, .compiler), (operand, .compiler)] }
+                default:
+                    driver.append((argument, .driver))
+                }
+            }
+            return try driver + linker + clangLinkArguments(clang, forwarded: true)
+        }
+
+        private func clangLinkArguments(_ command: [String], forwarded: Bool) throws -> [LinkArgument] {
+            let linker: LinkDestination = forwarded ? .clangLinker : .linker
             var result: [LinkArgument] = []
-            var selectedArchitecture: String?
-            var skipClangOperand = false
-            var index = 0
-            while index < command.count {
-                var argument = command[index]
-                index += 1
-                if swift, ["-Xcc", "-Xfrontend", "-Xllvm"].contains(argument), index < command.count {
-                    result.append((argument, .compiler))
-                    result.append((command[index], .compiler))
-                    index += 1
+            var arguments = command.makeIterator()
+            while var argument = arguments.next() {
+                // A selector applies to a single Clang argument, before
+                // expanding -Wl into individual linker arguments.
+                let scoped = argument.hasPrefix("-Xarch_")
+                if scoped {
+                    guard let operand = arguments.next() else {
+                        throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
+                    }
+                    guard argument == "-Xarch_" + architecture || argument == "-Xarch_host" else { continue }
+                    argument = operand
+                }
+                // Even a link can change the original driver's diagnostics,
+                // compilation database or subprocess statistics.
+                if ["-MJ", "-serialize-diagnostics", "--serialize-diagnostics"].contains(argument) {
+                    _ = arguments.next()
+                } else if argument.hasPrefix("-MJ") || argument.hasPrefix("-fproc-stat-report=") {
                     continue
-                }
-                let forwardedToClang = argument == "-Xclang-linker" && index < command.count
-                if forwardedToClang {
-                    argument = command[index]
-                    index += 1
-                }
-                // Swift groups Clang options separately from its own arguments
-                // and those forwarded to ld. A selector applies to a single
-                // Clang argument, before expanding -Wl into linker arguments.
-                var architectureSpecific = false
-                if forwardedToClang || !swift {
-                    if skipClangOperand { skipClangOperand = false; continue }
-                    if let selected = selectedArchitecture {
-                        selectedArchitecture = nil
-                        guard selected == architecture || selected == "host" else { continue }
-                        architectureSpecific = true
-                    } else if argument.hasPrefix("-Xarch_") {
-                        selectedArchitecture = String(argument.dropFirst("-Xarch_".count))
-                        continue
+                } else if argument == "-Xlinker" {
+                    guard let operand = arguments.next() else {
+                        throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
                     }
-                    // Even a link can change the original driver's diagnostics,
-                    // compilation database or subprocess statistics.
-                    let separateOutput = argument == "-MJ" || argument == "-serialize-diagnostics" || argument == "--serialize-diagnostics"
-                    if separateOutput || argument.hasPrefix("-MJ") || argument.hasPrefix("-fproc-stat-report=") {
-                        skipClangOperand = separateOutput
-                        continue
-                    }
-                }
-                // Swift can pass a Clang driver option or forward an ld option
-                // through Clang. Replay only the forwarding layer that remains.
-                if forwardedToClang {
-                    if argument == "-Xlinker", index + 1 < command.count, command[index] == "-Xclang-linker" {
-                        index += 1
-                    } else if !argument.hasPrefix("-Wl,") {
-                        result.append((argument, .clang))
-                        continue
-                    }
-                }
-                if argument == "-Xlinker", index < command.count {
-                    result.append((command[index], .linker))
-                    index += 1
+                    result.append((operand, linker))
                 } else if argument.hasPrefix("-Wl,") {
-                    let forwarded = argument.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-                    let values = try expand(forwarded, syntax: .llvmGNU, in: linkerDirectory)
-                    result += values.map { ($0, architectureSpecific ? .architectureLinker : .linker) }
+                    let values = argument.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+                    result += try expand(values, syntax: .llvmGNU, in: linkerDirectory).map { ($0, scoped ? .architectureLinker : linker) }
                 } else {
-                    result.append((argument, .driver))
+                    result.append((argument, forwarded ? .clang : .driver))
                 }
             }
             return result
@@ -329,7 +334,7 @@ final class NativePreviewBuild {
                 switch argument.destination {
                 case .compiler: continue
                 case .architectureLinker: scoped.append(argument)
-                case .linker: remaining.append(argument)
+                case .linker, .clangLinker: remaining.append(argument)
                 case .driver, .clang:
                     if let option = operands.removeValue(forKey: argument.destination) {
                         if option == "-force_load" { forced.append(argument) }
