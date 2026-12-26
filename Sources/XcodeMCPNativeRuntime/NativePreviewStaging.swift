@@ -586,12 +586,12 @@ enum NativePreviewStaging {
                 try (entries.filter { !owns($0) }.joined(separator: "\n") + "\n").write(to: copy, atomically: true, encoding: .utf8)
                 result += encode(argument) + encode(next, replacing: copy.path)
                 index += 2
-            } else if argument.value == "-force_load", let next, owns(next.value) {
+            } else if NativePreviewBuild.Target.fileOptions.contains(argument.value), let next, owns(next.value) {
                 index += 2
             } else if NativePreviewBuild.Target.frameworkOptions.contains(argument.value), let next,
                       ownsLibrary(framework: true, name: next.value) {
                 index += 2
-            } else if let option = NativePreviewBuild.Target.libraryOptions.first(where: { argument.value.hasPrefix($0) }),
+            } else if let option = NativePreviewBuild.Target.libraryOption(for: argument.value),
                       let name = argument.value == option ? next?.value : String(argument.value.dropFirst(option.count)),
                       ownsLibrary(framework: false, name: name) {
                 index += argument.value == option ? 2 : 1

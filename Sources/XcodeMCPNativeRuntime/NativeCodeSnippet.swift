@@ -204,12 +204,16 @@ struct NativeCodeSnippet: Decodable {
         let auxiliaryOutputs: Set<String> = [
             "-serialize-diagnostics-path", "-supplementary-output-file-map", "-index-store-path", "-index-unit-output-path",
             "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path", "-stats-output-dir", "-scanner-output-dir",
+            "-save-optimization-record-path", "-save-optimization-record-passes", "-dump-api-path", "-dump-migration-states-dir",
+            "-pch-output-dir",
         ]
         for index in command.indices.reversed() {
             let option = command[index]
             if command.indices.contains(index + 1),
                auxiliaryOutputs.contains(option) || (option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir"))) {
                 command.removeSubrange(index...index + 1)
+            } else if option == "-save-optimization-record" || option.hasPrefix("-save-optimization-record=") {
+                command.remove(at: index)
             } else if option == "-disable-implicit-swift-modules" {
                 // The snippet can introduce imports outside Xcode's explicit module graph.
                 command.remove(at: index)
@@ -273,20 +277,13 @@ struct NativeCodeSnippet: Decodable {
                 try await invokeCompiler(command, workingDirectory: workingDirectory, directory: directory, process: process)
                 return retained + [object]
             } catch NativeRuntimeError.invocation(let diagnostic) {
-                // Only the compiler sees the active imports in every file. Scope the
-                // snippet's implicit imports when Swift requires an explicit level.
-                let ambiguous = diagnostic.matches(of: /: error: ambiguous implicit access level for import of '([^']+)'/)
-                let modules = Set(ambiguous.map { String($0.1) }).intersection(generated.imports.compactMap(\.module))
-                let missing = modules.subtracting(explicitImports.keys)
-                if !missing.isEmpty {
-                    // The ambiguous import may refer to a different source file.
-                    // In this file Swift also diagnoses the level it would shadow.
-                    let local = diagnostic.matches(of: /module '([^']+)' is imported as 'public' from the same file; this '([a-z]+)' access level/)
-                    for module in missing {
-                        explicitImports[module] = local.first { $0.1 == module }.map { String($0.2) } ?? "private"
+                if !generated.imports.isEmpty {
+                    let levels = importLevels(diagnostic, original: original, imports: generated.imports)
+                    if levels.keys.contains(where: { explicitImports[$0] == nil }) {
+                        explicitImports.merge(levels) { current, _ in current }
+                        scriptInput = nil
+                        continue
                     }
-                    scriptInput = nil
-                    continue
                 }
                 guard let input = scriptInput, let main else {
                     throw NativeRuntimeError.invocation(diagnostic)
@@ -298,6 +295,26 @@ struct NativeCodeSnippet: Decodable {
                 roots.append(["type": "file", "name": main, "external-contents": copy.path])
             }
         }
+    }
+
+    // Only the compiler sees which imports are active across source files. In the
+    // same file, Swift diagnoses the weaker declaration, which can be either one
+    // when the target enables InternalImportsByDefault.
+    private func importLevels(_ diagnostic: String, original: String, imports: [SourceItem]) -> [String: String] {
+        let modules = Set(imports.compactMap(\.module))
+        var levels: [String: String] = [:]
+        for match in diagnostic.matches(of: /: error: ambiguous implicit access level for import of '([^']+)'/) {
+            let module = String(match.1)
+            if modules.contains(module) { levels[module] = "private" }
+        }
+        let originalLines = original.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).count
+        let conflict = /:(\d+):\d+: (?:error|warning): module '([^']+)' is imported as '([a-z]+)' from the same file; this '([a-z]+)' access level/
+        for match in diagnostic.matches(of: conflict) {
+            let module = String(match.2)
+            guard modules.contains(module), let line = Int(match.1) else { continue }
+            levels[module] = line <= originalLines ? String(match.4) : String(match.3)
+        }
+        return levels
     }
 
     @MainActor
@@ -420,6 +437,15 @@ struct NativeCodeSnippet: Decodable {
                 addRunPath((NativePreviewStaging.frameworkBundle(containing: file) ?? file).deletingLastPathComponent().path)
             }
         }
+        func loadReplacedArchive(_ path: URL) throws -> Bool {
+            guard path == target.outputURL?.resolvingSymlinksInPath(), try NativePreviewBinary.isStaticArchive(at: path) else { return false }
+            // The replacement objects will be linked directly. The archives
+            // merged into their product must still load every member.
+            for archive in try NativePreviewStaging.mergedInputs(of: target).archives where linked.insert(archive).inserted {
+                arguments += ["-Xlinker", "-force_load", "-Xlinker", archive.path]
+            }
+            return true
+        }
         var files: [URL] = []
         for owner in owners {
             let inputs = try owner.linkedInputs()
@@ -435,20 +461,13 @@ struct NativeCodeSnippet: Decodable {
                         let relative = path.drop(while: { $0 != "/" }).dropFirst()
                         addRunPath(output.deletingLastPathComponent().appendingPathComponent(String(relative)).standardizedFileURL.path)
                     }
-                } else if ["-force_load", "-weak_library", "-assert_weak_library", "-needed_library", "-reexport_library", "-upward_library"].contains(flag),
+                } else if NativePreviewBuild.Target.fileOptions.contains(flag),
                           flags.indices.contains(index + 1), let file = owner.url(for: flags[index + 1]) {
                     let path = file.resolvingSymlinksInPath()
-                    if flag == "-force_load", path == target.outputURL?.resolvingSymlinksInPath(),
-                       try NativePreviewBinary.isStaticArchive(at: path) {
-                        // The replacement objects will be linked directly. The archives
-                        // merged into their product must still load every member.
-                        for archive in try NativePreviewStaging.mergedInputs(of: target).archives
-                            where linked.insert(archive).inserted {
-                            arguments += ["-Xlinker", flag, "-Xlinker", archive.path]
-                        }
-                    } else if linked.insert(path).inserted {
+                    if flag == "-force_load", try loadReplacedArchive(path) { continue }
+                    if linked.insert(path).inserted {
                         arguments += ["-Xlinker", flag, "-Xlinker", file.path]
-                        if flag != "-force_load" { try locate(file) }
+                        try locate(file)
                     }
                 }
             }
@@ -459,7 +478,9 @@ struct NativeCodeSnippet: Decodable {
             }
             for library in inputs.libraries {
                 if let file = library.file {
-                    guard linked.insert(file.resolvingSymlinksInPath()).inserted else { continue }
+                    let path = file.resolvingSymlinksInPath()
+                    if library.option == "-force-l", try loadReplacedArchive(path) { continue }
+                    guard linked.insert(path).inserted else { continue }
                     try locate(file)
                 }
                 arguments += library.arguments

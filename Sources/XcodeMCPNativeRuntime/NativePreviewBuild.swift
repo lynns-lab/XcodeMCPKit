@@ -86,9 +86,21 @@ final class NativePreviewBuild {
         }
 
         static let frameworkOptions: Set<String> = [
-            "-framework", "-weak_framework", "-assert_weak_framework", "-needed_framework", "-reexport_framework", "-upward_framework",
+            "-framework", "-weak_framework", "-assert_weak_framework", "-needed_framework", "-reexport_framework",
+            "-upward_framework", "-delay_framework", "-merge_framework",
         ]
-        static let libraryOptions = ["-l", "-weak-l", "-needed-l", "-reexport-l", "-upward-l"]
+        static let fileOptions: Set<String> = [
+            "-force_load", "-load_hidden", "-weak_library", "-assert_weak_library", "-needed_library", "-reexport_library",
+            "-upward_library", "-delay_library", "-merge_library",
+        ]
+
+        static func libraryOption(for argument: String) -> String? {
+            // ld accepts both joined library names (-lFoo) and options beginning
+            // with the same letters that take a separate file or select a linker.
+            guard !fileOptions.contains(argument), !["-lto_library", "-ld_classic", "-ld_new"].contains(argument) else { return nil }
+            return ["-l", "-weak-l", "-needed-l", "-reexport-l", "-upward-l", "-hidden-l", "-force-l",
+                "-assert-weak-l", "-delay-l", "-merge-l"].first { argument.hasPrefix($0) }
+        }
 
         func linkedInputs(in rawCommand: [String]? = nil) throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)],
                                       libraries: [LinkedLibrary], arguments: [(value: String, forwarded: Bool)]) {
@@ -99,14 +111,14 @@ final class NativePreviewBuild {
             var namedInputs: [(option: String, name: String)] = []
             for index in command.indices.dropFirst() {
                 let argument = command[index]
-                if Self.linkOutputOptions.contains(command[index - 1]) { continue }
+                if Self.linkOutputOptions.contains(command[index - 1]) || command[index - 1] == "-lto_library" { continue }
                 let next = command.indices.contains(index + 1) ? command[index + 1] : nil
                 if argument == "-filelist", let fileList = next.flatMap({ url(for: $0) }) {
                     let paths = try String(contentsOf: fileList, encoding: .utf8).split(whereSeparator: \.isNewline)
                     inputs += paths.compactMap { url(for: String($0)) }
                 } else if Self.frameworkOptions.contains(argument), let next {
                     namedInputs.append((argument, next))
-                } else if let option = Self.libraryOptions.first(where: { argument.hasPrefix($0) }) {
+                } else if let option = Self.libraryOption(for: argument) {
                     if let name = argument == option ? next : String(argument.dropFirst(option.count)) {
                         namedInputs.append((option, name))
                     }

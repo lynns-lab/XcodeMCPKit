@@ -12,7 +12,7 @@ struct NativePreviewToolTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("App.swift")
-        let original = "fileprivate let base = 40\n" + (script ? "" : """
+        let original = "fileprivate let base = 40\n" + (script ? "fileprivate import Foundation" : """
         #if os(iOS)
         private import Foundation
         #else
@@ -34,13 +34,14 @@ struct NativePreviewToolTests {
         let diagnostics = root.appendingPathComponent("App.dia")
         let dependenciesFile = root.appendingPathComponent("App.d")
         let references = root.appendingPathComponent("App.swiftdeps")
+        let optimizationRecord = root.appendingPathComponent("App.opt.yaml")
         let overlay = root.appendingPathComponent("App.json")
         let remap = ["type": "directory-remap", "name": "/^source", "external-contents": root.path]
         let overlayData = try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [remap]])
         try overlayData.write(to: overlay)
         let product = root.appendingPathComponent("App")
         var objects = script ? [object, root.appendingPathComponent("main.o")] : [object]
-        let products = objects + [diagnostics, dependenciesFile, references, product]
+        let products = objects + [diagnostics, dependenciesFile, references, optimizationRecord, product]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -75,7 +76,8 @@ struct NativePreviewToolTests {
                 NativePreviewPlatform.macOS.triple, "-sdk", sdk, main.path, "-primary-file", helper.path, "-o", caller.path])
             objects.append(caller)
             expression = "indirect()"
-            inputs = ["-swift-version", "6", "-require-explicit-availability=error", "/^source/main.swift", "/^source/Helper.swift"]
+            inputs = ["-swift-version", "6", "-require-explicit-availability=error", "-warnings-as-errors",
+                "-enable-upcoming-feature", "InternalImportsByDefault", "/^source/main.swift", "/^source/Helper.swift"]
             let base = root.appendingPathComponent("Base.c")
             try "extern int preview_fixture_value(void); int base(void) { return preview_fixture_value(); }"
                 .write(to: base, atomically: true, encoding: .utf8)
@@ -114,7 +116,7 @@ struct NativePreviewToolTests {
             """.write(to: code, atomically: true, encoding: .utf8)
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", code.path, "-o", member.path])
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
-            try "typealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
+            try "private import Dispatch\ntypealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-sanitize=address", "/^source/Helper.swift"]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
@@ -132,11 +134,13 @@ struct NativePreviewToolTests {
                 "-primary-file", primary, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
                 "-emit-dependencies-path", dependenciesFile.path, "-emit-reference-dependencies-path", references.path,
+                "-save-optimization-record-path", optimizationRecord.path,
                 "-serialize-diagnostics-path", diagnostics.path, "-o", object.path, "-vfsoverlay", overlay.path],
             enableAddressSanitizer: !script, dependencies: dependencies)
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
             codeSnippet: """
             #if os(macOS)
+            import Dispatch
             import struct Foundation.URL; await _Concurrency.Task.yield()
             #else
             import UIKit
@@ -153,7 +157,7 @@ struct NativePreviewToolTests {
         #expect(try String(contentsOf: source, encoding: .utf8) == original)
         #expect(try Data(contentsOf: overlay) == overlayData)
         for file in products {
-            #expect(try String(contentsOf: file, encoding: .utf8) == "original")
+            #expect(try String(contentsOf: file, encoding: .utf8) == "original", "\(file.lastPathComponent)")
         }
     }
 
@@ -649,7 +653,8 @@ struct NativePreviewToolTests {
         let ltoOutput = root.appendingPathComponent("Host_lto.o")
         var appCommand = [compiler, "-target", NativePreviewPlatform.macOS.triple, "-isysroot", sdk, "-dynamiclib", "-fobjc-link-runtime",
             "-filelist", fileList.path, "-F", root.path, "-L", support.deletingLastPathComponent().path,
-            "-lSupport", "-lz", "-L" + swiftLibraries.path, "-L/usr/lib/swift", "-framework", "Foundation", categoryArchive.path,
+            "-lSupport", "-lz", "-L" + swiftLibraries.path, "-L/usr/lib/swift", "-framework", "Foundation",
+            "-Xlinker", "-load_hidden", "-Xlinker", categoryArchive.path,
             "-Xlinker", "-force_load", "-Xlinker", runtimeArchive.path, "-Xlinker", "-alias", "-Xlinker", "_main",
             "-Xlinker", "___debug_main_executable_dylib_entry_point", "-install_name", "@rpath/Host.debug.dylib",
             "-Xlinker", "-dependency_info", "-Xlinker", dependencyInfo.path, "-Xlinker", "-object_path_lto", "-Xlinker", ltoOutput.path,
