@@ -75,6 +75,47 @@ struct NativeHostLiveTests {
         }
     }
 
+    @Test func snippetKeepsItsDestinationWhenXcodeRegeneratesTheScheme() async throws {
+        let repository = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SnippetFramework-\(UUID())", isDirectory: true)
+        try FileManager.default.copyItem(at: repository.appendingPathComponent("Fixtures/PreviewVerifier/Framework"), to: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = directory.appendingPathComponent("StandalonePreviewFramework.xcodeproj")
+        let settings = project.appendingPathComponent("project.pbxproj")
+        let original = try String(contentsOf: settings, encoding: .utf8)
+        let client = try await XcodeMCP(configuration: .init(transport: .nativeHost(), requestTimeout: .seconds(120)))
+        do {
+            let opened = try await client.callTool("XcodeOpenWorkspace", arguments: ["path": .string(project.path)])
+            let identifier = try #require(opened.structuredContent?["workspaceIdentifier"])
+            let selection = try await client.callTool("XcodeSwitchRunDestination", arguments: [
+                "workspaceIdentifier": identifier, "displayTitle": "My Mac",
+            ])
+            try #require(!selection.isError)
+            let arguments: [String: MCPJSONValue] = [
+                "workspaceIdentifier": identifier,
+                "sourceFilePath": "StandalonePreviewFramework/StandalonePreviewFramework/FrameworkResourcePreview.swift",
+                "purpose": "Check the saved build conditions in the framework's generated scheme",
+                "codeSnippet": """
+                #if CHANGED
+                print("changed")
+                #else
+                print(Bundle(for: FrameworkResourceToken.self).bundleIdentifier ?? "missing")
+                #endif
+                """,
+            ]
+            let first = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(first.structuredContent?["executionResults"] == .string("dev.xcodemcp.previewfixture.StandalonePreviewFramework\n"))
+            try original.replacingOccurrences(of: "DEBUG $(inherited)", with: "DEBUG CHANGED $(inherited)")
+                .write(to: settings, atomically: true, encoding: .utf8)
+            let updated = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(updated.structuredContent?["executionResults"] == .string("changed\n"))
+            await client.close()
+        } catch {
+            await client.close()
+            throw error
+        }
+    }
+
     @Test func standaloneHostProvidesTheDynamicCatalogAndClosesCleanly() async throws {
         let client = try await XcodeMCP(configuration: .init(transport: .nativeHost(), requestTimeout: .seconds(120)))
         do {
