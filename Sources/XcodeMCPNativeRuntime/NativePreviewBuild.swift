@@ -131,11 +131,16 @@ final class NativePreviewBuild {
             // Resolve the output before target selection and bundle staging, even
             // when the compiler driver receives its arguments in a response file.
             linkCommandLine = try expandedCommand(linkCommandLine, in: driverDirectory)
-            if NativePreviewBuildInputs.ResponseFileSyntax.driver(linkCommandLine) == .swiftDriver {
-                swiftLinkOptions = try await swiftOptions()
-            } else if linkCommandLine.contains(where: { $0 == "-working-directory" || $0.hasPrefix("-working-directory=") }) {
-                // Clang changes the working directory of both its compiler and ld.
-                clangWorkingDirectory = try clangLinkArguments(linkCommandLine.dropFirst(), forwarded: false).workingDirectory
+            let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver(linkCommandLine) == .swiftDriver
+            if swift { swiftLinkOptions = try await swiftOptions() }
+            if linkCommandLine.contains(where: { $0 == "-working-directory" || $0.hasPrefix("-working-directory=") }),
+               let directory = try linkArguments(in: linkCommandLine).workingDirectory {
+                // Swift resolves its own paths before invoking Clang, while
+                // Clang changes the working directory of the entire link.
+                if !swift { clangWorkingDirectory = directory }
+                else if let outputIndex, !linkCommandLine[outputIndex].hasPrefix("/") {
+                    linkCommandLine[outputIndex] = commandURL(linkCommandLine[outputIndex], relativeTo: directory).path
+                }
             }
             guard let outputIndex, let output = outputURL else { return }
             // Universal links write each slice into <arch>/Binary before lipo
@@ -254,7 +259,7 @@ final class NativePreviewBuild {
         }
 
         func linkedInputs(in rawCommand: [String]? = nil) throws -> LinkInputs {
-            let driverArguments = try linkArguments(in: rawCommand ?? linkCommandLine)
+            let driverArguments = try linkArguments(in: rawCommand ?? linkCommandLine).arguments
             let arguments = Self.linkerOrder(driverArguments).map { driverArguments[$0] }
             let command = arguments.map(\.value)
             var items: [LinkInput] = []
@@ -360,18 +365,19 @@ final class NativePreviewBuild {
             }
         }
 
-        private func linkArguments(in raw: [String]) throws -> [LinkArgument] {
-            let command = try expandedCommand(raw, in: driverDirectory)
-            guard let executable = command.first else { return [] }
-            if Self.linkTools.contains(URL(filePath: executable).lastPathComponent) { return command.map { LinkArgument($0, .driver) } }
+        private func linkArguments(in raw: [String]) throws -> (arguments: [LinkArgument], workingDirectory: URL?) {
+            var command = try expandedCommand(raw, in: driverDirectory)
+            guard let executable = command.first else { return ([], nil) }
+            if Self.linkTools.contains(URL(filePath: executable).lastPathComponent) { return (command.map { LinkArgument($0, .driver) }, nil) }
             let driver = LinkArgument(executable, .driver)
             guard NativePreviewBuildInputs.ResponseFileSyntax.driver(command) == .swiftDriver else {
                 let clang = try clangLinkArguments(command.dropFirst(), forwarded: false)
-                return [driver] + clang.scoped + clang.ordinary
+                return ([driver] + clang.scoped + clang.ordinary, clang.workingDirectory)
             }
 
             // Swift sends positional inputs to Clang first, then search paths,
             // frameworks, libraries, -Xlinker and -Xclang-linker.
+            NativePreviewBuildInputs.removeImporterOutputs(from: &command)
             var swift: [LinkArgument] = []
             var runtime: [LinkArgument] = []
             var pathsAndFrameworks: [LinkArgument] = []
@@ -466,7 +472,7 @@ final class NativePreviewBuild {
             }
             let clang = try clangLinkArguments(forwarded[...], forwarded: true)
             let inputs = [driver] + scopedInputs + clang.scoped + swift
-            return inputs + runtime + pathsAndFrameworks + libraries + linker + clang.ordinary
+            return (inputs + runtime + pathsAndFrameworks + libraries + linker + clang.ordinary, workingDirectory)
         }
 
         // The last -Xarch linker option can take the first ordinary linker
@@ -488,6 +494,13 @@ final class NativePreviewBuild {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
                     }
                     guard argument == "-Xarch_" + architecture || argument == "-Xarch_host" else { continue }
+                    // Clang ignores a bare scoped input. For joined library
+                    // options it forwards the value itself as a linker input.
+                    guard operand.hasPrefix("-") else { continue }
+                    if let option = Self.libraryOption(for: operand), ["-l", "-weak-l", "-reexport-l"].contains(option) {
+                        priority.append(.init(String(operand.dropFirst(option.count)), .architectureLinker))
+                        continue
+                    }
                     argument = operand
                 }
                 // Clang can remove these files even when only printing jobs.

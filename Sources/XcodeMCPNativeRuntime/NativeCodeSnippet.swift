@@ -246,6 +246,7 @@ struct NativeCodeSnippet: Decodable {
     // Only temporary objects belong to the snippet. The selected source
     // and Swift sources compiled at link time can both have other outputs.
     private func removeAuxiliaryOutputs(from command: inout [String]) {
+        NativePreviewBuildInputs.removeImporterOutputs(from: &command)
         for index in command.indices.reversed() {
             if let count = NativePreviewBuildInputs.swiftAuxiliaryOutputOperands(command[index]),
                command.indices.contains(index + count) {
@@ -510,8 +511,9 @@ struct NativeCodeSnippet: Decodable {
 
     private struct Archive {
         let original: URL
-        let file: URL
+        let file: URL?
         let members: [URL]
+        let restored: [URL: URL]
         let searchPath: (argument: String, url: URL)
     }
 
@@ -528,23 +530,10 @@ struct NativeCodeSnippet: Decodable {
         let parent = framework.map { root.appendingPathComponent($0.lastPathComponent, isDirectory: true) } ?? root
         let file = parent.appendingPathComponent(output.lastPathComponent)
         let members = try NativePreviewStaging.mergedInputs(of: target, includeArchives: true)
-        // A consumer may link some or all objects directly. Including them
-        // in the archive again would define their symbols twice with -all_load.
-        var direct: Set<URL> = []
-        var linksArchive = true
-        if selection.host.outputURL != output {
-            let hostFiles = Set(try selection.host.linkedInputs().files.map { $0.resolvingSymlinksInPath() })
-            let shared = hostFiles.intersection(members)
-            let objects = try shared.filter { try !NativePreviewBinary.isStaticArchive(at: $0, architecture: target.architecture) }
-            linksArchive = objects.isEmpty || hostFiles.contains(output.resolvingSymlinksInPath())
-            // A force-loaded product can still supply members that an earlier
-            // archive reference didn't load. Direct-object links have no such product.
-            direct = linksArchive ? objects : shared
-        }
         // Build phases may have removed the original objects after libtool
         // ran. Recover only the missing files from the selected architecture.
         let missing = members.filter {
-            !direct.contains($0) && !replacement.originals.contains($0) && !FileManager.default.fileExists(atPath: $0.path)
+            !replacement.originals.contains($0) && !FileManager.default.fileExists(atPath: $0.path)
         }
         let names = Set(missing.map(\.lastPathComponent))
         var restored: [URL: URL] = [:]
@@ -562,6 +551,22 @@ struct NativeCodeSnippet: Decodable {
                 restored[member] = copy
             }
         }
+        // A consumer may link some or all objects directly. Including them
+        // in the archive again would define their symbols twice with -all_load.
+        var direct: Set<URL> = []
+        var linksArchive = true
+        if selection.host.outputURL != output {
+            let hostFiles = Set(try selection.host.linkedInputs().files.map { $0.resolvingSymlinksInPath() })
+            let shared = hostFiles.intersection(members)
+            let objects = try shared.filter { member in
+                if replacement.originals.contains(member) || restored[member] != nil { return true }
+                return try !NativePreviewBinary.isStaticArchive(at: member, architecture: target.architecture)
+            }
+            linksArchive = objects.isEmpty || hostFiles.contains(output.resolvingSymlinksInPath())
+            // A force-loaded product can still supply members that an earlier
+            // archive reference didn't load. Direct-object links have no such product.
+            direct = linksArchive ? objects : shared
+        }
         var inputs: [String] = []
         var inserted = !direct.isDisjoint(with: replacement.originals)
         for member in members where !direct.contains(member) {
@@ -571,7 +576,11 @@ struct NativeCodeSnippet: Decodable {
             } else { inputs.append((restored[member] ?? member).path) }
         }
         if !inserted { inputs.append(replacement.object.path) }
-        guard !inputs.isEmpty else { return nil }
+        // The consumer may have linked every object directly. In that case
+        // it still needs the recovered files, but no archive to load.
+        let archive = Archive(original: output.resolvingSymlinksInPath(), file: inputs.isEmpty ? nil : file,
+            members: members, restored: restored, searchPath: (framework == nil ? "-L" : "-F", root))
+        guard !inputs.isEmpty else { return archive }
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         var command = ["libtool", "-static", "-arch_only", target.architecture]
         // libtool synthesizes an autolink member for these references. A
@@ -587,8 +596,7 @@ struct NativeCodeSnippet: Decodable {
         command += inputs + ["-o", file.path]
         try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Archive.rsp"), sdk: sdk,
             directory: target.linkerDirectory)
-        return Archive(original: output.resolvingSymlinksInPath(), file: file, members: members,
-            searchPath: (framework == nil ? "-L" : "-F", root))
+        return archive
     }
 
     // ld can load an archive through an autolink directive in the replacement
@@ -647,12 +655,9 @@ struct NativeCodeSnippet: Decodable {
             for (input, indices) in merged.archives { loaded[input, default: []].formUnion(indices) }
             return built.filter { merged.objects.contains($0) || merged.archives[$0] != nil }
         }
-        if let archive {
-            let file = archive.file.resolvingSymlinksInPath()
-            if loaded[file] != nil {
-                do { pending += try activeInputs(of: file, inputs: archive.members) }
-                catch { try traceFailed(file, error) }
-            }
+        if let archive, let file = archive.file?.resolvingSymlinksInPath(), loaded[file] != nil {
+            do { pending += try activeInputs(of: file, inputs: archive.members) }
+            catch { try traceFailed(file, error) }
         }
         func collectSettings(for file: URL, provider index: Int) async throws {
             let isProduct = products[file] == index
@@ -737,7 +742,7 @@ struct NativeCodeSnippet: Decodable {
     // selected by the original driver. Only ld consumes the replacement objects.
     @MainActor
     private func compileLinkSources(of owner: NativePreviewBuild.Target, inputs: NativePreviewBuild.Target.LinkInputs,
-                                    replacing replacement: Replacement, in directory: URL, sdk: String,
+                                    substituting objectsByPath: [URL: URL], in directory: URL, sdk: String,
                                     process: NativePreviewProcess) async throws -> [URL: URL] {
         guard let driver = owner.linkCommandLine.first else { return [:] }
         let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver(owner.linkCommandLine) == .swiftDriver
@@ -763,8 +768,8 @@ struct NativeCodeSnippet: Decodable {
         // original object (which the snippet replaces) is still on disk.
         let staged = try NativePreviewStaging.stagedLinkCommand(owner, arguments: inputs.driverArguments,
             output: scratch.appendingPathComponent("Product"), directory: scratch) { path in
-            guard let url = owner.url(for: path), replacement.originals.contains(url.resolvingSymlinksInPath()) else { return path }
-            return replacement.object.path
+            guard let url = owner.url(for: path) else { return path }
+            return objectsByPath[url.resolvingSymlinksInPath()]?.path ?? path
         }
         let unavailable = NativePipelineRequired(reason: "Xcode did not identify the objects compiled while linking \(owner.buildableName).")
         var objects: [URL: URL] = [:]
@@ -865,9 +870,6 @@ struct NativeCodeSnippet: Decodable {
             if let output = owner.outputURL { linked.insert(output.resolvingSymlinksInPath()) }
         }
         var arguments: [String] = []
-        func insertReplacement() {
-            if linked.insert(replacement.object).inserted { arguments.append(replacement.object.path) }
-        }
         var runPaths: Set<String> = ["/usr/lib/swift"]
         func addRunPath(_ path: String) {
             if runPaths.insert(path).inserted { arguments += ["-rpath", path] }
@@ -889,7 +891,9 @@ struct NativeCodeSnippet: Decodable {
                 libraries.append(file)
             }
         }
-        if let archive { addSearchPath(archive.searchPath) }
+        var substitutions = archive?.restored ?? [:]
+        for original in replacement.originals { substitutions[original] = replacement.object }
+        if let archive, archive.file != nil { addSearchPath(archive.searchPath) }
         var linkedArchive = false
         // Xcode's preview link description can omit the main executable's
         // Simulator sections, especially when the app code lives in a debug dylib.
@@ -963,27 +967,24 @@ struct NativeCodeSnippet: Decodable {
                 linked.formUnion(archive.members)
                 continue
             }
-            let compiled = try await compileLinkSources(of: owner, inputs: inputs, replacing: replacement,
+            let compiled = try await compileLinkSources(of: owner, inputs: inputs, substituting: substitutions,
                 in: driver.deletingLastPathComponent(), sdk: platform.sdk, process: process)
             let previouslyLinked = linked
             for item in inputs.items {
                 let path = item.file?.resolvingSymlinksInPath()
                 if let archive, path == archive.original {
+                    guard let file = archive.file else { continue }
                     switch item {
                     case .file(_, let option):
                         if let option { arguments.append(option) }
-                        arguments.append(archive.file.path)
+                        arguments.append(file.path)
                     case .library(let library):
                         arguments += library.linkerArguments
                     }
                     linkedArchive = true
                     continue
                 }
-                if let path, replacement.originals.contains(path) {
-                    insertReplacement()
-                    continue
-                }
-                if let path, let object = compiled[path] {
+                if let path, let object = substitutions[path] ?? compiled[path] {
                     if linked.insert(object).inserted { arguments.append(object.path) }
                     continue
                 }
@@ -1006,8 +1007,10 @@ struct NativeCodeSnippet: Decodable {
             }
         }
         if let archive {
-            if !linkedArchive { arguments.append(archive.file.path) }
-        } else { insertReplacement() }
+            if !linkedArchive, let file = archive.file { arguments.append(file.path) }
+        } else if linked.insert(replacement.object).inserted {
+            arguments.append(replacement.object.path)
+        }
         for (name, data) in simulatorSections.sorted(by: { $0.key < $1.key }) {
             let section = driver.deletingLastPathComponent().appendingPathComponent(name)
             try data.write(to: section)

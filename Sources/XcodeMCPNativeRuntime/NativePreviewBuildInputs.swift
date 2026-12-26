@@ -68,6 +68,7 @@ struct NativePreviewBuildInputs {
         switch option {
         case "-dependency-file", "-dependency-dot", "-serialize-diagnostic-file", "-index-store-path",
              "-coverage-notes-file", "-coverage-data-file", "-opt-record-file", "-stats-file",
+             "-diagnostic-log-file", "-header-include-file", "-stack-usage-file",
              "-MJ", "-MF", "-MT", "-MQ", "-serialize-diagnostics", "--serialize-diagnostics":
             return 1
         case "-MMD", "-MD", "-MP", "-MV", "-save-temps", "--save-temps", "-fsave-optimization-record",
@@ -75,11 +76,45 @@ struct NativePreviewBuildInputs {
             return 0
         default:
             if ["-MJ", "-MF", "-MT", "-MQ", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
-                "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-"].contains(where: option.hasPrefix) {
+                "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-",
+                "-fdiagnostics-add-output="].contains(where: option.hasPrefix) {
                 return 0
             }
             return nil
         }
+    }
+
+    // Swift's importer receives the -Xcc values as one Clang command.
+    // Its -Xclang values form a separate sequence of frontend arguments.
+    static func removeImporterOutputs(from command: inout [String]) {
+        var removed = IndexSet()
+        var forwarding: Range<Int>?
+        var skipDriverOperand = false
+        var skipFrontendOperand = false
+        for i in command.indices where command[i] == "-Xcc" {
+            let wrapped = i > 0 && command[i - 1] == "-Xfrontend"
+            let value = i + (wrapped ? 2 : 1)
+            guard command.indices.contains(value) else { continue }
+            let slots = (wrapped ? i - 1 : i)..<(value + 1)
+            let argument = command[value]
+            if argument == "-Xclang" {
+                forwarding = slots
+                continue
+            }
+            defer { forwarding = nil }
+            let joined = argument.hasPrefix("-Xclang=")
+            if forwarding != nil || joined {
+                let option = joined ? String(argument.dropFirst("-Xclang=".count)) : argument
+                if skipFrontendOperand { skipFrontendOperand = false }
+                else if let count = clangAuxiliaryOutputOperands(option) { skipFrontendOperand = count > 0 }
+                else { continue }
+                if let forwarding { removed.insert(integersIn: forwarding) }
+            } else if skipDriverOperand { skipDriverOperand = false }
+            else if let count = clangAuxiliaryOutputOperands(argument) { skipDriverOperand = count > 0 }
+            else { continue }
+            removed.insert(integersIn: slots)
+        }
+        for range in removed.rangeView.reversed() { command.removeSubrange(range) }
     }
 
     enum ResponseFileSyntax: Equatable {

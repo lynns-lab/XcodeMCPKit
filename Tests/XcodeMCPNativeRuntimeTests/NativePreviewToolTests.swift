@@ -105,6 +105,7 @@ struct NativePreviewToolTests {
             try "func extraValue() -> Int32 { bridgeValue() }".write(to: extra, atomically: true, encoding: .utf8)
             link = ["swiftc", object.path, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-parse-as-library",
                 "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path,
+                "-Xcc", "-Xclang=-header-include-file", "-Xcc", "-Xclang=" + strings.path,
                 "-D", "LINK_SETTING", generated.path, extra.lastPathComponent, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
                 "-Xlinker", "__info_plist", "-Xlinker", info.lastPathComponent, "-o", product.path]
             try """
@@ -208,6 +209,7 @@ struct NativePreviewToolTests {
             try #"extern "C" int linkedValue() { return LINK_SETTING; }"#.write(to: generated, atomically: true, encoding: .utf8)
             link += ["-iframework", vendor.path, "-DLINK_SETTING=7", "-MMD", "-MF", dependenciesFile.path,
                      "-MJ", references.path, "--serialize-diagnostics", diagnostics.path, "-ftime-trace=" + optimizationRecord.path,
+                     "-Xclang", "-header-include-file", "-Xclang", strings.path,
                      "-fno-integrated-as", generated.path, "@Outer.rsp"]
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue() + linkedValue() - 7)"#
         }
@@ -222,6 +224,7 @@ struct NativePreviewToolTests {
                 "-cache-replay-prefix-map", "/^source", root.path,
                 "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
+                "-Xcc", "-Xclang", "-Xcc", "-header-include-file", "-Xcc", "-Xclang", "-Xcc", references.path,
                 "@Compile.rsp", "-emit-reference-dependencies-path", references.path,
                 "-save-optimization-record-path", optimizationRecord.path,
                 "-emit-localized-strings", "-emit-localized-strings-path", root.path,
@@ -570,7 +573,7 @@ struct NativePreviewToolTests {
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.o", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang", "-F", "Driver", "-Wl,-F,Forwarded", "Main.o", "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
-                "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a", "-o", "Host.o"],
+                "-Xarch_arm64", "Omitted.o", "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a", "-o", "Host.o"],
             linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false)
         let inputs = try target.linkedInputs()
         #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a"])
@@ -761,11 +764,13 @@ struct NativePreviewToolTests {
             objects: [(object, [code])], debugDylibEnabled: false, isRunnable: false)
         var host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: [compiler, "-sdk", sdk, "-emit-library", "-o", root.appendingPathComponent("Host.dylib").path] + inputs,
+            linkCommandLine: [compiler, "-sdk", sdk, "-emit-library", "-o",
+                              kind == "joined" ? "Host.dylib" : root.appendingPathComponent("Host.dylib").path] + inputs,
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: true, isRunnable: true)
         try await host.resolveLinkCommand(swiftOptions: { try SwiftLinkOptions.read(from: installation) }) { nil }
         #expect(try host.linksProduct(at: input))
         if kind == "joined" {
+            #expect(host.outputURL == root.appendingPathComponent("Input/Host.dylib"))
             let paths = try host.linkedInputs().searchPaths
             #expect(paths.map(\.url.path) == ["Frameworks", "Joined"].map { root.appendingPathComponent("Input/" + $0).path })
         }
@@ -1023,8 +1028,10 @@ struct NativePreviewToolTests {
         #expect(hosted.host.moduleName == "Host")
         #expect(hosted.source.moduleName == "FixtureKit")
         // A post-build phase can remove intermediates while the archive remains usable.
-        try FileManager.default.removeItem(at: previewObject)
-        if forceLoad { try FileManager.default.removeItem(at: core) }
+        if forceLoad {
+            try FileManager.default.removeItem(at: previewObject)
+            try FileManager.default.removeItem(at: core)
+        }
         let frontend = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var snippetTarget = hosted.source
@@ -1052,8 +1059,12 @@ struct NativePreviewToolTests {
         let tool = root.appendingPathComponent("Consumer")
         let toolCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple, appObject.path, "-F", root.path,
             "-Xlinker", "-all_load", support.path, "-o", tool.path]
-            + (forceLoad ? [binary.path] : [core.path, packageObject.path, mergedArchive.path, "-lz"])
+            + (forceLoad ? [binary.path] : [core.path, previewObject.path, packageObject.path, mergedArchive.path, "-lz"])
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + toolCommand)
+        if !forceLoad {
+            try FileManager.default.removeItem(at: core)
+            try FileManager.default.removeItem(at: previewObject)
+        }
         var consumer = NativePreviewBuild.Target(moduleName: "Consumer", buildableName: "Consumer", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: toolCommand, linkerWorkingDirectory: root.path,
             objects: [(appObject, []), (packageObject, [])], debugDylibEnabled: false, isRunnable: true)
