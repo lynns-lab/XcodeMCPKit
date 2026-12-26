@@ -63,7 +63,8 @@ struct NativePreviewToolTests {
         var dependencies: [NativePreviewBuild.Target] = []
         let expression: String
         let support = root.appendingPathComponent("Private/libSupport.dylib")
-        try await compilePreviewLibrary(at: support, platform: .macOS, installName: "@rpath/libSupport.dylib")
+        try await compilePreviewLibrary(at: support, platform: .macOS,
+            installName: script ? "@rpath/libSupport.dylib" : "@loader_path/Private/libSupport.dylib")
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", support.path])
         if script {
             link = ["swiftc", object.path, "-link-objc-runtime", "-o", product.path]
@@ -106,15 +107,20 @@ struct NativePreviewToolTests {
             let vendor = root.appendingPathComponent("Vendor")
             let library = vendor.appendingPathComponent("Marker.framework/Marker")
             try FileManager.default.createDirectory(at: library.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let inner = app.appendingPathComponent("Contents/Frameworks/libInner.dylib")
+            let embedded = app.appendingPathComponent("Contents/Frameworks/Marker.framework/Marker")
+            let inner = embedded.deletingLastPathComponent().appendingPathComponent("libInner.dylib")
             try FileManager.default.createDirectory(at: inner.deletingLastPathComponent(), withIntermediateDirectories: true)
             let marker = root.appendingPathComponent("Marker.c")
             try #"const char *inner(void) { return "42"; }"#.write(to: marker, atomically: true, encoding: .utf8)
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-dynamiclib",
-                "-install_name", "@executable_path/../Frameworks/libInner.dylib", marker.path, "-o", inner.path])
+                "-install_name", "@loader_path/libInner.dylib", marker.path, "-o", inner.path])
             try "const char *inner(void); const char *marker(void) { return inner(); }".write(to: marker, atomically: true, encoding: .utf8)
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-dynamiclib",
-                "-install_name", "@loader_path/Libraries/Marker.framework/Marker", marker.path, inner.path, "-o", library.path])
+                "-install_name", "@executable_path/../Frameworks/Marker.framework/Marker", marker.path, inner.path, "-o", library.path])
+            try FileManager.default.copyItem(at: library, to: embedded)
+            let other = root.appendingPathComponent("Marker.framework/Marker")
+            try FileManager.default.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: support, to: other)
             let code = root.appendingPathComponent("Registration.mm")
             let member = root.appendingPathComponent("Registration.o")
             let archive = root.appendingPathComponent("Registration.a")
@@ -134,7 +140,7 @@ struct NativePreviewToolTests {
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
             try "private import Dispatch\ntypealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-disable-implicit-concurrency-module-import",
-                "-sanitize=address", "/^source/Helper.swift"]
+                "-sanitize=address", "-F", root.path, "/^source/Helper.swift"]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
             -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -F "\(vendor.path)" -needed_framework Marker
@@ -159,7 +165,10 @@ struct NativePreviewToolTests {
             codeSnippet: """
             #if os(macOS)
             import Dispatch
+            import CoreFoundation
             import struct Foundation.URL; await _Concurrency.Task.yield()
+            CFRunLoopStop(CFRunLoopGetMain())
+            try await _Concurrency.Task.sleep(for: .milliseconds(10))
             #else
             import UIKit
             #endif
@@ -677,8 +686,13 @@ struct NativePreviewToolTests {
             "-Xlinker", "___debug_main_executable_dylib_entry_point", "-install_name", "@rpath/Host.debug.dylib",
             "-Xlinker", "-dependency_info", "-Xlinker", dependencyInfo.path, "-Xlinker", "-object_path_lto", "-Xlinker", ltoOutput.path,
             "-Xlinker", "-no_adhoc_codesign", "-o", appImage.path]
-        if forceLoad { appCommand.append("-ObjC") }
-        else { appCommand += ["-framework", "FixtureKit"] }
+        if forceLoad {
+            let response = root.appendingPathComponent("Host arguments.rsp")
+            // Expanding these paths alongside the other flags exceeds Process's argument limit.
+            try String(repeating: "\"-L\(root.path)\"\n", count: 4_096)
+                .write(to: response, atomically: true, encoding: .utf8)
+            appCommand += ["-ObjC", "@" + response.path]
+        } else { appCommand += ["-framework", "FixtureKit"] }
         appCommand += ["-Xlinker", "-force_load", "-Xlinker", forceLoad ? binary.path : mergedArchive.path]
         let developer = try await previewBinaryOutput("/usr/bin/xcode-select", ["-p"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let process = NativePreviewProcess(installation: try NativeXcodeInstallation(developerDirectory: URL(filePath: developer)), artifacts: root)
@@ -970,7 +984,7 @@ struct NativePreviewToolTests {
     }
 
     @Test func staticFrameworkSidecarRetainsCodeAndStagesItsDynamicDependency() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Framework's folder \(UUID())")
         defer { try? FileManager.default.removeItem(at: root) }
         let framework = root.appendingPathComponent("FixtureKit.framework")
         let binary = framework.appendingPathComponent("FixtureKit")

@@ -170,7 +170,8 @@ struct NativeCodeSnippet: Decodable {
                 }
                 exit(0)
             }
-            CFRunLoopRun()
+            // A run-loop stop during suspension does not finish the snippet.
+            while true { CFRunLoopRun() }
         }
         """
     }
@@ -274,7 +275,8 @@ struct NativeCodeSnippet: Decodable {
             }
             try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": roots]).write(to: mapping)
             do {
-                try await invokeCompiler(command, workingDirectory: workingDirectory, directory: directory, process: process)
+                try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Snippet.rsp"),
+                    directory: workingDirectory)
                 return retained + [object]
             } catch NativeRuntimeError.invocation(let diagnostic) {
                 if !generated.imports.isEmpty {
@@ -315,20 +317,6 @@ struct NativeCodeSnippet: Decodable {
             levels[module] = line <= originalLines ? String(match.4) : String(match.3)
         }
         return levels
-    }
-
-    @MainActor
-    private func invokeCompiler(_ command: [String], workingDirectory: URL?, directory: URL, process: NativePreviewProcess) async throws {
-        let arguments = directory.appendingPathComponent("Snippet.rsp")
-        try writeArguments(command.dropFirst(), to: arguments)
-        _ = try await process.run(command[0], ["@" + arguments.path], directory: workingDirectory)
-    }
-
-    private func writeArguments(_ values: some Sequence<String>, to file: URL) throws {
-        let flags = values.map { argument in
-            "\"" + argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
-        }
-        try flags.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
     }
 
     // Only script globals have implicit main-actor isolation. Applying -default-isolation
@@ -451,9 +439,13 @@ struct NativeCodeSnippet: Decodable {
         var staged = NativePreviewStaging.FrameworkDependencies()
         func locate(_ file: URL) throws {
             guard let installName = try NativePreviewBinary.dynamicLibrary(at: file)?.identifier else { return }
-            // A relative install name belongs to the original importer. Change only
-            // the temporary executable so inner libraries still load their own siblings.
+            // Prefer the embedded copy so @loader_path in that library still sees
+            // its siblings. Redirect unembedded dependencies on the temporary executable.
             if installName.hasPrefix("@loader_path/") || installName.hasPrefix("@executable_path/") {
+                let relative = installName.drop(while: { $0 != "/" }).dropFirst()
+                let embedded = executable.deletingLastPathComponent().appendingPathComponent(String(relative)).resolvingSymlinksInPath()
+                if embedded.path.hasPrefix(driver.deletingLastPathComponent().resolvingSymlinksInPath().path + "/"),
+                   FileManager.default.fileExists(atPath: embedded.path) { return }
                 staged.relocations.append(.init(library: executable.lastPathComponent, name: installName, replacement: file.path))
                 return
             }
@@ -513,9 +505,7 @@ struct NativeCodeSnippet: Decodable {
                     }
                 }
             }
-            for path in owner.searchPaths(in: owner.compileCommandLine) + owner.searchPaths(in: flags) {
-                addSearchPath(path)
-            }
+            for path in owner.searchPaths(in: flags) { addSearchPath(path) }
             for library in inputs.libraries {
                 if let file = library.file {
                     let path = file.resolvingSymlinksInPath()
@@ -525,6 +515,9 @@ struct NativeCodeSnippet: Decodable {
                 }
                 arguments += library.linkerArguments
             }
+        }
+        for owner in owners {
+            for path in owner.searchPaths(in: owner.compileCommandLine) { addSearchPath(path) }
         }
         for path in dependencies.searchPaths { addSearchPath(path) }
         for library in dependencies.libraries { arguments += library.linkerArguments }
@@ -546,7 +539,7 @@ struct NativeCodeSnippet: Decodable {
         // Swift expands its response files before starting Clang. Pass the file
         // through both drivers so only ld expands the full list of inputs.
         let response = driver.deletingLastPathComponent().appendingPathComponent("Link.rsp")
-        try writeArguments(arguments, to: response)
+        try NativePreviewBuildInputs.writeResponseArguments(arguments, to: response, syntax: .llvmGNU)
         driverArguments += ["-Xclang-linker", "-Wl,@" + response.lastPathComponent, "-o", executable.path]
         return (driverArguments, staged)
     }

@@ -45,7 +45,14 @@ struct NativePreviewBuildInputs {
         }
     }
 
-    enum ResponseFileSyntax: Equatable { case llvmGNU, swiftDriver }
+    enum ResponseFileSyntax: Equatable {
+        case llvmGNU, swiftDriver
+
+        static func driver(_ path: String) -> Self {
+            let tool = URL(filePath: path).lastPathComponent
+            return tool == "swiftc" || tool == "swift" ? .swiftDriver : .llvmGNU
+        }
+    }
 
     struct CompilerCommand {
         let arguments: [String]
@@ -595,6 +602,15 @@ struct NativePreviewBuildInputs {
             try collectResponseFiles(nested, relativeTo: directory, syntax: syntax, read: read, into: &files,
                 visiting: visiting.union([url]))
         }
+    }
+
+    static func writeResponseArguments(_ values: some Sequence<String>, to file: URL, syntax: ResponseFileSyntax) throws {
+        let flags = values.map { argument in
+            var escaped = argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            if syntax == .swiftDriver { escaped = escaped.replacingOccurrences(of: "'", with: "\\'") }
+            return "\"" + escaped + "\""
+        }
+        try flags.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
     }
 
     static func responseArguments(_ data: Data, syntax: ResponseFileSyntax) throws -> [String] {

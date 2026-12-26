@@ -387,7 +387,7 @@ enum NativePreviewStaging {
             let archive = try NativePreviewBinary.isStaticArchive(at: output)
             guard try archive || NativePreviewBinary.file(at: output)?.header.fileType == .object else { continue }
             let inputs = try target.linkedInputs()
-            result.searchPaths += target.searchPaths(in: target.compileCommandLine) + target.searchPaths(in: inputs.arguments.map(\.value))
+            result.searchPaths += target.searchPaths(in: inputs.arguments.map(\.value)) + target.searchPaths(in: target.compileCommandLine)
             for input in inputs.files {
                 let path = input.resolvingSymlinksInPath()
                 if outputs.contains(path) {
@@ -435,7 +435,7 @@ enum NativePreviewStaging {
         // A Swift input supplies runtime libraries without recompiling the source product.
         let linkSource = app.deletingLastPathComponent().appendingPathComponent("PreviewSource.swift")
         try Data().write(to: linkSource)
-        var arguments = ["--sdk", platform.sdk, "swiftc", "-emit-library", "-parse-as-library", "-target", platform.triple, "-sdk", sdk,
+        var arguments = ["swiftc", "-emit-library", "-parse-as-library", "-target", platform.triple, "-sdk", sdk,
             linkSource.path, "-lc++"]
         arguments += archive ? ["-Xlinker", "-force_load", "-Xlinker", input.path] : [input.path]
         arguments += [
@@ -464,8 +464,7 @@ enum NativePreviewStaging {
         for library in inputs.libraries {
             arguments += library.arguments
         }
-        let command = ["/usr/bin/xcrun"] + arguments
-        _ = try await process.xcrun(arguments)
+        try await process.runCompiler(arguments, responseFile: linkSource.appendingPathExtension("rsp"), sdk: platform.sdk)
         // Native debug links can defer code signing to Xcode; this generated copy has its own signing owner.
         _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", image.path])
         if let framework = frameworkBundle(containing: output) {
@@ -474,7 +473,7 @@ enum NativePreviewStaging {
                 _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", copiedFramework.path])
             }
         }
-        let linkedInputs = try source.linkedInputs(in: command)
+        let linkedInputs = try source.linkedInputs(in: arguments)
         return LinkedPreviewImage(url: image, searchPaths: linkedInputs.searchPaths, linkInputs: linkedInputs.files)
     }
 
@@ -489,7 +488,7 @@ enum NativePreviewStaging {
         try copyReplacingItem(output, to: input)
         let command = try hostedStaticProductCommand(source: source, host: host, product: input, image: image,
             installName: installName)
-        _ = try await process.run(command[0], Array(command.dropFirst()),
+        try await process.runCompiler(command, responseFile: directory.appendingPathComponent("HostLink.rsp"),
             directory: host.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) })
         _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", image.path])
         let inputs = try host.linkedInputs(in: command)
@@ -600,7 +599,8 @@ enum NativePreviewStaging {
                 index += 1
             }
         }
-        for path in source.searchPaths(in: source.compileCommandLine) + source.searchPaths(in: source.linkCommandLine) {
+        let sourceFlags = try source.linkedInputs().arguments.map(\.value)
+        for path in source.searchPaths(in: sourceFlags) + source.searchPaths(in: source.compileCommandLine) {
             result += [path.argument == "-L" ? "-L" : "-F", path.url.path]
         }
         let sourceArguments = mergesArchives

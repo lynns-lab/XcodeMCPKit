@@ -143,8 +143,7 @@ final class NativePreviewBuild {
         }
 
         private func linkArguments(in raw: [String]) throws -> [(value: String, forwarded: Bool)] {
-            let tool = raw.first.map { URL(filePath: $0).lastPathComponent }
-            let syntax: NativePreviewBuildInputs.ResponseFileSyntax = tool == "swiftc" || tool == "swift" ? .swiftDriver : .llvmGNU
+            let syntax = raw.first.map(NativePreviewBuildInputs.ResponseFileSyntax.driver) ?? .llvmGNU
             func expand(_ arguments: [String], syntax: NativePreviewBuildInputs.ResponseFileSyntax,
                         visiting: Set<URL> = []) throws -> [String] {
                 var expanded: [String] = []

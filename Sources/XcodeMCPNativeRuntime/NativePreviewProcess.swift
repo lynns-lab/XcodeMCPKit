@@ -134,6 +134,19 @@ final class NativePreviewProcess {
         return String(decoding: try handle.read(upToCount: Int(size)) ?? Data(), as: UTF8.self)
     }
 
+    // Process limits the number of arguments even when they fit in ARG_MAX.
+    // Swift must also use a response file when it starts Clang for the final link.
+    func runCompiler(_ command: [String], responseFile: URL, sdk: String? = nil, directory: URL? = nil) async throws {
+        let syntax = NativePreviewBuildInputs.ResponseFileSyntax.driver(command[0])
+        try NativePreviewBuildInputs.writeResponseArguments(command.dropFirst(), to: responseFile, syntax: syntax)
+        let flags = (syntax == .swiftDriver ? ["-driver-force-response-files"] : []) + ["@" + responseFile.path]
+        if let sdk {
+            _ = try await run("/usr/bin/xcrun", ["--sdk", sdk, command[0]] + flags, directory: directory)
+        } else {
+            _ = try await run(command[0], flags, directory: directory)
+        }
+    }
+
     func xcrun(_ arguments: [String], environment: [String: String] = [:],
                retainingLargeLogsIn destination: URL? = nil) async throws -> String {
         try await run("/usr/bin/xcrun", arguments, environment: environment, retainingLargeLogsIn: destination)
