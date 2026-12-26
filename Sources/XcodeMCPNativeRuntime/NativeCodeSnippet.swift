@@ -906,10 +906,7 @@ struct NativeCodeSnippet: Decodable {
         let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver(owner.linkCommandLine) == .swiftDriver
         let clangDrivers: Set<String> = ["clang", "clang++", "cc", "c++"]
         guard swift || clangDrivers.contains(URL(filePath: driver).lastPathComponent) else { return [:] }
-        let sources = inputs.driverArguments.compactMap { argument -> URL? in
-            guard argument.isSwiftSource else { return nil }
-            return owner.url(for: argument.value, swiftSource: true)?.resolvingSymlinksInPath()
-        }
+        let sources = inputs.driverArguments.filter(\.isSwiftSource).map(\.value)
         let files = Set(inputs.files)
         let explicitLanguage = inputs.driverArguments.contains {
             ($0.destination == .compiler || $0.destination == .clangCompiler) && $0.value == "-x"
@@ -926,51 +923,59 @@ struct NativeCodeSnippet: Decodable {
         // original object (which the snippet replaces) is still on disk.
         let product = try NativePreviewStaging.stagedOutput(for: owner, inputs: inputs, in: scratch,
             fallback: scratch.appendingPathComponent("Product"))
-        let staged = try NativePreviewStaging.stagedLinkCommand(owner, arguments: inputs.driverArguments,
+        var staged = try NativePreviewStaging.stagedLinkCommand(owner, arguments: inputs.driverArguments,
             output: product, directory: scratch) { path in
             guard let url = owner.url(for: path) else { return path }
             return objectsByPath[url.resolvingSymlinksInPath()]?.path ?? path
         }
         let unavailable = NativePipelineRequired(reason: "Xcode did not identify the objects compiled while linking \(owner.buildableName).")
         var objects: [URL: URL] = [:]
-        var plannedOutputs: [String: URL] = [:]
-        let jobs = try await process.compilerJobs(staged, sdk: sdk, directory: owner.driverDirectory, scratch: scratch)
-        for (index, job) in jobs.enumerated() where job.dropFirst().first == "-frontend" {
-            let response = scratch.appendingPathComponent("Swift-\(index).rsp")
-            var compiler = try owner.expandedCommand(job, in: owner.driverDirectory)
-            guard compiler.dropFirst(2).first == "-c" || compiler.dropFirst(2).first == "-emit-bc" else { continue }
-            removeAuxiliaryOutputs(from: &compiler)
-            let outputs = compiler.indices.filter { compiler[$0] == "-o" && compiler.indices.contains($0 + 1) }
-            let primaries = compiler.indices.compactMap { i -> URL? in
-                guard compiler[i] == "-primary-file", compiler.indices.contains(i + 1) else { return nil }
-                return owner.url(for: compiler[i + 1], swiftSource: true)?.resolvingSymlinksInPath()
+        // Give both drivers the same object paths. Swift can produce one file
+        // for the whole module (the empty key), or one per source, including
+        // bitcode when link-time optimization is enabled.
+        let map = scratch.appendingPathComponent("LinkObjects.json")
+        let outputFlags = ["-output-file-map", map.path]
+        var outputs: [String: URL] = [:]
+        if !sources.isEmpty {
+            for (index, source) in (sources + [""]).enumerated() {
+                outputs[source] = scratch.appendingPathComponent("Link-\(index).o")
             }
-            // Whole-module jobs have no primary file and can produce one object
-            // for all inputs or one for each input when multithreaded.
-            let files = primaries.isEmpty ? sources : primaries
-            guard outputs.count == files.count || outputs.count == 1 else { throw unavailable }
-            let outputFiles = outputs.map { position in
-                let file = scratch.appendingPathComponent("Link-\(index)-\(position).o")
-                plannedOutputs[compiler[position + 1]] = file
-                compiler[position + 1] = file.path
-                return file
-            }
-            for (offset, source) in files.enumerated() {
-                objects[source] = outputFiles[outputFiles.count == 1 ? 0 : offset]
-            }
-            try await process.runCompiler(compiler, responseFile: response, directory: owner.driverDirectory)
+            let mapping = outputs.mapValues { ["object": $0.path, "llvm-bc": $0.path] }
+            try JSONEncoder().encode(mapping).write(to: map)
+            staged.insert(contentsOf: outputFlags, at: staged.firstIndex(of: "--") ?? staged.endIndex)
         }
-        guard sources.allSatisfy({ objects[$0] != nil }) else { throw unavailable }
+        let jobs = try await process.compilerJobs(staged, sdk: sdk, directory: owner.driverDirectory, scratch: scratch)
+        if !sources.isEmpty {
+            // Let the driver schedule the prerequisites of an explicit module
+            // build. Its printed jobs need not be in dependency order.
+            func moduleName() throws -> String {
+                for job in jobs where job.dropFirst().first == "-frontend" {
+                    let command = try owner.expandedCommand(job, in: owner.driverDirectory)
+                    guard command.dropFirst(2).first == "-c" || command.dropFirst(2).first == "-emit-bc",
+                          let name = command.lastIndex(of: "-module-name"), command.indices.contains(name + 1) else { continue }
+                    return command[name + 1]
+                }
+                throw unavailable
+            }
+            var compiler = try [driver] + inputs.swiftCompilerArguments + ["-c", "-module-name", moduleName()]
+            compiler += NativePreviewStaging.swiftModuleCaches(in: scratch) + outputFlags + ["--"] + sources
+            try await process.runCompiler(compiler, responseFile: scratch.appendingPathComponent("Swift.rsp"),
+                sdk: driver.hasPrefix("/") ? nil : sdk, directory: owner.driverDirectory)
+            let wholeModule = outputs[""].flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+            for source in sources {
+                guard let url = owner.url(for: source, swiftSource: true),
+                      let file = wholeModule ?? outputs[source], FileManager.default.fileExists(atPath: file.path) else { throw unavailable }
+                objects[url.resolvingSymlinksInPath()] = file
+            }
+        }
         guard needsClang else { return objects }
         let clangJobs: [[String]]
         if swift {
-            // The Swift driver can pass more sources to Clang. Use the
-            // generated objects in place of the driver's temporary paths.
+            // The Swift driver can pass additional sources to Clang.
             guard let link = jobs.first(where: { job in
                 job.first.map { clangDrivers.contains(URL(filePath: $0).lastPathComponent) } == true
             }) else { throw unavailable }
-            let command = link.map { plannedOutputs[$0]?.path ?? $0 }
-            clangJobs = try await process.compilerJobs(command, sdk: sdk, directory: owner.driverDirectory, scratch: scratch)
+            clangJobs = try await process.compilerJobs(link, sdk: sdk, directory: owner.driverDirectory, scratch: scratch)
         } else {
             clangJobs = jobs
         }

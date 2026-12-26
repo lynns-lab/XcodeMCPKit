@@ -362,25 +362,24 @@ enum NativePreviewStaging {
                 var resolvedInNativeApp = false
                 // dyld can load a different image with the same install name
                 // as the one used for linking. Resolve loader paths in order.
-                if name.hasPrefix("@") || nativeApp != nil {
+                let system = name.hasPrefix("/usr/lib/") || name.hasPrefix("/System/Library/")
+                if !system {
                     let candidates = name.hasPrefix("@rpath/")
                         ? runtimePaths.map { $0.appendingPathComponent(String(name.dropFirst("@rpath/".count))) }
                         : runtimeURLs(name, importer: current.library.output)
-                    for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
-                        let embedded = try nativePath(candidate) != nil
-                        if (embedded || name.hasPrefix("@")), var resolved = try library(at: candidate) {
-                            // The original target owns the link command for
-                            // dependencies of an embedded or copied image.
-                            if let original = try libraries.first(where: { library in
-                                try library.identifier == resolved.identifier && library.target != nil &&
-                                    NativePreviewBinary.matches(library.output, resolved.output, architecture: architecture)
-                            }) {
-                                resolved.target = original.target
-                            }
-                            dependency = resolved
-                            resolvedInNativeApp = embedded && name.hasPrefix("@")
-                            break
+                    for candidate in candidates {
+                        guard var resolved = try library(at: candidate) else { continue }
+                        // The original target owns the link command for
+                        // dependencies of an embedded or copied image.
+                        if let original = try libraries.first(where: { library in
+                            try library.identifier == resolved.identifier && library.target != nil &&
+                                NativePreviewBinary.matches(library.output, resolved.output, architecture: architecture)
+                        }) {
+                            resolved.target = original.target
                         }
+                        dependency = resolved
+                        resolvedInNativeApp = try name.hasPrefix("@") && nativePath(candidate) != nil
+                        break
                     }
                 }
                 if dependency == nil { dependency = matches.first { $0.output.path == name } }
@@ -388,18 +387,13 @@ enum NativePreviewStaging {
                     let linked = linkedLibraries.filter { $0.identifier == name || $0.output.path == name }
                     if linked.count == 1 { dependency = linked[0] }
                 }
-                if dependency == nil, name.hasPrefix("/usr/lib/") || name.hasPrefix("/System/Library/") { continue }
-                if dependency == nil {
-                    let candidates: [URL]
-                    if name.hasPrefix("@rpath/") {
-                        let relative = String(name.dropFirst("@rpath/".count))
-                        let paths = searchPaths.filter { $0.framework == relative.contains(".framework/") }.map(\.url)
-                        candidates = paths.map { $0.appendingPathComponent(relative) }
-                    } else {
-                        candidates = name.hasPrefix("/") ? [URL(filePath: name)] : []
-                    }
+                if dependency == nil, system { continue }
+                if dependency == nil, name.hasPrefix("@rpath/") {
+                    let relative = String(name.dropFirst("@rpath/".count))
+                    let paths = searchPaths.filter { $0.framework == relative.contains(".framework/") }.map(\.url)
                     // Prebuilt inputs have no native target record; their real load commands and linker paths locate them.
-                    for candidate in candidates {
+                    for directory in paths {
+                        let candidate = directory.appendingPathComponent(relative)
                         if let built = libraries.first(where: { $0.output.resolvingSymlinksInPath() == candidate.resolvingSymlinksInPath() }) {
                             dependency = built
                             break
@@ -722,6 +716,11 @@ enum NativePreviewStaging {
         }
     }
 
+    static func swiftModuleCaches(in directory: URL) -> [String] {
+        let cache = directory.appendingPathComponent("ModuleCache").path
+        return ["-module-cache-path", cache, "-sdk-module-cache-path", cache, "-clang-scanner-module-cache-path", cache]
+    }
+
     // Keep the driver's argument order and redirect its auxiliary outputs and
     // file lists away from Xcode's build directory.
     static func stagedLinkCommand(_ target: NativePreviewBuild.Target, arguments original: [NativePreviewBuild.Target.LinkArgument],
@@ -893,6 +892,7 @@ enum NativePreviewStaging {
             else { appendLinkerArguments([pendingObject.path], to: &result) }
         }
         appendLinkerArguments(linkerArguments, to: &result)
+        if original.contains(where: \.isSwiftSource) { result += swiftModuleCaches(in: directory) }
         if !swiftInputs.isEmpty { result += ["--"] + swiftInputs }
         return result
     }

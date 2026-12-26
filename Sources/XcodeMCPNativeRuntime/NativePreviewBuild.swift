@@ -275,6 +275,7 @@ final class NativePreviewBuild {
             let items: [LinkInput]
             let arguments: [LinkArgument]
             let driverArguments: [LinkArgument]
+            let swiftCompilerArguments: [String]
 
             var linksObjectiveCRuntime: Bool {
                 var swift = false
@@ -375,7 +376,8 @@ final class NativePreviewBuild {
         }
 
         private func linkedInputs(in rawCommand: [String], fileList: (String, [String]) throws -> [String]) throws -> LinkInputs {
-            let driverArguments = try linkArguments(in: rawCommand).arguments
+            let parsed = try linkArguments(in: rawCommand)
+            let driverArguments = parsed.arguments
             // Darwin Clang inserts LIBRARY_PATH after driver -L and -Xarch
             // arguments and before the ordinary inputs forwarded to ld.
             var effective = driverArguments
@@ -452,7 +454,8 @@ final class NativePreviewBuild {
             }
             var seen: Set<URL> = []
             let files = items.compactMap(\.file).filter { seen.insert($0.resolvingSymlinksInPath()).inserted }
-            return LinkInputs(files: files, searchPaths: searchPaths, items: items, arguments: arguments, driverArguments: driverArguments)
+            return LinkInputs(files: files, searchPaths: searchPaths, items: items, arguments: arguments,
+                              driverArguments: driverArguments, swiftCompilerArguments: parsed.swiftCompilerArguments)
         }
 
         // Driver arguments are literal paths. URL(filePath:) expands a
@@ -507,14 +510,15 @@ final class NativePreviewBuild {
             }
         }
 
-        private func linkArguments(in raw: [String]) throws -> (arguments: [LinkArgument], swiftDirectory: URL?, clangDirectory: URL?) {
+        private func linkArguments(in raw: [String]) throws
+            -> (arguments: [LinkArgument], swiftDirectory: URL?, clangDirectory: URL?, swiftCompilerArguments: [String]) {
             var command = try expandedCommand(raw, in: driverDirectory)
-            guard let executable = command.first else { return ([], nil, nil) }
-            if Self.linkTools.contains(URL(filePath: executable).lastPathComponent) { return (command.map { LinkArgument($0, .driver) }, nil, nil) }
+            guard let executable = command.first else { return ([], nil, nil, []) }
+            if Self.linkTools.contains(URL(filePath: executable).lastPathComponent) { return (command.map { LinkArgument($0, .driver) }, nil, nil, []) }
             let driver = LinkArgument(executable, .driver)
             guard NativePreviewBuildInputs.ResponseFileSyntax.driver(command) == .swiftDriver else {
                 let clang = try clangLinkArguments(command.dropFirst(), forwarded: false)
-                return ([driver] + clang.scoped + clang.ordinary, nil, clang.workingDirectory)
+                return ([driver] + clang.scoped + clang.ordinary, nil, clang.workingDirectory, [])
             }
 
             // Swift sends positional inputs to Clang first, then search paths,
@@ -617,8 +621,12 @@ final class NativePreviewBuild {
             }
             let clang = try clangLinkArguments(forwarded[...], forwarded: true)
             let inputs = [driver] + scopedInputs + clang.scoped + swift
+            // The final link runs separately. Keep autolink directives in
+            // the objects instead of moving them to the driver's link job.
+            let compiler = swift.filter { $0.destination == .compiler && $0.value != "-explicit-auto-linking" }
+                + runtime + pathsAndFrameworks
             return (inputs + runtime + pathsAndFrameworks + libraries + linker + clang.ordinary,
-                    workingDirectory, clang.workingDirectory ?? tailDirectory)
+                    workingDirectory, clang.workingDirectory ?? tailDirectory, compiler.map(\.value))
         }
 
         // The last -Xarch linker option can take the first ordinary linker

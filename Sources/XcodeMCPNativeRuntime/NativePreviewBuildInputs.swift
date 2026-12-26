@@ -57,7 +57,9 @@ struct NativePreviewBuildInputs {
              "-dump-api-path", "-dump-migration-states-dir", "-pch-output-dir":
             return 1
         case "-emit-localized-strings", "-save-optimization-record", "-save-temps", "-emit-dependencies",
-             "-emit-reference-dependencies", "-serialize-diagnostics":
+             "-emit-reference-dependencies", "-serialize-diagnostics", "-emit-symbol-graph", "-emit-module",
+             "-emit-objc-header", "-emit-module-interface", "-emit-tbd", "-emit-module-summary",
+             "-emit-api-descriptor", "-emit-digester-baseline", "-emit-loaded-module-trace":
             return 0
         default:
             if option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir")) { return 1 }
@@ -71,15 +73,16 @@ struct NativePreviewBuildInputs {
         case "-dependency-file", "-dependency-dot", "-serialize-diagnostic-file", "-index-store-path",
              "-coverage-notes-file", "-coverage-data-file", "-opt-record-file", "-stats-file",
              "-diagnostic-log-file", "-header-include-file", "-stack-usage-file", "-dumpdir", "-dsym-dir",
-             "-MJ", "-MF", "-MT", "-MQ", "-serialize-diagnostics", "--serialize-diagnostics":
+             "-MJ", "-MF", "-MT", "-MQ", "-serialize-diagnostics", "--serialize-diagnostics", "-gen-cdb-fragment-path":
             return 1
         case "-MMD", "-MD", "-MP", "-MV", "-save-temps", "--save-temps", "-fsave-optimization-record",
-             "-ftime-trace", "-save-stats", "-fmodule-output":
+             "-ftime-trace", "-save-stats", "-fmodule-output", "-emit-symbol-graph", "--emit-extension-symbol-graphs":
             return 0
         default:
             if ["-MJ", "-MF", "-MT", "-MQ", "-dsym-dir", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
                 "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-",
                 "-fdiagnostics-add-output=", "-fthin-link-bitcode=", "-fmodule-output=",
+                "--emit-source-metadata=", "--source-metadata-list=", "--symbol-graph-dir=",
                 "-coverage-notes-file=", "-coverage-data-file="].contains(where: option.hasPrefix) {
                 return 0
             }

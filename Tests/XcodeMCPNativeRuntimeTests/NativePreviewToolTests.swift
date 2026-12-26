@@ -68,6 +68,8 @@ struct NativePreviewToolTests {
         let thinLink = root.appendingPathComponent("Thin Link.bc")
         let notes = root.appendingPathComponent("Generated.gcno")
         let counts = root.appendingPathComponent("Registration.gcda")
+        let records = root.appendingPathComponent("Link Records")
+        try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
         let products = objects.map(\.file) + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product, thinLink, notes]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
@@ -110,6 +112,7 @@ struct NativePreviewToolTests {
             """.write(to: generated, atomically: true, encoding: .utf8)
             try "func extraValue() -> Int32 { bridgeValue() }".write(to: extra, atomically: true, encoding: .utf8)
             link = ["swiftc", object.path, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-parse-as-library",
+                "-explicit-module-build", "-module-cache-path", records.path, "-driver-force-response-files", "-explicit-auto-linking",
                 "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path, "-l", "stdc++",
                 "-Xclang-linker", "-flto=thin", "-Xclang-linker", "-fthin-link-bitcode=" + thinLink.path,
                 "-Xcc", "-Xclang=-header-include-file", "-Xcc", "-Xclang=" + strings.path,
@@ -228,6 +231,9 @@ struct NativePreviewToolTests {
             }
             """.write(to: generated, atomically: true, encoding: .utf8)
             link += ["-iframework", vendor.path, "-Wp,-dependency-file," + dependenciesFile.path + ",-MT,Link,-DLINK_SETTING=7",
+                     "--emit-source-metadata=" + records.appendingPathComponent("Source.json").path,
+                     "-Xclang", "-emit-symbol-graph", "-Xclang", "--symbol-graph-dir=" + records.path,
+                     "-gen-cdb-fragment-path", records.path,
                      "-MMD", "-MF", dependenciesFile.path,
                      "-MJ", references.path, "--serialize-diagnostics", diagnostics.path, "-ftime-trace=" + optimizationRecord.path,
                      "-Xclang", "-header-include-file", "-Xclang", strings.path,
@@ -281,6 +287,7 @@ struct NativePreviewToolTests {
         #expect(try String(contentsOf: source, encoding: .utf8) == original)
         #expect(try Data(contentsOf: overlay) == overlayData)
         #expect(!FileManager.default.fileExists(atPath: counts.path))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: records.path).isEmpty)
         for file in products {
             #expect(try Data(contentsOf: file) == Data("original".utf8), "\(file.lastPathComponent)")
         }
@@ -2431,11 +2438,13 @@ struct NativePreviewToolTests {
         try Data("dependency resource".utf8).write(to: marker)
         try Data("unrelated dependency resource".utf8)
             .write(to: otherDependency.deletingLastPathComponent().appendingPathComponent("Resources/Marker.txt"))
-        let libraryIdentifier = kind != .prebuilt
-            ? root.appendingPathComponent("Install/libSupport.dylib").path : "@loader_path/../../../Support/libSupport.dylib"
+        let installed = root.appendingPathComponent("Install/libSupport.dylib")
+        let libraryIdentifier = prebuilt ? "@loader_path/../../../Support/libSupport.dylib" : installed.path
         if prebuilt {
             try await compilePreviewLibrary(at: leaf, platform: .macOS, installName: "@rpath/libLeaf.dylib")
             try await compilePreviewLibrary(at: absoluteSupport, platform: .macOS, installName: absoluteSupport.path, libraries: [leaf])
+        } else if kind == .absoluteBuilt {
+            try await compilePreviewLibrary(at: installed, value: 13, platform: .macOS, installName: libraryIdentifier)
         }
         try await compilePreviewLibrary(at: library, platform: .macOS, installName: libraryIdentifier,
             libraries: prebuilt ? [absoluteSupport] : [])
@@ -2485,7 +2494,8 @@ struct NativePreviewToolTests {
                 : ["-F", linkDirectory.path, "-framework", "Dependency"])
             + (kind == .built ? ["-Wl,-rpath," + products.path] : [])
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang"] + sourceLinkArguments)
-        let originalBinaries = [source, dependency, library] + (prebuilt ? [absoluteSupport, leaf] : [])
+        let runtimeBinaries = [source, dependency, kind == .absoluteBuilt ? installed : library] + (prebuilt ? [absoluteSupport, leaf] : [])
+        let originalBinaries = runtimeBinaries + (kind == .absoluteBuilt ? [library] : [])
         for binary in originalBinaries + [otherDependency] {
             try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", binary.path])
         }
@@ -2523,7 +2533,7 @@ struct NativePreviewToolTests {
         let process = NativePreviewProcess(installation: try NativeXcodeInstallation(developerDirectory: URL(filePath: developerDirectory)), artifacts: root)
         let frameworks = app.appendingPathComponent("Contents/Frameworks")
         let stagedLibraries = try NativePreviewStaging.registryLibraries(in: app, previewLibraries: [])
-        for binary in originalBinaries {
+        for binary in runtimeBinaries {
             #expect(try stagedLibraries.contains { try NativePreviewBinary.matches(binary, $0) })
         }
         #expect(try !stagedLibraries.contains { try NativePreviewBinary.matches(unrelated, $0) })
@@ -2558,7 +2568,7 @@ struct NativePreviewToolTests {
                 platform: .macOS, directory: directory, process: process)
             return try await process.run(program.executable.path, [], directory: directory)
         }
-        #expect(output == "0\n")
+        #expect(output == (kind == .absoluteBuilt ? "13\n" : "0\n"))
         #expect(try originalBinaries.map { try Data(contentsOf: $0) } == original)
     }
 
