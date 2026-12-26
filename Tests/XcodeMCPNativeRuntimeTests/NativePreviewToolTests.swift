@@ -86,7 +86,20 @@ struct NativePreviewToolTests {
             libraries: script ? [neighbor] : [])
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", support.path])
         if script {
-            link = ["swiftc", object.path, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+            let generated = root.appendingPathComponent("Client's Generated.swift")
+            let extra = root.appendingPathComponent("Extra.swift")
+            try """
+            @_cdecl("generated_value") public func linkedValue() -> Int32 {
+            #if LINK_SETTING
+                extraValue()
+            #else
+                13
+            #endif
+            }
+            """.write(to: generated, atomically: true, encoding: .utf8)
+            try "func extraValue() -> Int32 { 42 }".write(to: extra, atomically: true, encoding: .utf8)
+            link = ["swiftc", object.path, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-parse-as-library",
+                "-D", "LINK_SETTING", generated.path, extra.lastPathComponent, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
                 "-Xlinker", "__info_plist", "-Xlinker", info.lastPathComponent, "-o", product.path]
             try """
             #!/usr/bin/swift
@@ -115,7 +128,7 @@ struct NativePreviewToolTests {
                 "-enable-upcoming-feature", "InternalImportsByDefault", "-filelist", fileList.lastPathComponent,
                 "-primary-filelist", "Primary", "-output-filelist", "Outputs"]
             let base = root.appendingPathComponent("Base.c")
-            try "extern int preview_fixture_value(void); int base(void) { return preview_fixture_value(); }"
+            try "extern int preview_fixture_value(void), generated_value(void); int base(void) { return preview_fixture_value() + generated_value() - 42; }"
                 .write(to: base, atomically: true, encoding: .utf8)
             let autolink = ["-c", base.path, "-Xclang", "--linker-option=-lSupport"]
             for (name, options) in [("Base", autolink), ("Merged", ["-r", "-nostdlib", root.appendingPathComponent("Base.o").path])] {
@@ -987,6 +1000,9 @@ struct NativePreviewToolTests {
         let hosted = try NativePreviewStaging.selectTarget([target, app], source: source, platform: .macOS)
         #expect(hosted.host.moduleName == "Host")
         #expect(hosted.source.moduleName == "FixtureKit")
+        // A post-build phase can remove intermediates while the archive remains usable.
+        try FileManager.default.removeItem(at: previewObject)
+        if forceLoad { try FileManager.default.removeItem(at: core) }
         let frontend = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
         var snippetTarget = hosted.source

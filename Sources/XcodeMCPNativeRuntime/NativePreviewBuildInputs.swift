@@ -638,6 +638,12 @@ struct NativePreviewBuildInputs {
                 return tokens
             }
         }
+        return splitArguments(text, shellQuoted: false)
+    }
+
+    // Swift prints jobs as shell-escaped arguments. A backslash inside
+    // single quotes is literal there, unlike in LLVM response files.
+    static func splitArguments(_ text: String, shellQuoted: Bool) -> [String] {
         var result: [String] = []
         var token = ""
         var quote: Unicode.Scalar?
@@ -649,7 +655,8 @@ struct NativePreviewBuildInputs {
                 token.unicodeScalars.append(character)
                 escaped = false
                 hasToken = true
-            } else if character == "\\" { escaped = true }
+            } else if character == "\\", !shellQuoted || quote != "'" { escaped = true }
+            else if shellQuoted, character == "#", quote == nil, !hasToken { break }
             else if let current = quote {
                 if character == current { quote = nil }
                 else { token.unicodeScalars.append(character) }

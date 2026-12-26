@@ -577,10 +577,13 @@ enum NativePreviewStaging {
         var result: [URL] = []
         for input in try source.linkedInputs().files {
             var isDirectory: ObjCBool = false
-            guard unsafe FileManager.default.fileExists(atPath: input.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
-            if try NativePreviewBinary.isStaticLibrary(at: input, architecture: source.architecture, includingArchives: includeArchives) {
-                result.append(input.resolvingSymlinksInPath())
-            }
+            if unsafe FileManager.default.fileExists(atPath: input.path, isDirectory: &isDirectory) {
+                guard !isDirectory.boolValue, try NativePreviewBinary.isStaticLibrary(at: input, architecture: source.architecture,
+                    includingArchives: includeArchives) else { continue }
+            } else if !includeArchives { continue }
+            // libtool can include C and generated inputs that Xcode does not
+            // list among the Swift objects. Their archive members survive cleanup.
+            result.append(input.resolvingSymlinksInPath())
         }
         return result
     }

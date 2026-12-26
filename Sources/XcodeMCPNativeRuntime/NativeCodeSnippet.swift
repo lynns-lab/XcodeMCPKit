@@ -243,6 +243,27 @@ struct NativeCodeSnippet: Decodable {
         var partialLinkTrace: String?
     }
 
+    // Only temporary objects belong to the snippet. The selected source
+    // and Swift sources compiled at link time can both have other outputs.
+    private func removeAuxiliaryOutputs(from command: inout [String]) {
+        let auxiliaryOutputs: Set<String> = [
+            "-serialize-diagnostics-path", "-supplementary-output-file-map", "-index-store-path", "-index-unit-output-path",
+            "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path", "-stats-output-dir", "-scanner-output-dir",
+            "-save-optimization-record-path", "-save-optimization-record-passes", "-dump-api-path", "-dump-migration-states-dir",
+            "-pch-output-dir",
+        ]
+        for index in command.indices.reversed() {
+            let option = command[index]
+            if command.indices.contains(index + 1),
+               auxiliaryOutputs.contains(option) || (option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir"))) {
+                command.removeSubrange(index...index + 1)
+            } else if option == "-emit-localized-strings" || option == "-save-optimization-record"
+                        || option.hasPrefix("-save-optimization-record=") {
+                command.remove(at: index)
+            }
+        }
+    }
+
     @MainActor
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
                          paths: CompilerPaths, process: NativePreviewProcess) async throws -> Replacement {
@@ -253,14 +274,7 @@ struct NativeCodeSnippet: Decodable {
             let url = URL(filePath: physical, relativeTo: workingDirectory)
             return try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
         }
-        // Preview commands can also write dependency files and other outputs for
-        // the original build. Only the selected source's object is needed here.
-        let auxiliaryOutputs: Set<String> = [
-            "-serialize-diagnostics-path", "-supplementary-output-file-map", "-index-store-path", "-index-unit-output-path",
-            "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path", "-stats-output-dir", "-scanner-output-dir",
-            "-save-optimization-record-path", "-save-optimization-record-passes", "-dump-api-path", "-dump-migration-states-dir",
-            "-pch-output-dir",
-        ]
+        removeAuxiliaryOutputs(from: &command)
         for index in command.indices.reversed() {
             let option = command[index]
             if option == "-primary-filelist", command.indices.contains(index + 1) {
@@ -272,12 +286,6 @@ struct NativeCodeSnippet: Decodable {
             } else if option == "-output-filelist" {
                 // The single output is replaced below. Never write into Xcode's file list.
                 command[index] = "-o"
-            } else if command.indices.contains(index + 1),
-               auxiliaryOutputs.contains(option) || (option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir"))) {
-                command.removeSubrange(index...index + 1)
-            } else if option == "-emit-localized-strings" || option == "-save-optimization-record"
-                        || option.hasPrefix("-save-optimization-record=") {
-                command.remove(at: index)
             } else if option == "-disable-implicit-swift-modules" {
                 // The snippet can introduce imports outside Xcode's explicit module graph.
                 command.remove(at: index)
@@ -543,13 +551,34 @@ struct NativeCodeSnippet: Decodable {
             // archive reference didn't load. Direct-object links have no such product.
             direct = linksArchive ? objects : shared
         }
+        // Build phases may have removed the original objects after libtool
+        // ran. Recover only the missing files from the selected architecture.
+        let missing = members.filter {
+            !direct.contains($0) && !replacement.originals.contains($0) && !FileManager.default.fileExists(atPath: $0.path)
+        }
+        let names = Set(missing.map(\.lastPathComponent))
+        var restored: [URL: URL] = [:]
+        if !missing.isEmpty {
+            let objects = try NativePreviewBinary.archiveObjects(in: output, architecture: target.architecture) { _, name in
+                names.contains(name)
+            }
+            let available = Dictionary(grouping: objects, by: \.name)
+            for member in missing {
+                guard let matches = available[member.lastPathComponent], matches.count == 1, let object = matches.first else {
+                    throw NativePipelineRequired(reason: "Could not identify \(member.lastPathComponent) in \(target.buildableName) after the build removed its object files.")
+                }
+                let copy = directory.appendingPathComponent("Member-\(object.index).o")
+                try object.data.write(to: copy)
+                restored[member] = copy
+            }
+        }
         var inputs: [String] = []
         var inserted = !direct.isDisjoint(with: replacement.originals)
         for member in members where !direct.contains(member) {
             if replacement.originals.contains(member) {
                 if !inserted { inputs.append(replacement.object.path) }
                 inserted = true
-            } else { inputs.append(member.path) }
+            } else { inputs.append((restored[member] ?? member).path) }
         }
         if !inserted { inputs.append(replacement.object.path) }
         guard !inputs.isEmpty else { return nil }
@@ -714,6 +743,59 @@ struct NativeCodeSnippet: Decodable {
         return (targets, paths)
     }
 
+    // A Swift link may also compile sources supplied through OTHER_LDFLAGS.
+    // Ask that driver for its frontend jobs so the original definitions,
+    // module name and import paths remain separate from the snippet driver.
+    @MainActor
+    private func compileLinkSources(of owner: NativePreviewBuild.Target, inputs: NativePreviewBuild.Target.LinkInputs,
+                                    in directory: URL, sdk: String, process: NativePreviewProcess) async throws -> [URL: URL] {
+        let sources = inputs.driverArguments.compactMap { argument -> URL? in
+            guard argument.swiftInput != nil, argument.destination == .driver, argument.value.hasSuffix(".swift") else { return nil }
+            return owner.url(for: argument.value)?.resolvingSymlinksInPath()
+        }
+        guard !sources.isEmpty, let driver = owner.linkCommandLine.first else { return [:] }
+        let scratch = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        var arguments = Array(owner.linkCommandLine.dropFirst())
+        let end = arguments.firstIndex(of: "--") ?? arguments.endIndex
+        arguments.insert(contentsOf: ["-driver-filelist-threshold", String(Int.max), "-disable-batch-mode"], at: end)
+        let flags = scratch.appendingPathComponent("LinkSources.rsp")
+        try NativePreviewBuildInputs.writeResponseArguments(arguments, to: flags, syntax: .swiftDriver)
+        let command = driver.hasPrefix("/") ? [driver] : ["/usr/bin/xcrun", "--sdk", sdk, driver]
+        let plan = try await process.run(command[0], Array(command.dropFirst()) + ["-driver-print-jobs", "@" + flags.path],
+            environment: ["TMPDIR": scratch.path], directory: owner.linkerDirectory)
+        let unavailable = NativePipelineRequired(reason: "Xcode did not identify the Swift objects compiled while linking \(owner.buildableName).")
+        var objects: [URL: URL] = [:]
+        for (index, line) in plan.split(whereSeparator: \.isNewline).enumerated() {
+            let job = NativePreviewBuildInputs.splitArguments(String(line), shellQuoted: true)
+            guard job.dropFirst().first == "-frontend" else { continue }
+            var compiler = try owner.expandedCommand(job, in: owner.linkerDirectory)
+            guard compiler.dropFirst(2).first == "-c" || compiler.dropFirst(2).first == "-emit-bc" else { continue }
+            removeAuxiliaryOutputs(from: &compiler)
+            let outputs = compiler.indices.filter { compiler[$0] == "-o" && compiler.indices.contains($0 + 1) }
+            let primaries = compiler.indices.compactMap { i -> URL? in
+                guard compiler[i] == "-primary-file", compiler.indices.contains(i + 1) else { return nil }
+                return owner.url(for: compiler[i + 1])?.resolvingSymlinksInPath()
+            }
+            // Whole-module jobs have no primary file and can produce one object
+            // for all inputs or one for each input when multithreaded.
+            let files = primaries.isEmpty ? sources : primaries
+            guard outputs.count == files.count || outputs.count == 1 else { throw unavailable }
+            let outputFiles = outputs.map { position in
+                let file = scratch.appendingPathComponent("Link-\(index)-\(position).o")
+                compiler[position + 1] = file.path
+                return file
+            }
+            for (offset, source) in files.enumerated() {
+                objects[source] = outputFiles[outputFiles.count == 1 ? 0 : offset]
+            }
+            try await process.runCompiler(compiler, responseFile: scratch.appendingPathComponent("Frontend-\(index).rsp"),
+                directory: owner.linkerDirectory)
+        }
+        guard sources.allSatisfy({ objects[$0] != nil }) else { throw unavailable }
+        return objects
+    }
+
     @MainActor
     private func linkExecutable(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
                                 entry: String, driver: URL, replacement: Replacement, archive: Archive?, executable: URL,
@@ -841,6 +923,8 @@ struct NativeCodeSnippet: Decodable {
                 linked.formUnion(archive.members)
                 continue
             }
+            let compiled = try await compileLinkSources(of: owner, inputs: inputs, in: driver.deletingLastPathComponent(),
+                sdk: platform.sdk, process: process)
             let previouslyLinked = linked
             for item in inputs.items {
                 let path = item.file?.resolvingSymlinksInPath()
@@ -857,6 +941,10 @@ struct NativeCodeSnippet: Decodable {
                 }
                 if let path, replacement.originals.contains(path) {
                     insertReplacement()
+                    continue
+                }
+                if let path, let object = compiled[path] {
+                    if linked.insert(object).inserted { arguments.append(object.path) }
                     continue
                 }
                 if let path, previouslyLinked.contains(path) { continue }
