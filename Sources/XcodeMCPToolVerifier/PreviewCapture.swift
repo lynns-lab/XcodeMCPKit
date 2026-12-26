@@ -6,6 +6,21 @@ enum PreviewBackend: String, Codable, Sendable { case native, headless }
 struct PreviewSourceEdit: Codable, Sendable {
     let oldString: String
     let newString: String
+
+    func apply(to file: URL, in project: URL) throws {
+        let source = file.resolvingSymlinksInPath()
+        var relationship = FileManager.URLRelationship.other
+        try unsafe FileManager.default.getRelationship(&relationship, ofDirectoryAt: project, toItemAt: source)
+        guard relationship == .contains else {
+            throw VerifierFailure("Preview source is outside the copied project: \(source.path)")
+        }
+        var contents = try String(contentsOf: source, encoding: .utf8)
+        guard let range = contents.range(of: oldString, options: .literal) else {
+            throw VerifierFailure("Cannot find oldString in \(source.path)")
+        }
+        contents.replaceSubrange(range, with: newString)
+        try contents.write(to: source, atomically: true, encoding: .utf8)
+    }
 }
 
 struct PreviewCaptureSample: Codable {
@@ -105,10 +120,14 @@ struct PreviewCaptureRunner {
                 report.samples = [initial]
                 let repeated = try await captureSample(condition: "unchanged-repeat", arguments: arguments, client: client)
                 report.samples?.append(repeated)
-                _ = try await call("XcodeUpdate", arguments: selector.merging([
-                    "filePath": .string(report.preview.navigatorPath),
-                    "oldString": .string(sequenceEdit.oldString), "newString": .string(sequenceEdit.newString),
-                ]) { _, value in value }, client: client)
+                if tools.contains(where: { $0.name == "XcodeUpdate" }) {
+                    _ = try await call("XcodeUpdate", arguments: selector.merging([
+                        "filePath": .string(report.preview.navigatorPath),
+                        "oldString": .string(sequenceEdit.oldString), "newString": .string(sequenceEdit.newString),
+                    ]) { _, value in value }, client: client)
+                } else {
+                    try sequenceEdit.apply(to: projectRoot.appending(path: report.preview.sourceFile), in: projectRoot)
+                }
                 let edited = try await captureSample(condition: "source-edit", arguments: arguments, client: client)
                 report.samples?.append(edited)
             }
