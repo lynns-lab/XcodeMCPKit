@@ -213,7 +213,8 @@ struct NativeCodeSnippet: Decodable {
             if command.indices.contains(index + 1),
                auxiliaryOutputs.contains(option) || (option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir"))) {
                 command.removeSubrange(index...index + 1)
-            } else if option == "-save-optimization-record" || option.hasPrefix("-save-optimization-record=") {
+            } else if option == "-emit-localized-strings" || option == "-save-optimization-record"
+                        || option.hasPrefix("-save-optimization-record=") {
                 command.remove(at: index)
             } else if option == "-disable-implicit-swift-modules" {
                 // The snippet can introduce imports outside Xcode's explicit module graph.
@@ -417,14 +418,12 @@ struct NativeCodeSnippet: Decodable {
         if compiler.contains("-profile-generate") { driverArguments.append("-profile-generate") }
         let dependencies = try NativePreviewStaging.staticLinkInputs(for: target.dependencies)
         var linked = dependencies.merged.union(target.objectFiles.map { $0.resolvingSymlinksInPath() })
-        var objectFiles = objects
+        // Host object descriptions can include the constituents of a relocatable
+        // product. Only the host link command knows which of them to link directly.
         for owner in owners {
             if let output = owner.outputURL { linked.insert(output.resolvingSymlinksInPath()) }
-            for file in owner.objectFiles where linked.insert(file.resolvingSymlinksInPath()).inserted {
-                objectFiles.append(file)
-            }
         }
-        var arguments = objectFiles.map(\.path)
+        var arguments = objects.map(\.path)
         var runPaths: Set<String> = ["/usr/lib/swift"]
         func addRunPath(_ path: String) {
             if runPaths.insert(path).inserted { arguments += ["-rpath", path] }
@@ -458,11 +457,13 @@ struct NativeCodeSnippet: Decodable {
                 addRunPath((NativePreviewStaging.frameworkBundle(containing: file) ?? file).deletingLastPathComponent().path)
             }
         }
+        var forceLoaded: Set<URL> = []
         func loadReplacedArchive(_ path: URL) throws -> Bool {
             guard path == target.outputURL?.resolvingSymlinksInPath(), try NativePreviewBinary.isStaticArchive(at: path) else { return false }
             // The replacement objects will be linked directly. The archives
             // merged into their product must still load every member.
-            for archive in try NativePreviewStaging.mergedInputs(of: target).archives where linked.insert(archive).inserted {
+            for archive in try NativePreviewStaging.mergedInputs(of: target).archives where forceLoaded.insert(archive).inserted {
+                linked.insert(archive)
                 arguments += ["-force_load", archive.path]
             }
             return true
@@ -521,6 +522,7 @@ struct NativeCodeSnippet: Decodable {
                     let path = file.resolvingSymlinksInPath()
                     if forceLoad, try loadReplacedArchive(path) { continue }
                     guard !previouslyLinked.contains(path) else { continue }
+                    if forceLoad { forceLoaded.insert(path) }
                     if linked.insert(path).inserted { try locate(file) }
                 }
                 arguments += operands
