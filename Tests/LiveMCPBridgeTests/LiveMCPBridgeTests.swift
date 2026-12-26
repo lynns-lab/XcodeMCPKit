@@ -104,11 +104,11 @@ struct NativeHostLiveTests {
                 """,
             ]
             let first = try await client.callTool("RunCodeSnippet", arguments: arguments)
-            #expect(first.structuredContent?["executionResults"] == .string("dev.xcodemcp.previewfixture.StandalonePreviewFramework\n"))
+            #expect(first.structuredContent?["executionResults"] == .string("dev.xcodemcp.previewfixture.StandalonePreviewFramework\n"), "\(first.text)")
             try original.replacingOccurrences(of: "DEBUG $(inherited)", with: "DEBUG CHANGED $(inherited)")
                 .write(to: settings, atomically: true, encoding: .utf8)
             let updated = try await client.callTool("RunCodeSnippet", arguments: arguments)
-            #expect(updated.structuredContent?["executionResults"] == .string("changed\n"))
+            #expect(updated.structuredContent?["executionResults"] == .string("changed\n"), "\(updated.text)")
             await client.close()
         } catch {
             await client.close()
