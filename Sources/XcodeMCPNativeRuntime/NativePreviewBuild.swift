@@ -40,8 +40,7 @@ final class NativePreviewBuild {
         let architecture: String
         let linkCommandLine: [String]
         let linkerWorkingDirectory: String?
-        let objectFiles: [URL]
-        let sourceFiles: Set<URL>
+        let objects: [(file: URL, sources: Set<URL>)]
         let debugDylibEnabled: Bool
         let isRunnable: Bool
         var compileCommandLine: [String] = []
@@ -53,6 +52,9 @@ final class NativePreviewBuild {
         var containsPreviewSource = false
         var dependencies: [Target] = []
         var resourceURLs: [URL] = []
+
+        var objectFiles: [URL] { objects.map(\.file) }
+        var sourceFiles: Set<URL> { Set(objects.flatMap(\.sources)) }
 
         var outputURL: URL? {
             guard let index = linkCommandLine.lastIndex(of: "-o"),
@@ -630,7 +632,7 @@ final class NativePreviewBuild {
                     buildableName: name.unsafeInvoke(on: record), sdkRoot: sdk.unsafeInvoke(on: record),
                     sdkVariant: variant.unsafeInvoke(on: record), architecture: arch,
                     linkCommandLine: link, linkerWorkingDirectory: directory.unsafeInvoke(on: record),
-                    objectFiles: objectFiles.map(\.0), sourceFiles: Set(objectFiles.flatMap(\.1)),
+                    objects: objectFiles,
                     debugDylibEnabled: dylib.unsafeInvoke(on: record), isRunnable: isRunnable,
                     enableAddressSanitizer: address.unsafeInvoke(on: record), enableThreadSanitizer: thread.unsafeInvoke(on: record),
                     enableUndefinedBehaviorSanitizer: undefined.unsafeInvoke(on: record),

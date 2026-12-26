@@ -386,7 +386,7 @@ enum NativePreviewStaging {
             guard let output = target.outputURL else { continue }
             let architecture = target.architecture
             let archive = try NativePreviewBinary.isStaticArchive(at: output, architecture: architecture)
-            guard try archive || NativePreviewBinary.file(at: output, architecture: architecture)?.header.fileType == .object else { continue }
+            guard try archive || NativePreviewBinary.isStaticLibrary(at: output, architecture: architecture) else { continue }
             let inputs = try target.linkedInputs()
             result.searchPaths += target.searchPaths(in: inputs.arguments.map(\.value)) + target.searchPaths(in: target.compileCommandLine)
             for input in inputs.files {
@@ -394,8 +394,7 @@ enum NativePreviewStaging {
                 if outputs.contains(path) {
                     guard path != output.resolvingSymlinksInPath() else { continue }
                     // A relocatable link may leave archive members for the final link.
-                    let merged = try archive ? NativePreviewBinary.isStaticLibrary(at: input, architecture: architecture)
-                        : NativePreviewBinary.file(at: input, architecture: architecture)?.header.fileType == .object
+                    let merged = try NativePreviewBinary.isStaticLibrary(at: input, architecture: architecture, includingArchives: archive)
                     if merged { result.merged.insert(path) }
                     continue
                 }
@@ -530,19 +529,16 @@ enum NativePreviewStaging {
         return app
     }
 
-    static func mergedInputs(of source: NativePreviewBuild.Target) throws -> (objects: [URL], archives: [URL]) {
-        var objects: [URL] = []
-        var archives: [URL] = []
+    static func mergedInputs(of source: NativePreviewBuild.Target, includeArchives: Bool) throws -> [URL] {
+        var result: [URL] = []
         for input in try source.linkedInputs().files {
             var isDirectory: ObjCBool = false
             guard unsafe FileManager.default.fileExists(atPath: input.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
-            if try NativePreviewBinary.isStaticArchive(at: input, architecture: source.architecture) {
-                archives.append(input.resolvingSymlinksInPath())
-            } else if try NativePreviewBinary.file(at: input, architecture: source.architecture)?.header.fileType == .object {
-                objects.append(input.resolvingSymlinksInPath())
+            if try NativePreviewBinary.isStaticLibrary(at: input, architecture: source.architecture, includingArchives: includeArchives) {
+                result.append(input.resolvingSymlinksInPath())
             }
         }
-        return (objects, archives)
+        return result
     }
 
     private static func hostedStaticProductCommand(source: NativePreviewBuild.Target, host: NativePreviewBuild.Target,
@@ -556,9 +552,7 @@ enum NativePreviewStaging {
         let mergesArchives = try NativePreviewBinary.isStaticArchive(at: product)
         var owned = Set((source.objectFiles + [source.outputURL].compactMap { $0 }).map { $0.resolvingSymlinksInPath() })
         // A relocatable link can leave archive members for the host's final link.
-        let merged = try mergedInputs(of: source)
-        owned.formUnion(merged.objects)
-        if mergesArchives { owned.formUnion(merged.archives) }
+        owned.formUnion(try mergedInputs(of: source, includeArchives: mergesArchives))
         func owns(_ path: String) -> Bool {
             host.url(for: path).map { owned.contains($0.resolvingSymlinksInPath()) } ?? false
         }

@@ -38,8 +38,12 @@ enum NativePreviewBinary {
         try header(at: url, architecture: architecture)?.bytes == Data("!<arch>\n".utf8)
     }
 
-    static func isStaticLibrary(at url: URL, architecture: String = "arm64") throws -> Bool {
-        try isStaticArchive(at: url, architecture: architecture) || file(at: url, architecture: architecture)?.header.fileType == .object
+    static func isStaticLibrary(at url: URL, architecture: String = "arm64", includingArchives: Bool = true) throws -> Bool {
+        guard let header = try header(at: url, architecture: architecture) else { return false }
+        if header.bytes == Data("!<arch>\n".utf8) { return includingArchives }
+        // Clang's -flto objects contain wrapped or raw LLVM bitcode.
+        if header.bytes.starts(with: [0xDE, 0xC0, 0x17, 0x0B]) || header.bytes.starts(with: [0x42, 0x43, 0xC0, 0xDE]) { return true }
+        return try file(at: url, header: header)?.header.fileType == .object
     }
 
     static func isDynamicLibrary(at url: URL, architecture: String = "arm64") throws -> Bool {
@@ -66,8 +70,12 @@ enum NativePreviewBinary {
     }
 
     static func file(at url: URL, architecture: String = "arm64") throws -> MachOFile? {
-        guard let header = try header(at: url, architecture: architecture),
-              magic(of: header.bytes.prefix(4))?.is64BitMach == true else { return nil }
+        guard let header = try header(at: url, architecture: architecture) else { return nil }
+        return try file(at: url, header: header)
+    }
+
+    private static func file(at url: URL, header: (bytes: Data, offset: Int, cpu: CPUType)) throws -> MachOFile? {
+        guard magic(of: header.bytes.prefix(4))?.is64BitMach == true else { return nil }
         let file = try MachOFile(url: url, headerStartOffset: header.offset)
         guard file.header.cpuType == header.cpu else { return nil }
         return file

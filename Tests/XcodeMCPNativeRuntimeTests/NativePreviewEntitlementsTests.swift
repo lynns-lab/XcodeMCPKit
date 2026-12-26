@@ -49,7 +49,7 @@ struct NativePreviewEntitlementsTests {
         let target = NativePreviewBuild.Target(moduleName: "Fixture", buildableName: "Fixture.app", sdkRoot: "iphonesimulator",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang", object.path, "-o", product.bundle.appendingPathComponent("Original").path],
-            linkerWorkingDirectory: product.root.path, objectFiles: [object], sourceFiles: [source], debugDylibEnabled: false, isRunnable: true,
+            linkerWorkingDirectory: product.root.path, objects: [(object, [source])], debugDylibEnabled: false, isRunnable: true,
             compileCommandLine: [frontend, "-frontend", "-c", "-parse-as-library", "-module-name", "Fixture",
                 "-primary-file", source.path, "-sdk", sdk, "-target", NativePreviewPlatform.iOS.triple, "-o", object.path])
         let snippet = NativeCodeSnippet(workspaceIdentifier: "fixture", sourceFilePath: source.lastPathComponent,

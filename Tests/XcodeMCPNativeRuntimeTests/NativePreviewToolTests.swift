@@ -34,7 +34,7 @@ struct NativePreviewToolTests {
         let main = root.appendingPathComponent("main.swift")
         let helper = root.appendingPathComponent("Helper.swift")
         try original.write(to: source, atomically: true, encoding: .utf8)
-        let object = root.appendingPathComponent("App.o")
+        let object = root.appendingPathComponent(script ? "App-1.o" : "App.o")
         let diagnostics = root.appendingPathComponent("App.dia")
         let dependenciesFile = root.appendingPathComponent("App.d")
         let references = root.appendingPathComponent("App.swiftdeps")
@@ -51,8 +51,9 @@ struct NativePreviewToolTests {
         try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "dev.lynnswap.App",
             "CFBundleExecutable": product.lastPathComponent, "CFBundlePackageType": "APPL"], format: .xml, options: 0)
             .write(to: info)
-        var objects = script ? [object, root.appendingPathComponent("main.o")] : [object]
-        let products = objects + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product]
+        var objects: [(file: URL, sources: Set<URL>)] = [(object, [source])]
+        if script { objects.append((root.appendingPathComponent("main.o"), [main])) }
+        let products = objects.map(\.file) + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -89,7 +90,7 @@ struct NativePreviewToolTests {
             let caller = root.appendingPathComponent("Helper.o")
             try await previewBinaryOutput(compiler, ["-frontend", "-c", "-module-name", "App", "-target",
                 NativePreviewPlatform.macOS.triple, "-sdk", sdk, main.path, "-primary-file", helper.path, "-o", caller.path])
-            objects.append(caller)
+            objects.append((caller, [helper]))
             expression = "indirect()"
             let fileList = root.appendingPathComponent("Source Files.SwiftFileList")
             try "\(primary)\n/^source/main.swift\n/^source/Helper.swift\n"
@@ -108,13 +109,13 @@ struct NativePreviewToolTests {
                 try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + command)
                 dependencies.append(.init(moduleName: name, buildableName: name, sdkRoot: "macosx", sdkVariant: nil,
                     architecture: "arm64", linkCommandLine: command, linkerWorkingDirectory: root.path,
-                    objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false,
+                    objects: [], debugDylibEnabled: false, isRunnable: false,
                     compileCommandLine: name == "Base" ? ["clang", "-L", support.deletingLastPathComponent().path] : []))
             }
         } else {
             dependencies.append(.init(moduleName: nil, buildableName: "Support", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", "-dynamiclib", "-o", support.path],
-                linkerWorkingDirectory: root.path, objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false))
+                linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: false))
             let vendor = root.appendingPathComponent("Vendor")
             let library = vendor.appendingPathComponent("Marker.framework/Marker")
             try FileManager.default.createDirectory(at: library.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -134,7 +135,7 @@ struct NativePreviewToolTests {
             try FileManager.default.copyItem(at: support, to: other)
             let code = root.appendingPathComponent("Registration.mm")
             let member = root.appendingPathComponent("Registration.o")
-            let archive = root.appendingPathComponent("Registration.a")
+            let archive = root.appendingPathComponent("Registration.library")
             try """
             #import <Foundation/Foundation.h>
             #include <string>
@@ -175,7 +176,7 @@ struct NativePreviewToolTests {
         """.write(to: root.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
         let target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
-            linkerWorkingDirectory: root.path, objectFiles: objects, sourceFiles: script ? [source, main, helper] : [source, helper],
+            linkerWorkingDirectory: root.path, objects: objects,
             debugDylibEnabled: false, isRunnable: true, compileCommandLine: [compiler, "-frontend", "-c"] + inputs + [
                 "-cache-replay-prefix-map", "/^source", root.path,
                 "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
@@ -281,7 +282,7 @@ struct NativePreviewToolTests {
             return NativePreviewBuild.Target(moduleName: candidate.rawValue, buildableName: "\(candidate.rawValue).app",
                 sdkRoot: candidate.sdk, sdkVariant: sdkVariant, architecture: "arm64",
                 linkCommandLine: ["-o", output.path],
-                linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [source], debugDylibEnabled: true,
+                linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])], debugDylibEnabled: true,
                 isRunnable: isRunnable)
         }
         let selected = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform)
@@ -294,7 +295,8 @@ struct NativePreviewToolTests {
         let source = root.appendingPathComponent("WatchView.swift")
         let watch = NativePreviewBuild.Target(moduleName: "Watch", buildableName: "Watch.app", sdkRoot: "watchsimulator",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", root.appendingPathComponent("Watch.app/Watch.debug.dylib").path],
-            linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [source], debugDylibEnabled: true, isRunnable: true)
+            linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
+            debugDylibEnabled: true, isRunnable: true)
         #expect(throws: NativePipelineRequired.self) {
             try NativePreviewStaging.selectTarget([watch], source: source, platform: .iOS)
         }
@@ -310,13 +312,13 @@ struct NativePreviewToolTests {
                 sdkVariant: nil, architecture: "arm64",
                 linkCommandLine: ["-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path]
                     + (sharedLibrary ? [library.path] : []),
-                linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: sharedLibrary ? [] : [source],
+                linkerWorkingDirectory: nil, objects: sharedLibrary ? [] : [(source.appendingPathExtension("o"), Set([source]))],
                 debugDylibEnabled: true, isRunnable: name == "RunnableApp")
         }
         let targets = hosts + (sharedLibrary ? [NativePreviewBuild.Target(moduleName: "SharedPreview",
             buildableName: "SharedPreview.o", sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: ["-o", library.path], linkerWorkingDirectory: nil, objectFiles: [],
-            sourceFiles: [source], debugDylibEnabled: false, isRunnable: false)] : [])
+            linkCommandLine: ["-o", library.path], linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
+            debugDylibEnabled: false, isRunnable: false)] : [])
         let selected = try NativePreviewStaging.selectTarget(targets, source: source, platform: .iOS)
         #expect(selected.host.moduleName == "RunnableApp")
         #expect(selected.source.moduleName == (sharedLibrary ? "SharedPreview" : "RunnableApp"))
@@ -369,7 +371,7 @@ struct NativePreviewToolTests {
             NativePreviewBuild.Target(moduleName: name, buildableName: "\(name).app", sdkRoot: "iphonesimulator",
                 sdkVariant: nil, architecture: "arm64",
                 linkCommandLine: ["-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path],
-                linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [source],
+                linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
                 debugDylibEnabled: true, isRunnable: false)
         }
         #expect(throws: NativePipelineRequired.self) {
@@ -384,12 +386,12 @@ struct NativePreviewToolTests {
         let targets = ["arm64", "x86_64"].flatMap { architecture in
             [NativePreviewBuild.Target(moduleName: "FixturePackage", buildableName: "FixturePackage.o",
                 sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: architecture,
-                linkCommandLine: ["-o", product.path], linkerWorkingDirectory: nil, objectFiles: [],
-                sourceFiles: [source], debugDylibEnabled: false, isRunnable: false),
+                linkCommandLine: ["-o", product.path], linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
+                debugDylibEnabled: false, isRunnable: false),
              NativePreviewBuild.Target(moduleName: "FixtureHost", buildableName: "FixtureHost.app",
                 sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: architecture,
                 linkCommandLine: ["-o", root.appendingPathComponent("FixtureHost.app/FixtureHost.debug.dylib").path, product.path],
-                linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [], debugDylibEnabled: true, isRunnable: true)]
+                linkerWorkingDirectory: nil, objects: [], debugDylibEnabled: true, isRunnable: true)]
         }
         let selected = try NativePreviewStaging.selectTarget(targets, source: source, platform: .iOS)
         #expect(selected.source.architecture == "arm64")
@@ -421,11 +423,12 @@ struct NativePreviewToolTests {
                 sdkVariant: nil, architecture: "arm64",
                 linkCommandLine: ["-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path]
                     + (!embedded && name == "Linked" ? [dylib.path] : []),
-                linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [], debugDylibEnabled: true, isRunnable: false)
+                linkerWorkingDirectory: nil, objects: [], debugDylibEnabled: true, isRunnable: false)
         }
         let feature = NativePreviewBuild.Target(moduleName: "Feature", buildableName: "libFeature.dylib",
             sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", dylib.path],
-            linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [source], debugDylibEnabled: false, isRunnable: false)
+            linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
+            debugDylibEnabled: false, isRunnable: false)
         if embedded {
             let binary = root.appendingPathComponent("Linked.app/Frameworks/libFeature.dylib")
             try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -450,11 +453,12 @@ struct NativePreviewToolTests {
             NativePreviewBuild.Target(moduleName: name, buildableName: "\(name).app", sdkRoot: "iphonesimulator",
                 sdkVariant: nil, architecture: "arm64",
                 linkCommandLine: ["-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path],
-                linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [], debugDylibEnabled: true, isRunnable: name == "Unrelated")
+                linkerWorkingDirectory: nil, objects: [], debugDylibEnabled: true, isRunnable: name == "Unrelated")
         }
         let framework = NativePreviewBuild.Target(moduleName: "FixtureKit", buildableName: "FixtureKit.framework",
             sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", frameworkBinary.path],
-            linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [source], debugDylibEnabled: false, isRunnable: false)
+            linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
+            debugDylibEnabled: false, isRunnable: false)
         if embedded {
             let binary = root.appendingPathComponent("Linked.app/Frameworks/FixtureKit.framework/FixtureKit")
             try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -477,13 +481,13 @@ struct NativePreviewToolTests {
                 sdkVariant: nil, architecture: "arm64",
                 linkCommandLine: ["-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path]
                     + (!linksObjects && name == "Linked" ? [archive.path] : []),
-                linkerWorkingDirectory: nil, objectFiles: linksObjects && name == "Linked" ? [object] : [],
-                sourceFiles: [], debugDylibEnabled: true, isRunnable: false)
+                linkerWorkingDirectory: nil, objects: linksObjects && name == "Linked" ? [(object, Set<URL>())] : [],
+                debugDylibEnabled: true, isRunnable: false)
         }
         let package = NativePreviewBuild.Target(moduleName: "FixturePackage", buildableName: "FixturePackage.a",
             sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["-o", archive.path],
-            linkerWorkingDirectory: nil, objectFiles: [object], sourceFiles: [source], debugDylibEnabled: false, isRunnable: false)
+            linkerWorkingDirectory: nil, objects: [(object, [source])], debugDylibEnabled: false, isRunnable: false)
         let selected = try NativePreviewStaging.selectTarget(hosts + [package], source: source, platform: .iOS)
         #expect(selected.host.outputURL == hosts[1].outputURL)
         #expect(selected.source.outputURL == package.outputURL)
@@ -502,13 +506,13 @@ struct NativePreviewToolTests {
                 sdkVariant: nil, architecture: "arm64",
                 linkCommandLine: ["-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path]
                     + (name == "Linked" ? ["-filelist", "Host.LinkFileList"] : []),
-                linkerWorkingDirectory: root.path, objectFiles: [root.appendingPathComponent("OwnApp.o")],
-                sourceFiles: [], debugDylibEnabled: true, isRunnable: false)
+                linkerWorkingDirectory: root.path, objects: [(root.appendingPathComponent("OwnApp.o"), [])],
+                debugDylibEnabled: true, isRunnable: false)
         }
         let package = NativePreviewBuild.Target(moduleName: "FixturePackage", buildableName: "FixturePackage.o",
             sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", product.path],
-            linkerWorkingDirectory: nil, objectFiles: [root.appendingPathComponent("PackageContent.o")],
-            sourceFiles: [source], debugDylibEnabled: false, isRunnable: false)
+            linkerWorkingDirectory: nil, objects: [(root.appendingPathComponent("PackageContent.o"), [source])],
+            debugDylibEnabled: false, isRunnable: false)
         let selected = try NativePreviewStaging.selectTarget(hosts + [package], source: source, platform: .iOS)
         #expect(selected.host.outputURL == hosts[1].outputURL)
         #expect(selected.source.outputURL == package.outputURL)
@@ -558,7 +562,8 @@ struct NativePreviewToolTests {
         try await compilePreviewLibrary(at: binary, platform: platform)
         let framework = NativePreviewBuild.Target(moduleName: "FixtureKit", buildableName: "FixtureKit.framework",
             sdkRoot: platform.rawValue, sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", binary.path],
-            linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [source], debugDylibEnabled: false, isRunnable: false)
+            linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
+            debugDylibEnabled: false, isRunnable: false)
         var targets = [framework]
         if embedded {
             let app = root.appendingPathComponent("Host.app")
@@ -567,7 +572,7 @@ struct NativePreviewToolTests {
             try FileManager.default.copyItem(at: binary, to: copy)
             targets.append(NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: platform.rawValue,
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", platform.executableDirectory(in: app).appendingPathComponent("Host.debug.dylib").path],
-                linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [], debugDylibEnabled: true, isRunnable: true))
+                linkerWorkingDirectory: nil, objects: [], debugDylibEnabled: true, isRunnable: true))
         }
         let selected = try NativePreviewStaging.selectTarget(targets, source: source, platform: platform)
         #expect(selected.source.moduleName == "FixtureKit")
@@ -582,11 +587,12 @@ struct NativePreviewToolTests {
         try await compilePreviewLibrary(at: binary, platform: .macOS)
         let framework = NativePreviewBuild.Target(moduleName: "FixtureKit", buildableName: "FixtureKit.framework",
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", binary.path],
-            linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [source], debugDylibEnabled: false, isRunnable: false)
+            linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
+            debugDylibEnabled: false, isRunnable: false)
         let appImage = root.appendingPathComponent("Host.app/Contents/MacOS/Host.debug.dylib")
         let app = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: [binary.path, "-o", appImage.path],
-            linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [], debugDylibEnabled: true, isRunnable: true)
+            linkerWorkingDirectory: nil, objects: [], debugDylibEnabled: true, isRunnable: true)
         let selected = try NativePreviewStaging.selectTarget([framework, app], source: source, platform: .macOS)
         #expect(selected.source.moduleName == "FixtureKit")
         #expect(selected.host.moduleName == "FixtureKit")
@@ -632,7 +638,7 @@ struct NativePreviewToolTests {
         extern const char *zlibVersion(void);
         int static_preview_value(void) { return support_value() + package_value() + merged_value() + (zlibVersion() != 0 ? 0 : 1); }
         """.utf8).write(to: previewCode)
-        try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-c", previewCode.path, "-o", previewObject.path])
+        try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-flto", "-c", previewCode.path, "-o", previewObject.path])
         try Data("""
         import Foundation
         @objc(HostedStaticResourceToken) public final class HostedStaticResourceToken: NSObject {}
@@ -654,7 +660,8 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/xcrun", archiveCommand)
         let target = NativePreviewBuild.Target(moduleName: "FixtureKit", buildableName: "FixtureKit.framework",
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: archiveCommand,
-            linkerWorkingDirectory: nil, objectFiles: [core, object, previewObject], sourceFiles: [source, coreSource, previewCode], debugDylibEnabled: false,
+            linkerWorkingDirectory: nil, objects: [(core, [coreSource]), (object, [source]), (previewObject, [previewCode])],
+            debugDylibEnabled: false,
             isRunnable: false, compileCommandLine: compileCommand)
         let standalone = try NativePreviewStaging.selectTarget([target], source: source, platform: .macOS)
         #expect(standalone.host.moduleName == "FixtureKit")
@@ -741,7 +748,7 @@ struct NativePreviewToolTests {
         let originals = try protectedFiles.map { try Data(contentsOf: $0) }
         let app = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: appCommand,
-            linkerWorkingDirectory: root.path, objectFiles: [appObject, packageObject], sourceFiles: [], debugDylibEnabled: true, isRunnable: true)
+            linkerWorkingDirectory: root.path, objects: [(appObject, []), (packageObject, [])], debugDylibEnabled: true, isRunnable: true)
         let hosted = try NativePreviewStaging.selectTarget([target, app], source: source, platform: .macOS)
         #expect(hosted.host.moduleName == "Host")
         #expect(hosted.source.moduleName == "FixtureKit")
@@ -760,6 +767,8 @@ struct NativePreviewToolTests {
         let snippetOutput = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let program = try await snippet.build(source: coreSource, selection: .init(source: snippetTarget, host: hosted.host),
                 platform: .macOS, directory: directory, process: process)
+            let symbols = try NativePreviewBinary.previewSymbols(in: [program.executable])
+            #expect(!symbols.registryNames.isEmpty == forceLoad)
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
         #expect(snippetOutput == "22 dev.lynnswap.StaticHost\nloaded\ntrue\n")
@@ -904,7 +913,7 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/xcrun", archiveCommand)
         let sourceTarget = NativePreviewBuild.Target(moduleName: "StaticWidget", buildableName: archive.lastPathComponent,
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: archiveCommand,
-            linkerWorkingDirectory: root.path, objectFiles: [coreObject, previewObject, registryObject], sourceFiles: [source],
+            linkerWorkingDirectory: root.path, objects: [(coreObject, []), (previewObject, []), (registryObject, [source])],
             debugDylibEnabled: false, isRunnable: false, compileCommandLine: compileCommand)
         let hostCode = root.appendingPathComponent("Widget.m")
         let hostObject = root.appendingPathComponent("Widget.o")
@@ -926,7 +935,7 @@ struct NativePreviewToolTests {
         _ = try await process.run(compiler, Array(hostCommand.dropFirst()), directory: root)
         let host = NativePreviewBuild.Target(moduleName: "Widget", buildableName: "Widget.appex", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: hostCommand, linkerWorkingDirectory: root.path,
-            objectFiles: [hostObject], sourceFiles: [], debugDylibEnabled: true, isRunnable: false)
+            objects: [(hostObject, [])], debugDylibEnabled: true, isRunnable: false)
         let loader = root.appendingPathComponent("WidgetStub.m")
         try Data("""
         #import <Foundation/Foundation.h>
@@ -1105,7 +1114,7 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/xcrun", command)
         let target = NativePreviewBuild.Target(moduleName: "FixtureKit", buildableName: "FixtureKit.framework",
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: command,
-            linkerWorkingDirectory: root.path, objectFiles: [object], sourceFiles: [code], debugDylibEnabled: false, isRunnable: false,
+            linkerWorkingDirectory: root.path, objects: [(object, [code])], debugDylibEnabled: false, isRunnable: false,
             compileCommandLine: compileCommand, enableAddressSanitizer: true)
         let original = try Data(contentsOf: binary)
         let originalSupport = try Data(contentsOf: support)
@@ -1261,14 +1270,13 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/xcrun", archiveCommand)
         let base = NativePreviewBuild.Target(moduleName: "Base", buildableName: "Base.a", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: archiveCommand, linkerWorkingDirectory: root.path,
-            objectFiles: [baseDependency, baseSource], sourceFiles: [], debugDylibEnabled: false, isRunnable: false)
+            objects: [(baseDependency, []), (baseSource, [])], debugDylibEnabled: false, isRunnable: false)
         let dynamicDependency = kind == .dynamicDependency
         let dependencyOutput = root.appendingPathComponent(dynamicDependency ? "Dependency.dylib" : "Dependency.o")
         var dependencyCommand = ["clang", "-target", NativePreviewPlatform.macOS.triple]
             + (dynamicDependency ? ["-dynamiclib"] : ["-r", "-nostdlib"])
         let swift = root.appendingPathComponent("ReadSource.swift")
-        var objects = [dependencyObject]
-        var files: Set<URL> = [dependencyObject.appendingPathExtension("c")]
+        var objects: [(file: URL, sources: Set<URL>)] = [(dependencyObject, [dependencyObject.appendingPathExtension("c")])]
         var compile: [String] = []
         if kind == .hostedObject {
             let object = root.appendingPathComponent("ReadSource.o")
@@ -1280,14 +1288,13 @@ struct NativePreviewToolTests {
             compile = [compiler, "-frontend", "-c", "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk,
                 "-parse-as-library", "-module-name", "Dependency", "-primary-file", swift.path, "-o", object.path]
             try await previewBinaryOutput(compiler, Array(compile.dropFirst()))
-            objects.append(object)
-            files.insert(swift)
+            objects.append((object, [swift]))
         }
-        dependencyCommand += objects.map(\.path) + [archive.path, "-o", dependencyOutput.path]
+        dependencyCommand += objects.map(\.file.path) + [archive.path, "-o", dependencyOutput.path]
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + dependencyCommand)
         let dependency = NativePreviewBuild.Target(moduleName: "Dependency", buildableName: dependencyOutput.lastPathComponent,
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: dependencyCommand,
-            linkerWorkingDirectory: root.path, objectFiles: objects, sourceFiles: files,
+            linkerWorkingDirectory: root.path, objects: objects,
             debugDylibEnabled: false, isRunnable: false, compileCommandLine: compile, dependencies: kind == .hostedObject ? [] : [base])
         let sourceOutput = root.appendingPathComponent("Source.o")
         let fileList = root.appendingPathComponent("Source.LinkFileList")
@@ -1297,7 +1304,7 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + sourceCommand)
         let source = NativePreviewBuild.Target(moduleName: "Source", buildableName: "Source.o", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: sourceCommand, linkerWorkingDirectory: root.path,
-            objectFiles: [sourceObject], sourceFiles: [sourceObject.appendingPathExtension("c")],
+            objects: [(sourceObject, [sourceObject.appendingPathExtension("c")])],
             debugDylibEnabled: false, isRunnable: false, dependencies: [base, dependency])
         let developer = try await previewBinaryOutput("/usr/bin/xcode-select", ["-p"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let process = NativePreviewProcess(installation: try NativeXcodeInstallation(developerDirectory: URL(filePath: developer)), artifacts: root)
@@ -1317,7 +1324,7 @@ struct NativePreviewToolTests {
             _ = try await process.run(command[0], Array(command.dropFirst()))
             let host = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: command, linkerWorkingDirectory: root.path,
-                objectFiles: [sourceObject, hostObject], sourceFiles: [swift], debugDylibEnabled: true, isRunnable: true,
+                objects: [(sourceObject, []), (hostObject, [swift])], debugDylibEnabled: true, isRunnable: true,
                 compileCommandLine: Array(hostCompile))
             let selection = try NativePreviewStaging.selectTarget([dependency, host], source: dependencyObject.appendingPathExtension("c"), platform: .macOS)
             #expect(selection.source.outputURL == dependencyOutput)
@@ -1421,7 +1428,7 @@ struct NativePreviewToolTests {
             try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + link)
             targets.append(NativePreviewBuild.Target(moduleName: name, buildableName: name, sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: link, linkerWorkingDirectory: root.path,
-                objectFiles: [object], sourceFiles: [source], debugDylibEnabled: false, isRunnable: false,
+                objects: [(object, [source])], debugDylibEnabled: false, isRunnable: false,
                 compileCommandLine: compile, isDynamicPackageProduct: dynamic))
             let resource = nativeProducts.appendingPathComponent(name + "Resources.bundle")
             let resources = resource.appendingPathComponent("Contents/Resources")
@@ -1436,7 +1443,7 @@ struct NativePreviewToolTests {
             let dependencies = [ObjectIdentifier(source): [support], ObjectIdentifier(support): [library]]
             let privateTarget = NativePreviewBuild.Target(moduleName: nil, buildableName: "PrivateSupport", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", "-dynamiclib", "-o", privateSupport.path],
-                linkerWorkingDirectory: root.path, objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false)
+                linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: false)
             if kind == .staticFrameworkDependency { targets[1].dependencies = [privateTarget] }
             let inputs = try NativePreviewBuild.linkDependencies(for: source, dependencies: dependencies,
                 jitBuildables: [ObjectIdentifier(support)], targets: [ObjectIdentifier(support): targets[1], ObjectIdentifier(library): privateTarget],
@@ -1456,7 +1463,7 @@ struct NativePreviewToolTests {
             try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + link)
             let sourceProduct = NativePreviewBuild.Target(moduleName: "Source", buildableName: "Source.framework", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: link, linkerWorkingDirectory: root.path,
-                objectFiles: [sourceObject], sourceFiles: [], debugDylibEnabled: false, isRunnable: false,
+                objects: [(sourceObject, [])], debugDylibEnabled: false, isRunnable: false,
                 isDynamicPackageProduct: true, dependencies: targets, resourceURLs: resourceURLs)
             roots = [sourceProduct]
             targets.append(sourceProduct)
@@ -1599,7 +1606,7 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/xcrun", command)
         let target = NativePreviewBuild.Target(moduleName: "FixtureKit", buildableName: "FixtureKit.framework",
             sdkRoot: sdk, sdkVariant: "iosmac", architecture: "arm64", linkCommandLine: command,
-            linkerWorkingDirectory: root.path, objectFiles: [object], sourceFiles: [code], debugDylibEnabled: false, isRunnable: false,
+            linkerWorkingDirectory: root.path, objects: [(object, [code])], debugDylibEnabled: false, isRunnable: false,
             compileCommandLine: compileCommand)
         let original = try Data(contentsOf: binary)
         let products = root.appendingPathComponent("Staged/Products/Debug")
@@ -1744,11 +1751,11 @@ struct NativePreviewToolTests {
         func target(_ binary: URL, command: [String]? = nil) -> NativePreviewBuild.Target {
             NativePreviewBuild.Target(moduleName: binary.lastPathComponent, buildableName: binary.lastPathComponent,
                 sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: command ?? ["-o", binary.path],
-                linkerWorkingDirectory: root.path, objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false)
+                linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: false)
         }
         let sourceTarget = NativePreviewBuild.Target(moduleName: "Feature", buildableName: "Feature.framework",
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: sourceLinkArguments,
-            linkerWorkingDirectory: root.path, objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false)
+            linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: false)
         var targets = prebuilt ? [sourceTarget] : [sourceTarget, target(otherDependency),
             target(dependency, command: dependencyLinkArguments), target(unrelated)]
         if kind == .absoluteBuilt { targets.append(target(library)) }
@@ -1815,7 +1822,7 @@ struct NativePreviewToolTests {
         let original = try [source, inner, support].map { try Data(contentsOf: $0) }
         let target = NativePreviewBuild.Target(moduleName: "Feature", buildableName: "Feature.framework",
             sdkRoot: "macosx", sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", source.path],
-            linkerWorkingDirectory: root.path, objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false)
+            linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: false)
         let helper = root.appendingPathComponent("Helper")
         let app = root.appendingPathComponent("Preview.app")
         let dependencies = try NativePreviewStaging.frameworkDependencies(for: [target], targets: [target], platform: .macOS,
@@ -1858,12 +1865,12 @@ struct NativePreviewToolTests {
             sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["-o", root.appendingPathComponent("\(extensionPath)/Extension.debug.dylib").path]
                 + (linkedLibrary ? [library.path] : []),
-            linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: linkedLibrary ? [] : [source],
+            linkerWorkingDirectory: nil, objects: linkedLibrary ? [] : [(source.appendingPathExtension("o"), Set([source]))],
             debugDylibEnabled: true, isRunnable: true)
         let targets = [target] + (linkedLibrary ? [NativePreviewBuild.Target(moduleName: "ExtensionPreview",
             buildableName: "ExtensionPreview.o", sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: ["-o", library.path], linkerWorkingDirectory: nil, objectFiles: [],
-            sourceFiles: [source], debugDylibEnabled: false, isRunnable: false)] : [])
+            linkCommandLine: ["-o", library.path], linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
+            debugDylibEnabled: false, isRunnable: false)] : [])
 
         let selected = try NativePreviewStaging.selectTarget(targets, source: source, platform: .iOS)
         #expect(selected.host.outputURL == target.outputURL)
@@ -1877,7 +1884,7 @@ struct NativePreviewToolTests {
             NativePreviewBuild.Target(moduleName: product, buildableName: product, sdkRoot: "iphonesimulator",
                 sdkVariant: nil, architecture: "arm64",
                 linkCommandLine: ["-o", root.appendingPathComponent("\(product)/Preview.debug.dylib").path],
-                linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [source],
+                linkerWorkingDirectory: nil, objects: [(source.appendingPathExtension("o"), [source])],
                 debugDylibEnabled: true, isRunnable: product == "Host.app")
         }
         let selected = try NativePreviewStaging.selectTarget(targets, source: source, platform: .iOS)
@@ -1902,7 +1909,7 @@ struct NativePreviewToolTests {
             NativePreviewBuild.Target(moduleName: name, buildableName: "\(name).app", sdkRoot: "iphonesimulator",
                 sdkVariant: nil, architecture: "arm64",
                 linkCommandLine: ["-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path],
-                linkerWorkingDirectory: nil, objectFiles: [], sourceFiles: [],
+                linkerWorkingDirectory: nil, objects: [],
                 debugDylibEnabled: true, isRunnable: name != "Unselected")
         }
         #expect(try NativePreviewStaging.containingApp(for: output, targets: hosts)?.path

@@ -49,8 +49,9 @@ struct NativeCodeSnippet: Decodable {
         let executable = try stageResources(selection: selection, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
+        let archive = try await makeArchive(for: target, replacement: replacement, directory: directory, process: process)
         let link = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
-            replacement: replacement, executable: executable, paths: paths)
+            replacement: replacement, archive: archive, executable: executable, paths: paths)
         _ = try await process.run("/usr/bin/xcrun", link.arguments, directory: directory)
         try await NativePreviewStaging.relocateFrameworkDependencies(link.dependencies, in: executable.deletingLastPathComponent(), process: process)
         try Task.checkCancellation()
@@ -267,10 +268,15 @@ struct NativeCodeSnippet: Decodable {
         // Every Swift caller must see it, including indirect callers in other source files.
         let swiftFiles = target.sourceFiles.filter { $0.pathExtension == "swift" }
         let script = command.contains("-parse-as-library") ? nil : swiftFiles.first { $0.lastPathComponent == "main.swift" }
-        let inputs = script == nil ? [source] : Array(swiftFiles)
-        let names = Set(inputs.map { $0.deletingPathExtension().appendingPathExtension("o").lastPathComponent })
-        let originals = target.objectFiles.filter { names.contains($0.lastPathComponent) }
-        guard originals.count == inputs.count else {
+        let inputs: Set<URL>
+        if script != nil { inputs = swiftFiles }
+        else if swiftFiles.contains(source) { inputs = [source] }
+        else {
+            let canonical = source.resolvingSymlinksInPath()
+            inputs = swiftFiles.filter { $0.resolvingSymlinksInPath() == canonical }
+        }
+        let originals = target.objects.filter { !$0.sources.isDisjoint(with: inputs) }
+        guard !originals.isEmpty, originals.count == inputs.count else {
             throw NativePipelineRequired(reason: "Xcode did not identify the compiled objects for \(source.lastPathComponent).")
         }
         let object = directory.appendingPathComponent("Snippet.o")
@@ -313,7 +319,7 @@ struct NativeCodeSnippet: Decodable {
             do {
                 try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Snippet.rsp"),
                     directory: workingDirectory)
-                return Replacement(object: object, originals: Set(originals.map { $0.resolvingSymlinksInPath() }))
+                return Replacement(object: object, originals: Set(originals.map { $0.file.resolvingSymlinksInPath() }))
             } catch NativeRuntimeError.invocation(let diagnostic) {
                 if !generated.imports.isEmpty {
                     let levels = importLevels(diagnostic, original: original, imports: generated.imports)
@@ -434,9 +440,45 @@ struct NativeCodeSnippet: Decodable {
         return executableDirectory.appendingPathComponent(name)
     }
 
+    private struct Archive {
+        let original: URL
+        let file: URL
+        let members: Set<URL>
+        let searchPath: (argument: String, url: URL)
+    }
+
+    // Keep unreferenced members lazy unless the host explicitly loads them.
+    // Swift autolink directives must find the same archive as explicit inputs.
+    @MainActor
+    private func makeArchive(for target: NativePreviewBuild.Target, replacement: Replacement, directory: URL,
+                             process: NativePreviewProcess) async throws -> Archive? {
+        guard let output = target.outputURL,
+              try NativePreviewBinary.isStaticArchive(at: output, architecture: target.architecture) else { return nil }
+        let root = directory.appendingPathComponent("Archive", isDirectory: true)
+        let framework = NativePreviewStaging.frameworkBundle(containing: output)
+        let parent = framework.map { root.appendingPathComponent($0.lastPathComponent, isDirectory: true) } ?? root
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let file = parent.appendingPathComponent(output.lastPathComponent)
+        let members = try NativePreviewStaging.mergedInputs(of: target, includeArchives: true)
+        var inputs: [String] = []
+        var inserted = false
+        for member in members {
+            if replacement.originals.contains(member) {
+                if !inserted { inputs.append(replacement.object.path) }
+                inserted = true
+            } else { inputs.append(member.path) }
+        }
+        if !inserted { inputs.append(replacement.object.path) }
+        let list = directory.appendingPathComponent("ArchiveInputs.txt")
+        try inputs.joined(separator: "\n").write(to: list, atomically: true, encoding: .utf8)
+        _ = try await process.xcrun(["libtool", "-static", "-arch_only", target.architecture, "-filelist", list.path, "-o", file.path])
+        return Archive(original: output.resolvingSymlinksInPath(), file: file, members: Set(members),
+            searchPath: (framework == nil ? "-L" : "-F", root))
+    }
+
     @MainActor
     private func linkCommand(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
-                             entry: String, driver: URL, replacement: Replacement, executable: URL,
+                             entry: String, driver: URL, replacement: Replacement, archive: Archive?, executable: URL,
                              paths: CompilerPaths) throws -> (arguments: [String], dependencies: NativePreviewStaging.FrameworkDependencies) {
         let target = selection.source
         let compiler = target.compileCommandLine
@@ -446,8 +488,7 @@ struct NativeCodeSnippet: Decodable {
         }
         var driverArguments = ["--sdk", platform.sdk, "swiftc", "-target", compiler[index + 1], "-sdk", paths.physical(compiler[sdk + 1]),
             "-parse-as-library", "-module-name", entry, driver.path, "-lc++"]
-        // A consuming app supplies the final link of a static target. Include its
-        // libraries and objects once, excluding the archive we are recompiling.
+        // A consuming app supplies the final link of a static target.
         let owners = selection.host.outputURL == target.outputURL ? [target] : [selection.host, target]
         driverArguments += NativePreviewStaging.sanitizerArguments(for: owners + target.dependencies)
         if compiler.contains("-profile-generate") { driverArguments.append("-profile-generate") }
@@ -495,18 +536,8 @@ struct NativeCodeSnippet: Decodable {
                 addRunPath((NativePreviewStaging.frameworkBundle(containing: file) ?? file).deletingLastPathComponent().path)
             }
         }
-        var forceLoaded: Set<URL> = []
-        func loadReplacedArchive(_ path: URL) throws -> Bool {
-            guard path == target.outputURL?.resolvingSymlinksInPath(),
-                  try NativePreviewBinary.isStaticArchive(at: path, architecture: target.architecture) else { return false }
-            // The replacement objects will be linked directly. The archives
-            // merged into their product must still load every member.
-            for archive in try NativePreviewStaging.mergedInputs(of: target).archives where forceLoaded.insert(archive).inserted {
-                linked.insert(archive)
-                arguments += ["-force_load", archive.path]
-            }
-            return true
-        }
+        if let archive { addSearchPath(archive.searchPath) }
+        var linkedArchive = false
         // Xcode's preview link description can omit the main executable's
         // Simulator sections, especially when the app code lives in a debug dylib.
         var simulatorSections: [String: Data] = [:]
@@ -552,39 +583,49 @@ struct NativeCodeSnippet: Decodable {
             for path in owner.searchPaths(in: flags) { addSearchPath(path) }
             // Exclude replaced products and inputs contributed by a previous target.
             // Leave repeated references within the original command for ld to resolve.
+            if let archive, owner.outputURL == target.outputURL {
+                linked.formUnion(archive.members)
+                continue
+            }
             let previouslyLinked = linked
             for item in inputs.items {
-                let operands: [String]
-                let forceLoad: Bool
+                let path = item.file?.resolvingSymlinksInPath()
+                if let archive, path == archive.original {
+                    switch item {
+                    case .file(_, let option):
+                        if let option { arguments.append(option) }
+                        arguments.append(archive.file.path)
+                    case .library(let library):
+                        arguments += library.linkerArguments
+                    }
+                    linkedArchive = true
+                    continue
+                }
+                if let path, replacement.originals.contains(path) {
+                    insertReplacement()
+                    continue
+                }
+                if let path, previouslyLinked.contains(path) { continue }
                 switch item {
                 case .file(let file, let option):
-                    forceLoad = option == "-force_load"
-                    if let option { operands = [option, file.path] }
+                    if let option { arguments.append(option) }
                     else {
-                        guard ["o", "a", "dylib", "tbd"].contains(file.pathExtension)
-                            || NativePreviewStaging.frameworkBundle(containing: file)?.deletingPathExtension().lastPathComponent == file.lastPathComponent,
-                            FileManager.default.fileExists(atPath: file.path) else { continue }
-                        operands = [file.path]
+                        var directory: ObjCBool = false
+                        guard unsafe FileManager.default.fileExists(atPath: file.path, isDirectory: &directory), !directory.boolValue,
+                              try ["o", "a", "dylib", "tbd", "bc"].contains(file.pathExtension)
+                                || NativePreviewBinary.isStaticLibrary(at: file, architecture: target.architecture)
+                                || NativePreviewBinary.isDynamicLibrary(at: file, architecture: target.architecture) else { continue }
                     }
+                    arguments.append(file.path)
                 case .library(let library):
-                    forceLoad = library.option == "-force-l"
-                    operands = library.linkerArguments
+                    arguments += library.linkerArguments
                 }
-                if let file = item.file {
-                    let path = file.resolvingSymlinksInPath()
-                    if replacement.originals.contains(path) {
-                        insertReplacement()
-                        continue
-                    }
-                    if forceLoad, try loadReplacedArchive(path) { continue }
-                    guard !previouslyLinked.contains(path) else { continue }
-                    if forceLoad { forceLoaded.insert(path) }
-                    if linked.insert(path).inserted { try locate(file) }
-                }
-                arguments += operands
+                if let file = item.file, let path, linked.insert(path).inserted { try locate(file) }
             }
         }
-        insertReplacement()
+        if let archive {
+            if !linkedArchive { arguments.append(archive.file.path) }
+        } else { insertReplacement() }
         for (name, data) in simulatorSections.sorted(by: { $0.key < $1.key }) {
             let section = driver.deletingLastPathComponent().appendingPathComponent(name)
             try data.write(to: section)
