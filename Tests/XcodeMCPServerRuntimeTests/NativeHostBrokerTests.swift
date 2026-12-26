@@ -44,6 +44,19 @@ struct NativeHostBrokerTests {
         #expect(fixture.factory.transports.withLockedValue { $0.isEmpty })
     }
 
+    @Test func messageUsesTheSelectedGUITabAndPreservesTheResponse() async throws {
+        let fixture = try BrokerFixture()
+        let session = try await fixture.initialize("gui-message")
+        _ = try await fixture.toolResult(session, name: "XcodeListWindows")
+        let gui = try #require(fixture.guiFactory.transports.withLockedValue { $0.first })
+        let result = try NativeHostBroker.toolResult(.object(["response": .object(["pong": .bool(true)])]))
+        gui.toolResults.withLockedValue { $0["XcodeMessageSend"] = result }
+        let arguments: [String: JSONValue] = ["tabIdentifier": .string("gui-tab"), "message": .string("ping")]
+        #expect(try await fixture.toolResult(session, name: "XcodeMessageSend", arguments: arguments) == result)
+        #expect(gui.calls.withLockedValue { $0.last?.arguments } == arguments)
+        #expect(fixture.factory.transports.withLockedValue { $0.isEmpty })
+    }
+
     @Test(arguments: ["XcodeOpenWorkspace", "XcodeNewProject"])
     func nonStringHostDoesNotDispatchAnOperationOnTheDefaultHost(operation: String) async throws {
         let fixture = try BrokerFixture()
@@ -979,7 +992,7 @@ private final class BrokerTransport: MCPProcessSession, Sendable {
                     descriptor("DeviceInteractionSynthesize", properties: [interactionKeyProperty.withLockedValue { $0 }: .object(["type": .string("string")])]),
                     descriptor("DeviceInteractionEndSession", properties: ["interactionSessionKey": .object(["type": .string("string")])]),
                 ])
-                for name in ["XcodeListWindows", "GetTopCrashIssues", "GetCrashIssueLogs"] {
+                for name in ["XcodeListWindows", "XcodeMessageSend", "GetTopCrashIssues", "GetCrashIssueLogs"] {
                     tools.append(descriptor(name, properties: ["tabIdentifier": .object(["type": .string("string")])]))
                 }
                 tools.append(descriptor("DeviceInteractionStartWorkspaceSession", properties: [

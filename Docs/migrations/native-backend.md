@@ -41,7 +41,7 @@ operations as described below.
 | --- | --- |
 | `XcodeMCPKitSelectHost({hostIdentifier})` followed by `tools/list` | Use the workspace identifier directly. For another installation, pass `hostIdentifier` to `XcodeOpenWorkspace`. |
 | `XcodeMCPKitSelectHost({hostIdentifier,createsNewHost:true})` or `XcodeOpenWorkspace({path,createsNewHost:true})` | `XcodeOpenWorkspace({path,hostIdentifier})`. Each installation has one shared headless host; use a separate checkout when settings must differ. |
-| GUI tab IDs for workspace operations | Use `XcodeOpenWorkspace` / `XcodeListWorkspaces` for headless workspace IDs. `XcodeListWindows` now supplies native tab IDs for the standard crash tools only. |
+| GUI tab IDs for workspace operations | Use `XcodeOpenWorkspace` / `XcodeListWorkspaces` for headless workspace IDs. `XcodeListWindows` supplies native tab IDs for the standard crash tools and [`XcodeMessageSend`](../usage.md#send-a-message-to-xcode). |
 | `GetBuildLog({tabIdentifier: ...})` or other GUI workspace inputs | `GetBuildLog({workspaceIdentifier: ...})` using the identifier from List/Open. |
 | A native workspace ID retained across host selection | A new server identifier from List/Open. Do not reuse an old native ID. |
 | `DeviceInteractionStartWorkspaceSession` | `DeviceInteractionStartSession` with `workspaceIdentifier`; omit that field for standalone device interaction. |
@@ -160,7 +160,7 @@ new tool definitions.
 Install `XcodeMCPNativeHost.app` beside the server commands. Reinstall the complete
 package if it is missing. The default helper executes headlessly through the
 selected Xcode's frameworks without Xcode Service setup. Workspace operations
-work without an open GUI window; the standard crash tools use Apple's bridge.
+work without an open GUI window. The standard crash tools and `XcodeMessageSend` use Apple's bridge.
 Explicit Organizer crash collection uses Organizer in an
 already running Xcode and leaves that application running.
 

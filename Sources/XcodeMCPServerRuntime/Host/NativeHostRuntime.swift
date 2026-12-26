@@ -138,7 +138,7 @@ struct GUIXcodeSessionFactory: MCPProcessSessionFactory {
                 }?.processIdentifier
             }
             guard let processID else {
-                throw MCPRuntimeError.transportUnavailable("Open \(applicationURL.path) before using the standard crash tools")
+                throw MCPRuntimeError.transportUnavailable("Open \(applicationURL.path) before using GUI Xcode tools")
             }
             // The native helper also advertises MCP. Never let Apple's bridge auto-select it.
             environment["MCP_XCODE_PID"] = String(processID)

@@ -95,6 +95,23 @@ After starting a new MCP session or restarting a host, start a new device sessio
 
 Native device, debugger, signing, and account permissions still apply.
 
+## Send a message to Xcode
+
+When the HTTP server lists `XcodeMessageSend`, open the project in the selected
+Xcode and call `XcodeListWindows`. Pass the matching window's `tabIdentifier`
+to `XcodeMessageSend`. This request checks the connection.
+
+```json
+{
+  "tabIdentifier": "tab-from-XcodeListWindows",
+  "message": "ping"
+}
+```
+
+Apple's `mcpbridge` returns `response.pong` for a successful ping. Use
+`messages.list` to discover the messages available in that tab. Standalone
+headless hosts have no GUI tabs and omit this tool.
+
 ## Collect crash reports
 
 To save a dated report for a selected period with a local button or CLI, see
