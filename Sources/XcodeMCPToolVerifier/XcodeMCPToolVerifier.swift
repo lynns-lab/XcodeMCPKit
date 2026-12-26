@@ -1253,8 +1253,20 @@ private func verificationStatus(
             guard case .text(let text, _) = content else { return nil }
             return try? JSONDecoder().decode(MCPJSONValue.self, from: Data(text.utf8)).objectValue
         }.first
-    if toolName == "RunCodeSnippet", object?["error"]?.objectValue != nil {
+    switch toolName {
+    case "RunCodeSnippet" where object?["error"]?.objectValue != nil:
         return .toolError
+    case "LocalizationPlanner" where object?["stepsFailed"]?.stringValue?.isEmpty == false:
+        return .toolError
+    case "StringCatalogReadMetadata":
+        guard object?["metadata"]?.arrayValue?.contains(where: { $0["stringKey"] == "verifier.title" }) == true,
+              object?["unresolvedKeys"]?.arrayValue?.isEmpty != false else { return .toolError }
+    case "StringCatalogWriteStrings":
+        guard let entry = object?["results"]?.arrayValue?.first(where: { $0["key"] == "verifier.title" }),
+              entry["outcome"] == "updated", entry["notApplied"]?.arrayValue?.isEmpty != false,
+              object?["counts"]?["blocked"]?.integerValue == 0 else { return .toolError }
+    default:
+        break
     }
     if object?["success"]?.boolValue == false
         || (object?["result"]?.boolValue == false && object?["errorDescription"] != nil) {

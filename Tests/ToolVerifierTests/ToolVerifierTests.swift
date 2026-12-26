@@ -60,21 +60,22 @@ struct ToolVerifierTests {
         #expect(try await verify(runtime: runtime, fixture: fixture))
     }
 
-    @Test func snippetErrorFailsVerificationEvenWhenTheCallSucceeded() async throws {
-        let fixture = try makeFixture()
-        defer { try? FileManager.default.removeItem(at: fixture.outputRoot) }
-        let runtime = XcodeMCPTestRuntime(tools: [
-            tool("XcodeOpenWorkspace", properties: ["path"]),
-            tool("XcodeCloseWorkspace", properties: ["workspaceIdentifier"]),
-            tool("RunCodeSnippet", properties: ["workspaceIdentifier", "sourceFilePath", "purpose", "codeSnippet", "timeout"]),
-        ])
-        await runtime.setToolHandler { call in
-            if call.name == "XcodeOpenWorkspace" { return result(["workspaceIdentifier": "owned-native-id"]) }
-            if call.name == "RunCodeSnippet" { return result(["error": ["message": "Unknown Error", "summary": ""]]) }
-            return result(["message": "closed"])
-        }
-        #expect(try await verify(runtime: runtime, fixture: fixture))
-        #expect(await runtime.recordedToolCalls().last?.name == "XcodeCloseWorkspace")
+    @Test(arguments: [
+        ("RunCodeSnippet", ["error": ["message": "Unknown Error", "summary": ""]]),
+        ("LocalizationPlanner", ["stepsFailed": "Catalog sync failed"]),
+        ("StringCatalogReadMetadata", ["metadata": [], "unresolvedKeys": ["verifier.title"]]),
+        ("StringCatalogWriteStrings", ["counts": ["blocked": 1], "results": [["key": "verifier.title", "outcome": "blocked"]]]),
+        ("StringCatalogWriteStrings", ["counts": ["blocked": 0], "results": [[
+            "key": "verifier.title", "outcome": "updated", "notApplied": [["field": "comment", "reason": "Source comment"]],
+        ]]]),
+    ] as [(String, MCPJSONValue)])
+    func structuredFailureFailsVerificationEvenWhenTheCallSucceeded(name: String, response: MCPJSONValue) async throws {
+        let runtime = XcodeMCPTestRuntime(tools: [tool(name, properties: [])])
+        await runtime.setToolHandler { _ in MCPToolResult(content: [], structuredContent: response) }
+        let client = try await runtime.makeClient()
+        let record = await callVerifierTool(name, arguments: [:], client: client)
+        await client.close()
+        #expect(record.status == .toolError)
     }
 
     @Test(arguments: [false, true])
@@ -109,6 +110,10 @@ struct ToolVerifierTests {
                 #expect(call.arguments[plannerKey] == expected)
             }
             if call.name == "StringCatalogRead" { #expect(call.arguments[readKey] == "ja") }
+            if call.name == "StringCatalogReadMetadata" { return result(["metadata": [["stringKey": "verifier.title"]]]) }
+            if call.name == "StringCatalogWriteStrings" {
+                return result(["counts": ["blocked": 0], "results": [["key": "verifier.title", "outcome": "updated"]]])
+            }
             return result(["success": true])
         }
         #expect(try await !verify(runtime: runtime, fixture: fixture))
