@@ -555,7 +555,8 @@ struct NativePreviewToolTests {
         #expect(selected.source.moduleName == package.moduleName)
     }
 
-    @Test func staticProductInLinkFileList() throws {
+    @Test(arguments: [false, true])
+    func staticProductInLinkFileList(runnable: Bool) throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -568,7 +569,7 @@ struct NativePreviewToolTests {
                 linkCommandLine: ["clang", "-o", root.appendingPathComponent("\(name).app/\(name).debug.dylib").path,
                     name == "Linked" ? "-Xarch_arm64" : "-Xarch_x86_64", "-Wl,-filelist,Host.LinkFileList"],
                 linkerWorkingDirectory: root.path, objects: [(root.appendingPathComponent("OwnApp.o"), [])],
-                debugDylibEnabled: true, isRunnable: false)
+                debugDylibEnabled: true, isRunnable: runnable && name == "Linked")
         }
         let package = NativePreviewBuild.Target(moduleName: "FixturePackage", buildableName: "FixturePackage.o",
             sdkRoot: "iphonesimulator", sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", product.path],
@@ -578,6 +579,32 @@ struct NativePreviewToolTests {
         #expect(selected.host.outputURL == hosts[1].outputURL)
         #expect(selected.source.outputURL == package.outputURL)
         #expect(selected.source.moduleName == package.moduleName)
+
+        var other = hosts[0]
+        let list = root.appendingPathComponent("Removed.LinkFileList")
+        let record = root.appendingPathComponent("Other.dat")
+        other.linkCommandLine += ["-filelist", list.path, "-Xlinker", "-dependency_info", "-Xlinker", record.path]
+        if !runnable { try Data("\0ld\0\u{10}Other.o\0".utf8).write(to: record) }
+        let snippet = try NativePreviewStaging.selectTarget([other, hosts[1], package], source: source, platform: .iOS, forSnippet: true)
+        #expect(snippet.host.outputURL == hosts[1].outputURL)
+        if !runnable {
+            try FileManager.default.removeItem(at: record)
+            let manifest = root.appendingPathComponent("manifest.json")
+            try JSONSerialization.data(withJSONObject: ["commands": [
+                "Write": ["tool": "auxiliary-file", "outputs": [list.path]],
+                "Ld": ["tool": "shell", "inputs": [list.path, root.appendingPathComponent("Other.o").path],
+                       "outputs": [try #require(other.outputURL).path], "deps": [record.path]]
+            ]]).write(to: manifest)
+            other.buildManifest = manifest
+            let recovered = try NativePreviewStaging.selectTarget([other, hosts[1], package], source: source, platform: .iOS, forSnippet: true)
+            #expect(recovered.host.outputURL == hosts[1].outputURL)
+            #expect(throws: CocoaError.self) { try other.linkedInputs() }
+            other.linkCommandLine.append(product.path)
+            let ambiguous = #expect(throws: NativePipelineRequired.self) {
+                try NativePreviewStaging.selectTarget([other, hosts[1], package], source: source, platform: .iOS, forSnippet: true)
+            }
+            #expect(ambiguous?.reason?.contains(source.lastPathComponent) == true)
+        }
     }
 
     @Test func forcedArchiveInputsFollowDarwinClangLinkOrder() throws {
@@ -605,6 +632,19 @@ struct NativePreviewToolTests {
         #expect(try libraries([]) == ["c++", "stdc++"])
         #expect(try libraries(["-nostdlib++"]) == ["stdc++", "stdc++"])
         #expect(try libraries(["-stdlib=libstdc++"]) == ["stdc++", "stdc++"])
+    }
+
+    @Test func clangCanLinkTheObjectiveCRuntimeThroughARC() throws {
+        let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", "Main.o"],
+            linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: true)
+        func linksRuntime(_ flags: [String]) throws -> Bool {
+            try target.linkedInputs(in: target.linkCommandLine + flags).linksObjectiveCRuntime
+        }
+        #expect(try linksRuntime(["-fno-objc-arc", "-fobjc-arc"]))
+        #expect(try !linksRuntime(["-fobjc-arc", "-fno-objc-arc"]))
+        #expect(try linksRuntime(["-fobjc-link-runtime", "-fno-objc-arc"]))
+        #expect(try !linksRuntime(["-fobjc-arc", "-nodefaultlibs"]))
     }
 
     @Test(arguments: ["/usr/bin/false", "/usr/bin/true"])
@@ -2374,10 +2414,20 @@ struct NativePreviewToolTests {
         try FileManager.default.createSymbolicLink(at: sdkAlias, withDestinationURL: URL(filePath: sdk))
         let unexportedSymbols = root.appendingPathComponent("FrameworkDependencyUnexportedSymbols.txt")
         try Data().write(to: unexportedSymbols)
-        let dependencyLinkArguments = ["-dynamiclib", "-target", NativePreviewPlatform.macOS.triple,
-            sourceCode.path, "-install_name", "@rpath/Dependency.framework/Dependency", "-o", dependency.path,
-            "-L", library.deletingLastPathComponent().path, "-lSupport", "-Wl,-no_adhoc_codesign"]
+        var dependencyInputs = [sourceCode.path]
+        let list = root.appendingPathComponent("Dependency.LinkFileList")
+        if kind == .built {
+            let object = root.appendingPathComponent("Dependency.o")
+            try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-target", NativePreviewPlatform.macOS.triple,
+                "-c", sourceCode.path, "-o", object.path])
+            try Data("\(object.path)\n".utf8).write(to: list)
+            dependencyInputs = ["-filelist", list.path, "-Xlinker", "-dependency_info", "-Xlinker", root.appendingPathComponent("Dependency.dat").path]
+        }
+        let dependencyLinkArguments = ["-dynamiclib", "-target", NativePreviewPlatform.macOS.triple] + dependencyInputs
+            + ["-install_name", "@rpath/Dependency.framework/Dependency", "-o", dependency.path,
+               "-L", library.deletingLastPathComponent().path, "-lSupport", "-Wl,-no_adhoc_codesign"]
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang"] + dependencyLinkArguments)
+        if kind == .built { try FileManager.default.removeItem(at: list) }
         // The indirect Support library provides preview_fixture_value at runtime.
         try Data("""
         extern int preview_fixture_value(void), dependency_value(void);

@@ -101,6 +101,9 @@ entitlements with an ad hoc signature. Capabilities that require a provisioning
 profile may be unavailable.
 
 The snippet runs on the main actor and can use `try` and `await`.
+The launcher loads Core Foundation to run the main thread's event loop.
+As a result, `dlsym` can find symbols in the snippet process that the
+app would not load on its own.
 Standard input is closed, so `readLine()` returns `nil`.
 For console output over 32 MiB, `executionResults` reports the byte count
 and the path to a file containing the complete output on the host.

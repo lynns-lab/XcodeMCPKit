@@ -1143,11 +1143,7 @@ struct NativeCodeSnippet: Decodable {
                 in: driver.deletingLastPathComponent(), sdk: platform.sdk, process: process)
             // An unrecognized ld option can have a non-file operand (a size
             // or section name). Consult the completed link only when needed.
-            lazy var recordedInputs: Set<URL>? = {
-                guard let index = flags.lastIndex(of: "-dependency_info"), flags.indices.contains(index + 1),
-                      let url = owner.url(for: flags[index + 1]), let data = try? Data(contentsOf: url) else { return nil }
-                return try? NativePreviewBuildInputs.dependencyInfoInputs(data, relativeTo: owner.linkerDirectory).files
-            }()
+            lazy var recordedInputs = owner.recordedLinkInputs(in: flags)
             let previouslyLinked = linked
             for item in inputs.items {
                 let path = item.file?.resolvingSymlinksInPath()

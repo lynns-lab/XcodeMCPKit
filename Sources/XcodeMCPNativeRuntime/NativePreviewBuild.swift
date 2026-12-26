@@ -128,6 +128,7 @@ final class NativePreviewBuild {
         var resourceURLs: [URL] = []
         var swiftLinkOptions = SwiftLinkOptions()
         var clangWorkingDirectory: URL?
+        var buildManifest: URL?
 
         var objectFiles: [URL] { objects.map(\.file) }
         var sourceFiles: Set<URL> { Set(objects.flatMap(\.sources)) }
@@ -171,7 +172,7 @@ final class NativePreviewBuild {
 
         func linksProduct(at product: URL) throws -> Bool {
             let productPath = product.resolvingSymlinksInPath().path
-            return try linkedInputs().files.contains { $0.resolvingSymlinksInPath().path == productPath }
+            return try linkDependencies().files.contains { $0.resolvingSymlinksInPath().path == productPath }
         }
 
         static let linkOutputOptions: Set<String> = [
@@ -275,13 +276,51 @@ final class NativePreviewBuild {
             let driverArguments: [LinkArgument]
 
             var linksObjectiveCRuntime: Bool {
-                let swift = arguments.last { argument in
-                    argument.destination == .driver && (argument.value == "-link-objc-runtime" || argument.value == "-no-link-objc-runtime")
+                var swift = false
+                var explicit = false
+                var arc = false
+                for index in driverArguments.indices.dropFirst() {
+                    let argument = driverArguments[index]
+                    // A scoped opt-out retains its -Xarch selector for replay.
+                    guard argument.destination == .driver || argument.destination == .clang
+                        || driverArguments[index - 1].value.hasPrefix("-Xarch_") else { continue }
+                    switch argument.value {
+                    case "-nodefaultlibs", "-nostdlib": return false
+                    case "-link-objc-runtime", "-no-link-objc-runtime": swift = argument.value == "-link-objc-runtime"
+                    case "-fobjc-link-runtime": explicit = true
+                    case "-fobjc-arc", "-fno-objc-arc": arc = argument.value == "-fobjc-arc"
+                    default: continue
+                    }
                 }
-                return swift?.value == "-link-objc-runtime" || arguments.contains {
-                    ($0.destination == .driver || $0.destination == .clang) && $0.value == "-fobjc-link-runtime"
+                return swift || explicit || arc
+            }
+        }
+
+        func recordedLinkInputs(in flags: [String]) -> Set<URL>? {
+            guard let url = dependencyFile(in: flags), let data = try? Data(contentsOf: url) else { return nil }
+            return try? NativePreviewBuildInputs.dependencyInfoInputs(data, relativeTo: linkerDirectory).files
+        }
+
+        private func dependencyFile(in flags: [String]) -> URL? {
+            guard let index = flags.lastIndex(of: "-dependency_info"), flags.indices.contains(index + 1) else { return nil }
+            return url(for: flags[index + 1])
+        }
+
+        // A completed link can outlive its temporary file list. Dependency
+        // discovery only needs membership. Repeating a link still requires
+        // the original inputs in order, including duplicates.
+        func linkDependencies() throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)]) {
+            let inputs = try linkedInputs(in: linkCommandLine) { list, flags in
+                do { return try fileListEntries(list) }
+                catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                    if let files = recordedLinkInputs(in: flags) { return files.map(\.path) }
+                    guard let buildManifest, let file = url(for: list), let record = dependencyFile(in: flags),
+                          let inputs = NativePreviewBuildInputs.declaredLinkInputs(for: file, record: record, manifest: buildManifest)
+                    else { throw error }
+                    return inputs
                 }
             }
+            return (inputs.files, inputs.searchPaths)
         }
 
         static func libraryFile(name: String, framework: Bool, in searchPaths: [(framework: Bool, url: URL)],
@@ -301,7 +340,11 @@ final class NativePreviewBuild {
         }
 
         func linkedInputs(in rawCommand: [String]? = nil) throws -> LinkInputs {
-            let driverArguments = try linkArguments(in: rawCommand ?? linkCommandLine).arguments
+            try linkedInputs(in: rawCommand ?? linkCommandLine) { list, _ in try fileListEntries(list) }
+        }
+
+        private func linkedInputs(in rawCommand: [String], fileList: (String, [String]) throws -> [String]) throws -> LinkInputs {
+            let driverArguments = try linkArguments(in: rawCommand).arguments
             let arguments = Self.linkerOrder(driverArguments).map { driverArguments[$0] }
             let command = arguments.map(\.value)
             var items: [LinkInput] = []
@@ -336,7 +379,7 @@ final class NativePreviewBuild {
                 } else if operands > 0 {
                     index += operands
                 } else if argument == "-filelist", let next {
-                    for entry in try fileListEntries(next) {
+                    for entry in try fileList(next, command) {
                         if let file = url(for: entry) { items.append(.file(file)) }
                     }
                     index += 1
@@ -1059,6 +1102,7 @@ final class NativePreviewBuild {
             return entries
         }
         var result: [TargetRecord] = []
+        let manifest = try? await buildManifest(workspace: workspace, priorBuild: priorBuild)
         for (buildable, records) in entries {
             let isRunnable = Self.isRunnable(buildable, runnable: runnable)
             let isDynamicPackageProduct = try self.isDynamicPackageProduct(buildable)
@@ -1080,7 +1124,7 @@ final class NativePreviewBuild {
                     debugDylibEnabled: dylib.unsafeInvoke(on: record), isRunnable: isRunnable,
                     enableAddressSanitizer: address.unsafeInvoke(on: record), enableThreadSanitizer: thread.unsafeInvoke(on: record),
                     enableUndefinedBehaviorSanitizer: undefined.unsafeInvoke(on: record),
-                    isDynamicPackageProduct: isDynamicPackageProduct)
+                    isDynamicPackageProduct: isDynamicPackageProduct, buildManifest: manifest)
                 try await target.resolveLinkCommand(swiftOptions: swiftLinkOptions) {
                     if productDirectory == nil {
                         productDirectory = try await executableDirectory(for: buildable, workspace: workspace, priorBuild: priorBuild)
@@ -1298,8 +1342,7 @@ final class NativePreviewBuild {
             products, inputs.generatedPaths, exclusions, inputs.generatedFiles, inputs.generatedMissingFiles, inputs.discoveryFiles)
     }
 
-    private func completedBuildInputs(workspace: AnyObject, priorBuild: AnyObject,
-                                      compilerCommands: [NativePreviewBuildInputs.CompilerCommand]) async throws -> NativePreviewBuildInputs.Inputs? {
+    private func buildManifest(workspace: AnyObject, priorBuild: AnyObject) async throws -> URL? {
         guard let field = Mirror(reflecting: priorBuild).children.first(where: { $0.label == "buildDescriptionID" }),
               let identifier = Mirror(reflecting: field.value).children.first?.value as? String,
               !identifier.isEmpty, !identifier.contains("/") else { return nil }
@@ -1309,8 +1352,13 @@ final class NativePreviewBuild {
         guard let cachePath = try unsafe getCache.unsafeInvoke(),
               let cacheURL = try NativeObjCGetters.object(cachePath, selector: "fileURL") as? URL,
               cacheURL.isFileURL, cacheURL.path.hasPrefix("/") else { return nil }
-        let manifest = cacheURL.appendingPathComponent(identifier + ".xcbuilddata", isDirectory: true)
+        return cacheURL.appendingPathComponent(identifier + ".xcbuilddata", isDirectory: true)
             .appendingPathComponent("manifest.json")
+    }
+
+    private func completedBuildInputs(workspace: AnyObject, priorBuild: AnyObject,
+                                      compilerCommands: [NativePreviewBuildInputs.CompilerCommand]) async throws -> NativePreviewBuildInputs.Inputs? {
+        guard let manifest = try await buildManifest(workspace: workspace, priorBuild: priorBuild) else { return nil }
         // System library install names can refer to immutable dyld-cache images without a standalone file.
         return NativePreviewBuildInputs.files(manifest: manifest, compilerCommands: compilerCommands,
             immutableRoots: [installation.contentsDirectory, URL(filePath: "/usr/lib"),

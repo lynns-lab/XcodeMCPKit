@@ -94,6 +94,9 @@ enum NativePreviewStaging {
         var candidates = selections
         let runnable = candidates.filter { $0.host.isRunnable }
         if !runnable.isEmpty { candidates = runnable }
+        if forSnippet, candidates.count > 1 {
+            throw NativePipelineRequired(reason: "Multiple targets link code from \(source.lastPathComponent). Select a scheme that runs one of them.")
+        }
         guard candidates.count == 1 else { throw NativePipelineRequired() }
         return candidates[0]
     }
@@ -118,14 +121,14 @@ enum NativePreviewStaging {
                 }
             }
         }
-        return try hosts.compactMap { host in
+        func selection(for host: NativePreviewBuild.Target) throws -> Selection? {
             var merged: [NativePreviewBuild.Target] = []
             var visited: [URL: Bool] = [:]
             @MainActor
             func includesSource(_ target: NativePreviewBuild.Target) throws -> Bool {
                 var found = target.objectFiles.contains { objects.contains($0.resolvingSymlinksInPath()) }
                 let files: [URL]
-                do { files = try target.linkedInputs().files }
+                do { files = try target.linkDependencies().files }
                 catch let error as CocoaError where error.code == .fileReadNoSuchFile {
                     // An unrelated archive can outlive its link file list. Its
                     // contents still identify the objects libtool merged.
@@ -155,6 +158,9 @@ enum NativePreviewStaging {
             guard try includesSource(host) else { return nil }
             return Selection(source: source, host: host, intermediates: merged)
         }
+        let runnable = try hosts.filter(\.isRunnable).compactMap(selection)
+        if !runnable.isEmpty { return runnable }
+        return try hosts.filter { !$0.isRunnable }.compactMap(selection)
     }
 
     static func productBundle(containing output: URL) -> URL? {
@@ -344,7 +350,7 @@ enum NativePreviewStaging {
             let runtimePaths = current.library.rpaths.flatMap { runtimeURLs($0, importer: current.library.output) }
                 + current.inheritedPaths
             let linkedImage = linkedImage(at: current.library.output)
-            let inputs = try linkedImage == nil ? current.library.target?.linkedInputs() : nil
+            let inputs = try linkedImage == nil ? current.library.target?.linkDependencies() : nil
             let searchPaths = (linkedImage?.searchPaths ?? inputs?.searchPaths ?? []) + current.inheritedLinkPaths
             let linkedLibraries = try (linkedImage?.linkInputs ?? inputs?.files ?? []).compactMap { candidate in
                 try libraries.first { $0.output.resolvingSymlinksInPath() == candidate.resolvingSymlinksInPath() }

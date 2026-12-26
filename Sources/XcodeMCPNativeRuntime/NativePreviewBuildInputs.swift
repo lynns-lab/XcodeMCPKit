@@ -645,6 +645,17 @@ struct NativePreviewBuildInputs {
         return (result, outputTargets)
     }
 
+    // Xcode declares the objects that it also writes into the linker's
+    // auxiliary file. A user-supplied file list has no such guarantee.
+    static func declaredLinkInputs(for list: URL, record: URL, manifest: URL) -> [String]? {
+        guard let manifest = try? JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifest)),
+              manifest.commands.values.contains(where: { $0.tool == "auxiliary-file" && $0.outputs.contains(list.path) }),
+              let inputs = manifest.commands.values.first(where: {
+                  $0.deps?.values.contains(record.path) == true && $0.inputs?.contains(list.path) == true
+              })?.inputs else { return nil }
+        return inputs.filter { $0.hasPrefix("/") && $0 != list.path }
+    }
+
     static func dependencyInfoInputs(_ data: Data, relativeTo directory: URL?) throws -> Inputs {
         let bytes = Array(data)
         var index = 0
