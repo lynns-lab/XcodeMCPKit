@@ -578,6 +578,14 @@ struct NativePreviewToolTests {
         #expect(!command.contains("-force_load"))
     }
 
+    private func linkProcess(installation: NativeXcodeInstallation, artifacts: URL) -> NativePreviewProcess {
+        // /usr/bin/swift can add LIBRARY_PATH. Clang inserts it between
+        // -Xarch linker flags and their positional operands in these fixtures.
+        var environment = ProcessInfo.processInfo.environment
+        environment["LIBRARY_PATH"] = nil
+        return NativePreviewProcess(installation: installation, artifacts: artifacts, baseEnvironment: environment)
+    }
+
     @Test(arguments: ["-filelist", "-map", "-Xlinker", "-Wl", "-Xarch"])
     func swiftLinkPreservesPositionalInputsAndDriverOptions(option: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -626,17 +634,19 @@ struct NativePreviewToolTests {
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: commandLine,
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: true)
-        try await host.resolveLinkCommand(swiftOptions: { try await SwiftLinkOptions.read(from: previewInstallation()) }) { nil }
+        let installation = try await previewInstallation()
+        let process = linkProcess(installation: installation, artifacts: root)
+        try await host.resolveLinkCommand(swiftOptions: { try SwiftLinkOptions.read(from: installation) }) { nil }
         let linked = try host.linkedInputs()
         #expect(linked.files == (list ? [main, library] : [library, main]))
         #expect(linked.linksObjectiveCRuntime == list)
         let output = stage.appendingPathComponent("Host")
         let command = try NativePreviewStaging.stagedLinkCommand(host, arguments: linked.driverArguments,
             output: output, directory: stage, linkerArguments: ["-why_load"]) { $0 }
-        let plan = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", command[0], "-driver-print-jobs"] + command.dropFirst())
+        let plan = try await process.xcrun(["--sdk", "macosx", command[0], "-driver-print-jobs"] + command.dropFirst())
         #expect(plan.contains("-fobjc-link-runtime") == list)
         #expect(plan.contains("-Xlinker -why_load"))
-        try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + command)
+        _ = try await process.xcrun(["--sdk", "macosx"] + command)
         #expect(try Data(contentsOf: product) == original)
         #expect(try await previewBinaryOutput(output.path, []) == "linked\n")
         #expect(try Data(contentsOf: operand) == original)
@@ -962,7 +972,7 @@ struct NativePreviewToolTests {
         } else { appCommand += ["-framework", "FixtureKit"] }
         appCommand += ["-Xlinker", "-force_load", "-Xlinker", forceLoad ? binary.path : mergedArchive.path]
         let installation = try await previewInstallation()
-        let process = NativePreviewProcess(installation: installation, artifacts: root)
+        let process = linkProcess(installation: installation, artifacts: root)
         _ = try await process.run(compiler, Array(appCommand.dropFirst()), directory: root)
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", appImage.path])
         let appSymbols = try await previewBinaryOutput("/usr/bin/xcrun", ["nm", "-j", appImage.path])

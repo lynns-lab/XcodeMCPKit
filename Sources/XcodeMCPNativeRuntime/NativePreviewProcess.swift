@@ -17,13 +17,21 @@ final class NativePreviewProcess {
         }
     }
 
-    private let installation: NativeXcodeInstallation
+    private let environment: [String: String]
     private let artifacts: URL
     private let sendSignal: @Sendable (Int32, Int32) -> Int32
 
     init(installation: NativeXcodeInstallation, artifacts: URL,
+         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment,
          sendSignal: @escaping @Sendable (Int32, Int32) -> Int32 = { kill($0, $1) }) {
-        self.installation = installation
+        var environment = baseEnvironment
+        // Child tools and Simulator apps use their SDK libraries, rather than
+        // the framework search paths needed by this macOS native host.
+        for key in environment.keys where key.hasPrefix("DYLD_") || key.hasPrefix("SIMCTL_CHILD_") {
+            environment[key] = nil
+        }
+        environment["DEVELOPER_DIR"] = installation.developerDirectory.path
+        self.environment = environment
         self.artifacts = artifacts
         self.sendSignal = sendSignal
     }
@@ -44,15 +52,7 @@ final class NativePreviewProcess {
         process.executableURL = URL(filePath: executable)
         process.arguments = arguments
         process.currentDirectoryURL = directory
-        var environment = ProcessInfo.processInfo.environment
-        // Child tools and Simulator apps use their SDK libraries, rather than
-        // the framework search paths needed by this macOS native host.
-        for key in environment.keys where key.hasPrefix("DYLD_") || key.hasPrefix("SIMCTL_CHILD_") {
-            environment[key] = nil
-        }
-        environment["DEVELOPER_DIR"] = installation.developerDirectory.path
-        environment.merge(launchEnvironment, uniquingKeysWith: { _, new in new })
-        process.environment = environment
+        process.environment = environment.merging(launchEnvironment, uniquingKeysWith: { _, new in new })
         // The host's stdin carries MCP requests, including cancellation.
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
