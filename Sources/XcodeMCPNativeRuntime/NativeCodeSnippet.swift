@@ -36,15 +36,16 @@ struct NativeCodeSnippet: Decodable {
     }
 
     @MainActor
-    func build(source: URL, target: NativePreviewBuild.Target, platform: NativePreviewPlatform,
+    func build(source: URL, selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
                directory: URL, process: NativePreviewProcess) async throws -> Program {
+        let target = selection.source
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let paths = CompilerPaths(target.compileCommandLine)
         let objects = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
-        let executable = try stageResources(target: target, platform: platform, directory: directory)
+        let executable = try stageResources(selection: selection, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
-        let linker = try linkCommand(target: target, platform: platform, entry: entry, driver: driver,
+        let linker = try linkCommand(selection: selection, platform: platform, entry: entry, driver: driver,
             objects: objects, executable: executable, paths: paths)
         _ = try await process.xcrun(linker)
         try Task.checkCancellation()
@@ -341,12 +342,12 @@ struct NativeCodeSnippet: Decodable {
     }
 
     @MainActor
-    private func stageResources(target: NativePreviewBuild.Target, platform: NativePreviewPlatform, directory: URL) throws -> URL {
+    private func stageResources(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform, directory: URL) throws -> URL {
         let files = FileManager.default
-        for bundle in target.resourceURLs {
+        for bundle in selection.source.resourceURLs {
             try files.copyItem(at: bundle, to: directory.appendingPathComponent(bundle.lastPathComponent))
         }
-        guard let output = target.outputURL,
+        guard let output = selection.host.outputURL,
               let product = NativePreviewStaging.productBundle(containing: output) ?? NativePreviewStaging.frameworkBundle(containing: output),
               let bundle = Bundle(url: product), let resources = bundle.resourceURL?.resolvingSymlinksInPath() else {
             return directory.appendingPathComponent("Snippet")
@@ -364,13 +365,17 @@ struct NativeCodeSnippet: Decodable {
             }
         }
         let info = product.pathExtension == "framework" ? resources.appendingPathComponent("Info.plist") : platform.infoURL(in: product)
-        try files.copyItem(at: info, to: platform.infoURL(in: staged))
+        do { try files.copyItem(at: info, to: platform.infoURL(in: staged)) }
+        catch CocoaError.fileReadNoSuchFile where product.pathExtension == "framework" {
+            // A static framework can consist of just its archive and module.
+        }
         return platform.executableDirectory(in: staged).appendingPathComponent(name)
     }
 
     @MainActor
-    private func linkCommand(target: NativePreviewBuild.Target, platform: NativePreviewPlatform,
+    private func linkCommand(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
                              entry: String, driver: URL, objects: [URL], executable: URL, paths: CompilerPaths) throws -> [String] {
+        let target = selection.source
         let compiler = target.compileCommandLine
         guard let index = compiler.firstIndex(of: "-target"), compiler.indices.contains(index + 1),
               let sdk = compiler.firstIndex(of: "-sdk"), compiler.indices.contains(sdk + 1) else {
@@ -378,47 +383,65 @@ struct NativeCodeSnippet: Decodable {
         }
         var arguments = ["--sdk", platform.sdk, "swiftc", "-target", compiler[index + 1], "-sdk", paths.physical(compiler[sdk + 1]),
             "-parse-as-library", "-module-name", entry, driver.path, "-lc++"]
-        arguments += NativePreviewStaging.sanitizerArguments(for: [target] + target.dependencies)
+        // A consuming app supplies the final link of a static target. Include its
+        // libraries and objects once, excluding the archive we are recompiling.
+        let owners = selection.host.outputURL == target.outputURL ? [target] : [selection.host, target]
+        arguments += NativePreviewStaging.sanitizerArguments(for: owners + target.dependencies)
         if compiler.contains("-profile-generate") { arguments.append("-profile-generate") }
-        let fileList = driver.deletingLastPathComponent().appendingPathComponent("Snippet.LinkFileList")
-        try objects.map(\.path).joined(separator: "\n").write(to: fileList, atomically: true, encoding: .utf8)
-        arguments += ["-Xlinker", "-filelist", "-Xlinker", fileList.path]
-        let inputs = try target.linkedInputs()
         let dependencies = try NativePreviewStaging.staticLinkInputs(for: target.dependencies)
         var linked = dependencies.merged.union(target.objectFiles.map { $0.resolvingSymlinksInPath() })
-        if let product = target.outputURL { linked.insert(product.resolvingSymlinksInPath()) }
+        var objectFiles = objects
+        for owner in owners {
+            if let output = owner.outputURL { linked.insert(output.resolvingSymlinksInPath()) }
+            for file in owner.objectFiles where linked.insert(file.resolvingSymlinksInPath()).inserted {
+                objectFiles.append(file)
+            }
+        }
+        let fileList = driver.deletingLastPathComponent().appendingPathComponent("Snippet.LinkFileList")
+        try objectFiles.map(\.path).joined(separator: "\n").write(to: fileList, atomically: true, encoding: .utf8)
+        arguments += ["-Xlinker", "-filelist", "-Xlinker", fileList.path]
         var runPaths: Set<String> = ["/usr/lib/swift"]
         func addRunPath(_ path: String) {
             if runPaths.insert(path).inserted { arguments += ["-Xlinker", "-rpath", "-Xlinker", path] }
         }
-        let flags = inputs.arguments.map(\.value)
-        for (index, flag) in flags.enumerated() {
-            if ["-ObjC", "-all_load", "-noall_load"].contains(flag) {
-                arguments += ["-Xlinker", flag]
-            } else if flag == "-weak_framework", flags.indices.contains(index + 1) {
-                arguments += ["-Xlinker", flag, "-Xlinker", flags[index + 1]]
-            } else if flag.hasPrefix("-weak-l") {
-                arguments += ["-Xlinker", flag]
-            } else if flag == "-rpath", flags.indices.contains(index + 1) {
-                let path = paths.physical(flags[index + 1])
-                addRunPath(path)
-                if let output = target.outputURL, path.hasPrefix("@loader_path/") || path.hasPrefix("@executable_path/") {
-                    let relative = path.drop(while: { $0 != "/" }).dropFirst()
-                    addRunPath(output.deletingLastPathComponent().appendingPathComponent(String(relative)).standardizedFileURL.path)
+        var files: [URL] = []
+        for owner in owners {
+            let inputs = try owner.linkedInputs()
+            files += inputs.files
+            let flags = inputs.arguments.map(\.value)
+            for (index, flag) in flags.enumerated() {
+                if ["-ObjC", "-all_load", "-noall_load"].contains(flag) {
+                    arguments += ["-Xlinker", flag]
+                } else if flag == "-weak_framework", flags.indices.contains(index + 1) {
+                    arguments += ["-Xlinker", flag, "-Xlinker", flags[index + 1]]
+                } else if flag.hasPrefix("-weak-l") {
+                    arguments += ["-Xlinker", flag]
+                } else if flag == "-rpath", flags.indices.contains(index + 1) {
+                    let path = paths.physical(flags[index + 1])
+                    addRunPath(path)
+                    if let output = owner.outputURL, path.hasPrefix("@loader_path/") || path.hasPrefix("@executable_path/") {
+                        let relative = path.drop(while: { $0 != "/" }).dropFirst()
+                        addRunPath(output.deletingLastPathComponent().appendingPathComponent(String(relative)).standardizedFileURL.path)
+                    }
+                } else if ["-force_load", "-weak_library"].contains(flag), flags.indices.contains(index + 1),
+                          let file = owner.url(for: flags[index + 1]), linked.insert(file.resolvingSymlinksInPath()).inserted {
+                    arguments += ["-Xlinker", flag, "-Xlinker", file.path]
                 }
-            } else if ["-force_load", "-weak_library"].contains(flag), flags.indices.contains(index + 1),
-                      let file = target.url(for: flags[index + 1]), linked.insert(file.resolvingSymlinksInPath()).inserted {
-                arguments += ["-Xlinker", flag, "-Xlinker", file.path]
+            }
+            for path in owner.searchPaths(in: owner.compileCommandLine) + owner.searchPaths(in: flags) {
+                let physical = paths.physical(path.url.path)
+                arguments += [path.argument, physical]
+                addRunPath(physical)
+            }
+            for library in inputs.libraries {
+                if let file = library.file, !linked.insert(file.resolvingSymlinksInPath()).inserted { continue }
+                arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
             }
         }
-        for path in target.searchPaths(in: compiler) + target.searchPaths(in: flags) + dependencies.searchPaths {
+        for path in dependencies.searchPaths {
             let physical = paths.physical(path.url.path)
             arguments += [path.argument, physical]
             addRunPath(physical)
-        }
-        for library in inputs.libraries {
-            if let file = library.file, !linked.insert(file.resolvingSymlinksInPath()).inserted { continue }
-            arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
         }
         for library in dependencies.libraries {
             arguments += library.framework ? ["-framework", library.name] : ["-l" + library.name]
@@ -438,7 +461,7 @@ struct NativeCodeSnippet: Decodable {
             }
         }
         for file in target.dependencies.compactMap(\.outputURL) + dependencies.files { try link(file) }
-        for file in inputs.files {
+        for file in files {
             guard ["o", "a", "dylib", "tbd"].contains(file.pathExtension)
                 || NativePreviewStaging.frameworkBundle(containing: file)?.deletingPathExtension().lastPathComponent == file.lastPathComponent,
                 FileManager.default.fileExists(atPath: file.path) else { continue }

@@ -141,7 +141,8 @@ struct NativePreviewToolTests {
             """, purpose: "Read a file-private value", timeout: nil)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let process = NativePreviewProcess(installation: installation, artifacts: directory)
-            let program = try await snippet.build(source: source, target: target, platform: .macOS, directory: directory, process: process)
+            let program = try await snippet.build(source: source, selection: .init(source: target, host: target),
+                platform: .macOS, directory: directory, process: process)
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
         #expect(output == "\(primary) 42 URL import NotAModule\n")
@@ -561,6 +562,7 @@ struct NativePreviewToolTests {
         try Data("""
         import Foundation
         @objc(HostedStaticResourceToken) public final class HostedStaticResourceToken: NSObject {}
+        @_silgen_name("static_preview_value") func previewValue() -> Int32
         @_cdecl("static_core_value") public func coreValue() -> Int32 { 7 }
         """.utf8).write(to: coreSource)
         try Data("""
@@ -652,7 +654,8 @@ struct NativePreviewToolTests {
         let appSymbols = try await previewBinaryOutput("/usr/bin/xcrun", ["nm", "-j", appImage.path])
         #expect(appSymbols.contains("_static_preview_value") == forceLoad)
         #expect(!NativePreviewStaging.registryNames(in: appSymbols).isEmpty == forceLoad)
-        let protectedFiles = [binary, support, appImage, fileList, dependencyInfo, mergedArchive]
+        try Data(contentsOf: packageObject).write(to: ltoOutput)
+        let protectedFiles = [binary, support, appImage, fileList, dependencyInfo, mergedArchive, ltoOutput]
         let originals = try protectedFiles.map { try Data(contentsOf: $0) }
         let app = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.app", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: appCommand,
@@ -660,6 +663,20 @@ struct NativePreviewToolTests {
         let hosted = try NativePreviewStaging.selectTarget([target, app], source: source, platform: .macOS)
         #expect(hosted.host.moduleName == "Host")
         #expect(hosted.source.moduleName == "FixtureKit")
+        let frontend = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var snippetTarget = hosted.source
+        snippetTarget.compileCommandLine = [frontend, "-frontend", "-c", "-module-name", "FixtureKit", "-target",
+            NativePreviewPlatform.macOS.triple, "-parse-as-library", "-sdk", sdk, "-primary-file", coreSource.path, "-o", core.path]
+        let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: coreSource.lastPathComponent,
+            codeSnippet: #"print(previewValue(), Bundle(for: HostedStaticResourceToken.self).bundleIdentifier ?? "missing")"#,
+            purpose: "Read a value that uses libraries provided by the host", timeout: nil)
+        let snippetOutput = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+            let program = try await snippet.build(source: coreSource, selection: .init(source: snippetTarget, host: hosted.host),
+                platform: .macOS, directory: directory, process: process)
+            return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
+        }
+        #expect(snippetOutput == "22 dev.lynnswap.StaticHost\n")
         let helper = root.appendingPathComponent("Helper")
         try FileManager.default.createDirectory(at: helper.appendingPathComponent("Frameworks"), withIntermediateDirectories: true)
         let loader = root.appendingPathComponent("Loader.m")

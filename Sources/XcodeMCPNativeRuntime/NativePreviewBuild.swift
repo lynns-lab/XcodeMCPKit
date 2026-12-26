@@ -69,15 +69,18 @@ final class NativePreviewBuild {
             return try linkedInputs().files.contains { $0.resolvingSymlinksInPath().path == productPath }
         }
 
+        static let linkOutputOptions: Set<String> = ["-o", "-install_name", "-dependency_info", "-object_path_lto", "-map"]
+
         func linkedInputs(in rawCommand: [String]? = nil) throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)],
                                       libraries: [(framework: Bool, name: String, file: URL?)], arguments: [(value: String, forwarded: Bool)]) {
             let arguments = try linkArguments(in: rawCommand ?? linkCommandLine)
             let command = arguments.map(\.value)
-            var inputs = command.compactMap { url(for: $0) }
+            var inputs: [URL] = []
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
             var namedInputs: [(framework: Bool, name: String)] = []
-            for index in command.indices {
+            for index in command.indices.dropFirst() {
                 let argument = command[index]
+                if Self.linkOutputOptions.contains(command[index - 1]) { continue }
                 let next = command.indices.contains(index + 1) ? command[index + 1] : nil
                 if argument == "-filelist", let fileList = next.flatMap({ url(for: $0) }) {
                     let paths = try String(contentsOf: fileList, encoding: .utf8).split(whereSeparator: \.isNewline)
@@ -88,6 +91,8 @@ final class NativePreviewBuild {
                     if let name = argument.count == 2 ? next : String(argument.dropFirst(2)) {
                         namedInputs.append((false, name))
                     }
+                } else if !argument.hasPrefix("-"), let file = url(for: argument) {
+                    inputs.append(file)
                 }
             }
             let libraries = namedInputs.map { input in
@@ -257,7 +262,8 @@ final class NativePreviewBuild {
             descriptions: descriptions, startedAt: buildStartedAt, completedAt: buildCompletedAt)
     }
 
-    func snippetTarget(workspace: AnyObject, destination: AnyObject, platform: NativePreviewPlatform, source: URL) async throws -> Target {
+    func snippetSelection(workspace: AnyObject, destination: AnyObject, platform: NativePreviewPlatform,
+                          source: URL) async throws -> NativePreviewStaging.Selection {
         let image = installation.framework("PreviewsIDEAPI", in: "PlugIns")
         let build = try await buildScheme(workspace: workspace, destination: destination, image: image)
         let records = try await targetRecords(build.descriptions, image: image, runnable: build.runnable)
@@ -282,8 +288,10 @@ final class NativePreviewBuild {
                 priorBuild: build.operation, workspace: workspace, scheme: build.scheme, destination: destination, forSnippet: true)
             target.dependencies = graph.linkDependencies
             target.resourceURLs = graph.resources
+            let selection = try NativePreviewStaging.selectTarget(records.map(\.target), source: source, platform: platform)
+            return .init(source: target, host: selection.host)
         }
-        return target
+        return .init(source: target, host: target)
     }
 
     func build(workspace: AnyObject, destination selection: NativePreviewDestinations.Selection, source: URL) async throws -> Result {

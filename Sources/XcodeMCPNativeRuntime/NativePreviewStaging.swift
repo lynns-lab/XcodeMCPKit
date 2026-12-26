@@ -565,7 +565,7 @@ enum NativePreviewStaging {
         while index < arguments.count {
             let argument = arguments[index]
             let next = arguments.indices.contains(index + 1) ? arguments[index + 1] : nil
-            if ["-o", "-install_name", "-dependency_info", "-object_path_lto", "-map"].contains(argument.value), let next {
+            if NativePreviewBuild.Target.linkOutputOptions.contains(argument.value), let next {
                 let value = argument.value == "-o" ? image.path : argument.value == "-install_name" ? installName ?? next.value
                     : directory.appendingPathComponent(URL(filePath: next.value).lastPathComponent).path
                 result += encode(argument) + encode(next, replacing: value)

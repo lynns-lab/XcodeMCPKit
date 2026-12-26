@@ -147,7 +147,7 @@ final class NativePreviewTool {
         let source: URL
         let destination: NativePreviewDestinations.RunDestination
         let platform: NativePreviewPlatform
-        let target: NativePreviewBuild.Target
+        let selection: NativePreviewStaging.Selection
         do {
             let workspace = try await workspace(snippet.workspaceIdentifier)
             try await NativeWorkspaceRegistry.waitForSourcePackages(in: workspace)
@@ -162,7 +162,7 @@ final class NativePreviewTool {
                 throw NativePipelineRequired(reason: "To run a snippet in the headless host, select a Mac or a specific installed Simulator with XcodeSwitchRunDestination.")
             }
             platform = selected
-            target = try await builder.snippetTarget(workspace: workspace, destination: destination.value,
+            selection = try await builder.snippetSelection(workspace: workspace, destination: destination.value,
                 platform: platform, source: source)
         } catch NativeRuntimeError.unsupportedContract(let reason) {
             throw NativePipelineRequired(reason: reason)
@@ -171,7 +171,7 @@ final class NativePreviewTool {
         }
         return try await Self.withStagedDirectory(in: context.artifactsDirectory) { directory in
             let process = NativePreviewProcess(installation: self.installation, artifacts: directory)
-            let program = try await snippet.build(source: source, target: target, platform: platform, directory: directory, process: process)
+            let program = try await snippet.build(source: source, selection: selection, platform: platform, directory: directory, process: process)
             if !platform.isSimulator {
                 let output = try await process.run(program.executable.path, [], environment: program.environment, directory: directory,
                     retainingLargeLogsIn: context.artifactsDirectory)
