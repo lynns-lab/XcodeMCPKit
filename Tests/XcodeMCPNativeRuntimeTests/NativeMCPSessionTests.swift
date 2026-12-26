@@ -1258,7 +1258,7 @@ private final class NativeSessionBackendProbe: NativeToolBackend {
         onBeginShutdown?()
     }
 
-    func finishExecution(context: NativeToolContext, outcome: NativeToolOutcome) async throws {
+    func finishExecution(_ name: String, context: NativeToolContext, outcome: NativeToolOutcome) async throws {
         finishedContexts.append(context)
         finishedOutcomes.append(outcome)
         try await onFinish?(context)

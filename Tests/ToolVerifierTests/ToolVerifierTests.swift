@@ -62,6 +62,7 @@ struct ToolVerifierTests {
 
     @Test(arguments: [
         ("RunCodeSnippet", ["error": ["message": "Unknown Error", "summary": ""]]),
+        ("DeviceInteractionEndSession", ["userMessage": "Session doesn't exist anymore"]),
         ("LocalizationPlanner", ["stepsFailed": "Catalog sync failed"]),
         ("StringCatalogReadMetadata", ["metadata": [], "unresolvedKeys": ["verifier.title"]]),
         ("StringCatalogWriteStrings", ["counts": ["blocked": 1], "results": [["key": "verifier.title", "outcome": "blocked"]]]),
@@ -214,13 +215,15 @@ struct ToolVerifierTests {
         #expect(calls.last?.name == "XcodeCloseWorkspace")
     }
 
-    @Test func deviceOperationsUseAndCloseTheirOwnedSession() async throws {
+    @Test(arguments: [false, true])
+    func deviceOperationsUseAndCloseTheirOwnedSession(sessionLost: Bool) async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.outputRoot) }
         let runtime = XcodeMCPTestRuntime(tools: [
             tool("XcodeOpenWorkspace", properties: ["path"]),
             tool("XcodeCloseWorkspace", properties: ["workspaceIdentifier"]),
             tool("DeviceInteractionStartSession", properties: ["workspaceIdentifier", "sessionIdentifier", "deviceIdentifier"]),
+            tool("DeviceInteractionInstallAndRun", properties: ["workspaceIdentifier", "interactionSessionKey"]),
             tool("DeviceInteractionSynthesize", properties: ["interactionSessionKey"]),
             tool("DeviceInteractionEndSession", properties: ["interactionSessionKey"]),
         ])
@@ -232,15 +235,21 @@ struct ToolVerifierTests {
                 #expect(call.arguments["deviceIdentifier"] == "owned-device-id")
                 #expect(call.arguments["workspaceIdentifier"] == "owned-native-id")
                 return result(["interactionSessionKey": "owned-device-session"])
+            case "DeviceInteractionInstallAndRun":
+                #expect(call.arguments["interactionSessionKey"] == "owned-device-session")
+                return result(["userMessage": "Application installed and running"])
             case "DeviceInteractionSynthesize":
                 #expect(call.arguments["interactionSessionKey"] == "owned-device-session")
                 #expect(call.arguments["interactSessionKey"] == nil)
-                return result(["message": "ok"])
+                if sessionLost {
+                    return MCPToolResult(content: [.text("Session not found", raw: ["type": "text", "text": "Session not found"])], isError: true)
+                }
+                return result(["applicationState": "Running"])
             default: return result(["message": "ok"])
             }
         }
-        #expect(try await !verify(runtime: runtime, fixture: fixture,
-            deviceIdentifier: "owned-device-id"))
+        #expect(try await verify(runtime: runtime, fixture: fixture,
+            deviceIdentifier: "owned-device-id") == sessionLost)
         let calls = await runtime.recordedToolCalls()
         #expect(calls.filter { $0.name == "DeviceInteractionEndSession" }
             .compactMap { $0.arguments["interactionSessionKey"]?.stringValue }

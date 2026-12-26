@@ -212,12 +212,12 @@ package actor NativeMCPSession {
                              context: NativeToolContext) async throws -> JSONValue {
         do {
             let completion = try await consumeTool(params: params, name: name, arguments: arguments, context: context)
-            do { try await backend.finishExecution(context: context, outcome: completion.outcome) }
+            do { try await backend.finishExecution(name, context: context, outcome: completion.outcome) }
             catch { await NativeErrorPresentation.report(error as NSError) }
             return completion.result
         } catch {
             let original = error
-            do { try await backend.finishExecution(context: context, outcome: .failed) }
+            do { try await backend.finishExecution(name, context: context, outcome: .failed) }
             catch {
                 throw NativeRuntimeError.invocation("\(original); workspace cleanup failed: \(error)")
             }

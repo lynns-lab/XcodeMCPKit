@@ -1266,6 +1266,8 @@ private func verificationStatus(
             return try? JSONDecoder().decode(MCPJSONValue.self, from: Data(text.utf8)).objectValue
         }.first
     switch toolName {
+    case "DeviceInteractionEndSession" where object?["userMessage"] == "Session doesn't exist anymore":
+        return .toolError
     case "RunCodeSnippet" where object?["error"]?.objectValue != nil:
         return .toolError
     case "LocalizationPlanner" where object?["stepsFailed"]?.stringValue?.isEmpty == false:
@@ -1311,8 +1313,6 @@ private func isExternalPrerequisiteResult(toolName: String, detail: String) -> B
     ]
     if deviceTools.contains(toolName) {
         return detail.contains("not supported for Device Interaction")
-            || detail.contains("Session key is invalid")
-            || detail.contains("Session not found")
     }
 
     return false

@@ -14,7 +14,7 @@ struct NativeExecutionOperationsTests {
             await Task.yield()
             ready = true
         })
-        try await scope.finish(continuingLaunchPID: 42)
+        try await scope.finish(continuingLaunch: .project(42))
         #expect(ready)
         scope.cancel()
         #expect(!operation.isCancelled)
@@ -80,7 +80,8 @@ struct NativeExecutionOperationsTests {
         #expect(operation.isFinished)
     }
 
-    @Test @MainActor func onlyTheCompletedLaunchMayOutliveTheRequest() async throws {
+    @Test(arguments: ["RunProject", "DeviceInteractionInstallAndRun"])
+    @MainActor func onlyTheCompletedLaunchMayOutliveTheRequest(tool: String) async throws {
         let scope = NativeExecutionOperations.Scope()
         let launchGate = DispatchSemaphore(value: 0)
         let workGate = DispatchSemaphore(value: 0)
@@ -97,12 +98,20 @@ struct NativeExecutionOperationsTests {
         _ = await iterator.next(isolation: MainActor.shared)
         _ = await iterator.next(isolation: MainActor.shared)
 
-        let drain = Task { try await scope.finish(continuingLaunchPID: 42) }
+        let outcome: NativeToolOutcome = tool == "RunProject"
+            ? .succeeded(.object(["buildErrors": .array([]), "processIdentifier": .number(.int(42))]))
+            : .succeeded(.object(["userMessage": .string("Application installed and running")]))
+        let handoff = try #require(NativeApplicationLaunch.Continuation(tool: tool, outcome: outcome))
+        let drain = Task { try await scope.finish(continuingLaunch: handoff) }
         workGate.signal()
         try await drain.value
 
         #expect(work.isFinished)
         #expect(!launch.isFinished)
+    }
+
+    @Test func failedDeviceInstallDoesNotTransferLaunchOwnership() {
+        #expect(NativeApplicationLaunch.Continuation(tool: "DeviceInteractionInstallAndRun", outcome: .failed) == nil)
     }
 
     @Test @MainActor func aDifferentLaunchStillFinishesBeforeTheRequest() async throws {
@@ -122,7 +131,7 @@ struct NativeExecutionOperationsTests {
         var iterator = started.stream.makeAsyncIterator()
         _ = await iterator.next(isolation: MainActor.shared)
         let drain = Task {
-            try await scope.finish(continuingLaunchPID: 42)
+            try await scope.finish(continuingLaunch: .project(42))
             returned.withLock { $0 = true }
             #expect(operation.isFinished)
         }
@@ -151,7 +160,7 @@ struct NativeExecutionOperationsTests {
         _ = await iterator.next(isolation: MainActor.shared)
         scope.cancel()
         let drain = Task {
-            try await scope.finish(continuingLaunchPID: 42)
+            try await scope.finish(continuingLaunch: .project(42))
             returned.withLock { $0 = true }
             #expect(operation.isFinished)
         }
@@ -166,14 +175,14 @@ struct NativeExecutionOperationsTests {
         let scope = NativeExecutionOperations.Scope()
         scope.register(BlockOperation {}, launch: { NativeApplicationLaunch(processIdentifier: 42) })
         scope.recordFailure(NativeRuntimeError.invocation("tracker failed"))
-        await #expect(throws: (any Error).self) { try await scope.finish(continuingLaunchPID: 42) }
+        await #expect(throws: (any Error).self) { try await scope.finish(continuingLaunch: .project(42)) }
     }
 
     @Test @MainActor func cancellationAfterHandoffDoesNotStopTheWorkspaceLaunch() async throws {
         let scope = NativeExecutionOperations.Scope()
         let launch = BlockOperation {}
         scope.register(launch, launch: { NativeApplicationLaunch(processIdentifier: 42) })
-        try await scope.finish(continuingLaunchPID: 42)
+        try await scope.finish(continuingLaunch: .project(42))
 
         scope.cancel()
 

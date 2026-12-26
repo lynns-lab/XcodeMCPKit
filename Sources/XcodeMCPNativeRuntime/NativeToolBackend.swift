@@ -36,7 +36,7 @@ package protocol NativeToolBackend: AnyObject, Sendable {
     func listTools() async throws -> [NativeTool]
     func execute(_ name: String, arguments: [String: JSONValue], context: NativeToolContext) async throws -> AsyncStream<Data>
     func executionResource(for name: String, arguments: [String: JSONValue]) async throws -> NativeExecutionResource
-    func finishExecution(context: NativeToolContext, outcome: NativeToolOutcome) async throws
+    func finishExecution(_ name: String, context: NativeToolContext, outcome: NativeToolOutcome) async throws
     /// `_meta` fields for the result of `name`, which completed with `output`.
     func resultMetadata(for name: String, output: JSONValue?, context: NativeToolContext) async -> [String: JSONValue]
     /// A failure that leaves this process unable to serve further requests.
@@ -53,7 +53,7 @@ extension NativeToolBackend {
     package func executionResource(for name: String, arguments: [String: JSONValue]) async throws -> NativeExecutionResource {
         NativeExecutionResource()
     }
-    package func finishExecution(context: NativeToolContext, outcome: NativeToolOutcome) async throws {}
+    package func finishExecution(_ name: String, context: NativeToolContext, outcome: NativeToolOutcome) async throws {}
     package func resultMetadata(for name: String, output: JSONValue?,
                                 context: NativeToolContext) async -> [String: JSONValue] { [:] }
 }
@@ -73,7 +73,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
     private let previewTool: NativePreviewTool
     private let selections = NativeWorkspaceSelections()
     /// The headless workspace of each running request, by its artifacts directory.
-    private var requestWorkspaces: [URL: (identifier: String, tool: String, reportsSelection: Bool, finished: Bool)] = [:]
+    private var requestWorkspaces: [URL: (identifier: String, reportsSelection: Bool, finished: Bool)] = [:]
     private var actions: [String: NativeActionClass] = unsafe [:]
     private var tools: [String: NativeTool] = [:]
     private var previewBuildInvalidations: [URL: String?] = [:]
@@ -164,7 +164,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
             let input = try JSONSerialization.data(withJSONObject: arguments.mapValues(\.foundationObject))
             return try crashTools.execute(kind, input: input, context: context)
         }
-        if ["BuildProject", "RunProject", "RunAllTests", "RunSomeTests"].contains(name), executionOperations == nil {
+        if ["BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "DeviceInteractionInstallAndRun"].contains(name), executionOperations == nil {
             executionOperations = try NativeExecutionOperations()
         }
         if ["RunAllTests", "RunSomeTests"].contains(name) {
@@ -209,7 +209,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
             try await workspaces.prepareDebugger(for: identifier)
         }
         if tool.acceptsWorkspaceIdentifier, case .string(let identifier) = arguments["workspaceIdentifier"] {
-            requestWorkspaces[context.artifactsDirectory] = (identifier, name, false, false)
+            requestWorkspaces[context.artifactsDirectory] = (identifier, false, false)
             // The request holds the workspace's execution permit, so no other session's operation
             // runs between applying this session's selection and the action.
             let reportsSelection = try await selections.prepare(
@@ -336,11 +336,11 @@ package final class NativeXcodeBackend: NativeToolBackend {
         previewTool.cancelPendingOperations()
     }
 
-    package func finishExecution(context: NativeToolContext, outcome: NativeToolOutcome) async throws {
+    package func finishExecution(_ name: String, context: NativeToolContext, outcome: NativeToolOutcome) async throws {
         defer {
             workspaces.endExecution(request: context.artifactsDirectory)
             if let request = requestWorkspaces.removeValue(forKey: context.artifactsDirectory), !request.finished {
-                selections.abandon(request.tool, changesWorkspace: tools[request.tool]?.requiresPreviewBuildInvalidation ?? true,
+                selections.abandon(name, changesWorkspace: tools[name]?.requiresPreviewBuildInvalidation ?? true,
                                    in: request.identifier)
             }
         }
@@ -350,9 +350,8 @@ package final class NativeXcodeBackend: NativeToolBackend {
         await crashTools.finishExecution(request: context.artifactsDirectory)
         await bridge.finishExecution(request: context.artifactsDirectory)
         var failures: [String] = []
-        let launchedPID = requestWorkspaces[context.artifactsDirectory]?.tool == "RunProject"
-            ? NativeApplicationLaunch.processIdentifier(in: outcome) : nil
-        do { try await context.executionScope.finish(continuingLaunchPID: launchedPID) }
+        let launch = NativeApplicationLaunch.Continuation(tool: name, outcome: outcome)
+        do { try await context.executionScope.finish(continuingLaunch: launch) }
         catch { failures.append(String(describing: error)) }
         do { try executionOperations?.checkFailure() }
         catch { failures.append(String(describing: error)) }
