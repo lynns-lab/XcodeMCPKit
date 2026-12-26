@@ -144,24 +144,28 @@ final class NativePreviewTool {
     }
 
     private func run(_ snippet: NativeCodeSnippet, context: NativeToolContext) async throws -> JSONValue {
-        let workspace = try await workspace(snippet.workspaceIdentifier)
-        try await NativeWorkspaceRegistry.waitForSourcePackages(in: workspace)
-        try await projectInputs.synchronizeProjectContainers(in: workspace)
-        try await NativeWorkspaceRegistry.waitForSourcePackages(in: workspace)
-        let source = try await definitions.sourceURL(snippet.sourceFilePath, workspace: workspace)
-        let destination = try destinations.activeRunDestination(workspace: workspace)
-        guard let platform = destination.platform,
-              NativePreviewPlatform.supportsDestination(platformIdentifier: destination.platformIdentifier, identifier: destination.identifier) else {
-            throw NativePipelineRequired(reason: "To run a snippet in the headless host, select a Mac or a specific installed Simulator with XcodeSwitchRunDestination.")
-        }
+        let source: URL
+        let destination: NativePreviewDestinations.RunDestination
+        let platform: NativePreviewPlatform
         let target: NativePreviewBuild.Target
         do {
+            let workspace = try await workspace(snippet.workspaceIdentifier)
+            try await NativeWorkspaceRegistry.waitForSourcePackages(in: workspace)
+            try await projectInputs.synchronizeProjectContainers(in: workspace)
+            try await NativeWorkspaceRegistry.waitForSourcePackages(in: workspace)
+            source = try await definitions.sourceURL(snippet.sourceFilePath, workspace: workspace)
+            destination = try destinations.activeRunDestination(workspace: workspace)
+            guard let selected = destination.platform,
+                  NativePreviewPlatform.supportsDestination(platformIdentifier: destination.platformIdentifier, identifier: destination.identifier) else {
+                throw NativePipelineRequired(reason: "To run a snippet in the headless host, select a Mac or a specific installed Simulator with XcodeSwitchRunDestination.")
+            }
+            platform = selected
             target = try await builder.snippetTarget(workspace: workspace, destination: destination.value,
                 platform: platform, source: source)
         } catch NativeRuntimeError.unsupportedContract(let reason) {
             throw NativePipelineRequired(reason: reason)
         } catch is ABIResolutionError {
-            throw NativePipelineRequired(reason: "This Xcode installation could not provide the file's Swift build settings.")
+            throw NativePipelineRequired(reason: "This Xcode installation could not resolve the source, destination or build settings for the snippet.")
         }
         return try await Self.withStagedDirectory(in: context.artifactsDirectory) { directory in
             let process = NativePreviewProcess(installation: self.installation, artifacts: directory)

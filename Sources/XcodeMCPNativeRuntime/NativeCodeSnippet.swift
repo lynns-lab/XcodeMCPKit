@@ -120,7 +120,6 @@ struct NativeCodeSnippet: Decodable {
         let ast = directory.appendingPathComponent("Imports.json")
         command[action] = "-dump-ast"
         command[output + 1] = ast.path
-        if let index = command.lastIndex(of: "-vfsoverlay") { command.removeSubrange(index...index + 1) }
         command += ["-dump-ast-format", "json"]
         try await invokeCompiler(command, workingDirectory: workingDirectory, directory: directory, process: process)
         guard let tree = try JSONSerialization.jsonObject(with: Data(contentsOf: ast)) as? [String: Any],
@@ -132,15 +131,15 @@ struct NativeCodeSnippet: Decodable {
     }
 
     @MainActor
-    private func sourceText(original: String, entry: String, compiler: [String], workingDirectory: URL?,
-                            directory: URL, process: NativePreviewProcess) async throws -> String {
+    private func sourceText(original: String, entry: String, compiler: String, directory: URL,
+                            process: NativePreviewProcess, activeImports: @MainActor () async throws -> Set<Int>) async throws -> String {
         var imports = ""
         var body = codeSnippet
         if codeSnippet.contains("import") {
             var statements = Data((original + "\n\n").utf8)
             let offset = statements.count
             statements.append(contentsOf: codeSnippet.utf8)
-            let source = try await sourceItems(statements, compiler: compiler[0], directory: directory, process: process)
+            let source = try await sourceItems(statements, compiler: compiler, directory: directory, process: process)
             let items = source.filter { $0.start >= offset }
             if items.contains(where: { $0.kind == "import" }) {
                 // Keep directives and newlines in both copies, including a conditional
@@ -159,7 +158,7 @@ struct NativeCodeSnippet: Decodable {
                     item.start < offset && item.access != nil && item.module.map(modules.contains) == true
                 }
                 if !existing.isEmpty, original.contains("#if") {
-                    let active = try await activeImportOffsets(compiler, workingDirectory: workingDirectory, directory: directory, process: process)
+                    let active = try await activeImports()
                     existing = existing.filter { $0.keyword.map(active.contains) == true }
                 }
                 for item in items.reversed() where item.access == nil {
@@ -244,8 +243,7 @@ struct NativeCodeSnippet: Decodable {
         guard let primary = command.lastIndex(of: "-primary-file"), command.indices.contains(primary + 1),
               let file = target.url(for: paths.physical(command[primary + 1])),
               file.resolvingSymlinksInPath() == source.resolvingSymlinksInPath(),
-              let output = command.lastIndex(of: "-o"), command.indices.contains(output + 1),
-              let overlay = command.lastIndex(of: "-vfsoverlay"), command.indices.contains(overlay + 1) else {
+              let output = command.lastIndex(of: "-o"), command.indices.contains(output + 1) else {
             throw NativePipelineRequired(reason: "Xcode did not provide a per-file Swift compilation command for \(source.lastPathComponent).")
         }
 
@@ -253,7 +251,9 @@ struct NativeCodeSnippet: Decodable {
         let mapping = directory.appendingPathComponent("Snippet.json")
         let workingDirectory = target.linkerWorkingDirectory.map { URL(filePath: $0, directoryHint: .isDirectory) }
         let primaryPath = command[primary + 1]
-        command[overlay + 1] = mapping.path
+        // Override only the selected source. Xcode's overlays may also map the SDK
+        // and other inputs, even when the command has just one overlay.
+        command += ["-vfsoverlay", mapping.path]
         // Script globals use a different access convention when compiled as a library.
         // Every Swift caller must see it, including indirect callers in other source files.
         let swiftFiles = target.sourceFiles.filter { $0.pathExtension == "swift" }
@@ -269,17 +269,22 @@ struct NativeCodeSnippet: Decodable {
         if let index = command.lastIndex(of: "-serialize-diagnostics-path"), command.indices.contains(index + 1) {
             command[index + 1] = directory.appendingPathComponent("Snippet.dia").path
         }
-        let original = try String(contentsOf: source, encoding: .utf8)
-        let text = try await sourceText(original: original, entry: entry, compiler: command, workingDirectory: workingDirectory,
-            directory: directory, process: process)
-        try text.write(to: replacement, atomically: true, encoding: .utf8)
         var roots = [["type": "file", "name": primaryPath, "external-contents": replacement.path]]
+        func writeMapping() throws {
+            try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": roots]).write(to: mapping)
+        }
+        try writeMapping()
+        let original = try String(contentsOf: source, encoding: .utf8)
+        let text = try await sourceText(original: original, entry: entry, compiler: command[0], directory: directory, process: process) {
+            try original.write(to: replacement, atomically: true, encoding: .utf8)
+            return try await activeImportOffsets(command, workingDirectory: workingDirectory, directory: directory, process: process)
+        }
+        try text.write(to: replacement, atomically: true, encoding: .utf8)
         if script != nil { command.remove(at: primary) }
         if !command.contains("-parse-as-library") { command.append("-parse-as-library") }
         let main = script.flatMap { _ in command.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" } }
         var scriptInput = main == primaryPath ? replacement : script
         while true {
-            try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": roots]).write(to: mapping)
             do {
                 try await invokeCompiler(command, workingDirectory: workingDirectory, directory: directory, process: process)
                 return retained + [object]
@@ -292,6 +297,7 @@ struct NativeCodeSnippet: Decodable {
                 scriptInput = copy
                 roots.removeAll { $0["name"] == main }
                 roots.append(["type": "file", "name": main, "external-contents": copy.path])
+                try writeMapping()
             }
         }
     }

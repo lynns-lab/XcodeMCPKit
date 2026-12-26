@@ -23,7 +23,7 @@ struct NativePreviewToolTests {
         struct Darwin {}
         struct CoreFoundation {}
         @main struct App {
-            static let addition = 2
+            static let addition: Increment = 2
             static func main() { print("app entry point") }
         }
         """)
@@ -33,9 +33,12 @@ struct NativePreviewToolTests {
         let object = root.appendingPathComponent("App.o")
         let diagnostics = root.appendingPathComponent("App.dia")
         let overlay = root.appendingPathComponent("App.json")
+        let remap = ["type": "directory-remap", "name": "/^source", "external-contents": root.path]
+        let overlayData = try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [remap]])
+        try overlayData.write(to: overlay)
         let product = root.appendingPathComponent("App")
         var objects = script ? [object, root.appendingPathComponent("main.o")] : [object]
-        let products = objects + [diagnostics, overlay, product]
+        let products = objects + [diagnostics, product]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -44,7 +47,7 @@ struct NativePreviewToolTests {
         let developer = try await previewBinaryOutput("/usr/bin/xcode-select", ["-p"]).trimmingCharacters(in: .whitespacesAndNewlines)
         let installation = try NativeXcodeInstallation(developerDirectory: URL(filePath: developer))
         let clang = ["--sdk", "macosx", "clang", "-target", NativePreviewPlatform.macOS.triple]
-        let primary = script ? "/^source/App.swift" : source.path
+        let primary = "/^source/App.swift"
         var inputs: [String]
         var link = ["clang", object.path, "-o", product.path]
         var dependencies: [NativePreviewBuild.Target] = []
@@ -69,11 +72,7 @@ struct NativePreviewToolTests {
                 NativePreviewPlatform.macOS.triple, "-sdk", sdk, main.path, "-primary-file", helper.path, "-o", caller.path])
             objects.append(caller)
             expression = "indirect()"
-            let mapping = root.appendingPathComponent("prefix-map.json")
-            let remap = ["type": "directory-remap", "name": "/^source", "external-contents": root.path]
-            try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [remap]]).write(to: mapping)
-            inputs = ["-swift-version", "6", "/^source/main.swift", "/^source/Helper.swift", "-cache-replay-prefix-map", "/^source",
-                root.path, "-vfsoverlay", mapping.path]
+            inputs = ["-swift-version", "6", "/^source/main.swift", "/^source/Helper.swift"]
             let base = root.appendingPathComponent("Base.c")
             try "extern int preview_fixture_value(void); int base(void) { return preview_fixture_value(); }"
                 .write(to: base, atomically: true, encoding: .utf8)
@@ -112,7 +111,8 @@ struct NativePreviewToolTests {
             """.write(to: code, atomically: true, encoding: .utf8)
             try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", code.path, "-o", member.path])
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", member.path, "-o", archive.path])
-            inputs = ["-swift-version", "6", "-parse-as-library", "-sanitize=address"]
+            try "typealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
+            inputs = ["-swift-version", "6", "-parse-as-library", "-sanitize=address", "/^source/Helper.swift"]
             let flags = root.appendingPathComponent("Link Flags.rsp")
             try """
             -force_load "\(archive.path)" "\(library.path)" -rpath "\(vendor.path)"
@@ -123,8 +123,9 @@ struct NativePreviewToolTests {
         }
         let target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
-            linkerWorkingDirectory: root.path, objectFiles: objects, sourceFiles: script ? [source, main, helper] : [source],
+            linkerWorkingDirectory: root.path, objectFiles: objects, sourceFiles: script ? [source, main, helper] : [source, helper],
             debugDylibEnabled: false, isRunnable: true, compileCommandLine: [compiler, "-frontend", "-c"] + inputs + [
+                "-cache-replay-prefix-map", "/^source", root.path,
                 "-primary-file", primary, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
                 "-serialize-diagnostics-path", diagnostics.path, "-o", object.path, "-vfsoverlay", overlay.path],
@@ -145,6 +146,7 @@ struct NativePreviewToolTests {
         }
         #expect(output == "\(primary) 42 URL import NotAModule\n")
         #expect(try String(contentsOf: source, encoding: .utf8) == original)
+        #expect(try Data(contentsOf: overlay) == overlayData)
         for file in products {
             #expect(try String(contentsOf: file, encoding: .utf8) == "original")
         }
