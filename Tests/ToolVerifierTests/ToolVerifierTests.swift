@@ -60,6 +60,99 @@ struct ToolVerifierTests {
         #expect(try await verify(runtime: runtime, fixture: fixture))
     }
 
+    @Test(arguments: [
+        ("RunCodeSnippet", ["error": ["message": "Unknown Error", "summary": ""]]),
+        ("LocalizationPlanner", ["stepsFailed": "Catalog sync failed"]),
+        ("StringCatalogReadMetadata", ["metadata": [], "unresolvedKeys": ["verifier.title"]]),
+        ("StringCatalogWriteStrings", ["counts": ["blocked": 1], "results": [["key": "verifier.title", "outcome": "blocked"]]]),
+        ("StringCatalogWriteStrings", ["counts": ["blocked": 0], "results": [[
+            "key": "verifier.title", "outcome": "updated", "notApplied": [["field": "comment", "reason": "Source comment"]],
+        ]]]),
+    ] as [(String, MCPJSONValue)])
+    func structuredFailureFailsVerificationEvenWhenTheCallSucceeded(name: String, response: MCPJSONValue) async throws {
+        let runtime = XcodeMCPTestRuntime(tools: [tool(name, properties: [])])
+        await runtime.setToolHandler { _ in MCPToolResult(content: [], structuredContent: response) }
+        let client = try await runtime.makeClient()
+        let record = await callVerifierTool(name, arguments: [:], client: client)
+        await client.close()
+        #expect(record.status == .toolError)
+    }
+
+    @Test(arguments: [false, true])
+    func localizationPlansMatchTheAdvertisedCatalog(current: Bool) async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.outputRoot) }
+        let plannerKey = current ? "targetLocaleIdentifiers" : "targetLocaleIdentifier"
+        let readKey = current ? "locale" : "targetLocaleIdentifier"
+        var tools = [
+            tool("XcodeOpenWorkspace", properties: ["path"]),
+            tool("XcodeCloseWorkspace", properties: ["workspaceIdentifier"]),
+            tool("LocalizationPlanner", properties: ["workspaceIdentifier", plannerKey]),
+            tool("StringCatalogRead", properties: ["workspaceIdentifier", "filePath", readKey, "keyLimit"]),
+            tool(current ? "StringCatalogTranslationContext" : "StringCatalogContext",
+                properties: ["workspaceIdentifier", "filePath", "stringKey", "targetLocaleIdentifier"]),
+            tool(current ? "StringCatalogWriteTranslation" : "StringCatalogEdit",
+                properties: ["workspaceIdentifier", "filePath", "stringKey", "targetLocaleIdentifier", "translation"]),
+        ]
+        if current {
+            tools += [
+                tool("LocalizationStatus", properties: ["workspaceIdentifier", "locale", "queryKind"]),
+                tool("StringCatalogReadMetadata", properties: ["workspaceIdentifier", "filePath", "locale", "stringKeys"]),
+                tool("StringCatalogWriteStrings", properties: ["workspaceIdentifier", "filePath", "strings"]),
+            ]
+        }
+        let runtime = XcodeMCPTestRuntime(tools: tools)
+        await runtime.setToolHandler { call in
+            if call.name == "XcodeOpenWorkspace" { return result(["workspaceIdentifier": "owned-native-id"]) }
+            #expect(call.arguments["workspaceIdentifier"] == "owned-native-id")
+            if call.name == "LocalizationPlanner" {
+                let expected: MCPJSONValue = current ? ["ja"] : "ja"
+                #expect(call.arguments[plannerKey] == expected)
+            }
+            if call.name == "StringCatalogRead" { #expect(call.arguments[readKey] == "ja") }
+            if call.name == "StringCatalogReadMetadata" { return result(["metadata": [["stringKey": "verifier.title"]]]) }
+            if call.name == "StringCatalogWriteStrings" {
+                return result(["counts": ["blocked": 0], "results": [["key": "verifier.title", "outcome": "updated"]]])
+            }
+            return result(["success": true])
+        }
+        #expect(try await !verify(runtime: runtime, fixture: fixture))
+        let calls = await runtime.recordedToolCalls()
+        #expect(Set(calls.map(\.name)) == Set(tools.map(\.name)))
+    }
+
+    @Test(arguments: ["unavailable", "notRun", "bundle", "executed", "notRunAfterSuccess"])
+    func coverageRequiresAFixtureTestRun(scenario: String) async throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.outputRoot) }
+        var tools = [
+            tool("XcodeOpenWorkspace", properties: ["path"]),
+            tool("XcodeCloseWorkspace", properties: ["workspaceIdentifier"]),
+            tool("GetCodeCoverage", properties: ["workspaceIdentifier"]),
+        ]
+        if scenario != "unavailable" { tools.append(tool("RunAllTests", properties: ["workspaceIdentifier"])) }
+        if scenario == "notRunAfterSuccess" {
+            tools.append(tool("RunSomeTests", properties: ["workspaceIdentifier", "tests"]))
+        }
+        let runtime = XcodeMCPTestRuntime(tools: tools)
+        await runtime.setToolHandler { call in
+            if call.name == "XcodeOpenWorkspace" { return result(["workspaceIdentifier": "owned-native-id"]) }
+            if call.name == "RunSomeTests" { return result(["counts": ["passed": 1]]) }
+            if call.name == "RunAllTests" {
+                if scenario == "bundle" { return result(["xcresultBundlePath": "/Fixture.xcresult"]) }
+                if scenario == "executed" { return result(["counts": ["passed": 1]]) }
+                return result(["counts": ["notRun": 1, "passed": 0], "xcresultBundlePath": ""])
+            }
+            return result(["message": "ok"])
+        }
+        #expect(try await !verify(runtime: runtime, fixture: fixture))
+        let calls = await runtime.recordedToolCalls()
+        if scenario == "notRunAfterSuccess" {
+            #expect(calls.map(\.name) == ["XcodeOpenWorkspace", "RunSomeTests", "RunAllTests", "XcodeCloseWorkspace"])
+        }
+        #expect(calls.contains { $0.name == "GetCodeCoverage" } == ["bundle", "executed"].contains(scenario))
+    }
+
     @Test func navigatorOperationsUseNativeCreatedDirectoryPath() async throws {
         let fixture = try makeFixture()
         defer { try? FileManager.default.removeItem(at: fixture.outputRoot) }
@@ -169,7 +262,9 @@ struct ToolVerifierTests {
             tool("AddEntitlement", properties: ["workspaceIdentifier", "targetName", "entitlementKey", "entitlementValueType", "entitlementValue"]),
             tool("AddInfoPlist", properties: ["workspaceIdentifier", "targetName", "infoPlistKey", "infoPlistValueType", "infoPlistValue"]),
             tool("UpdateTargetBuildSetting", properties: ["workspaceIdentifier", "targetName", "buildSettingName", "buildSettingValue", "appendValue"]),
+            tool("XcodeRM", properties: ["workspaceIdentifier", "path", "recursive", "deleteFiles"]),
             tool("BuildProject", properties: ["workspaceIdentifier", "buildForTesting"]),
+            tool("XcodeRefreshCodeIssuesInFile", properties: ["workspaceIdentifier", "filePath"]),
             tool("XcodeNewProject", properties: ["templateIdentifier", "productName", "destinationPath", "organizationIdentifier", "options"]),
             tool("XcodeNewTarget", properties: ["workspaceIdentifier", "templateIdentifier", "productName", "organizationIdentifier", "options"]),
         ]
@@ -185,6 +280,8 @@ struct ToolVerifierTests {
                 #expect(call.arguments["testPlanName"] == "Native Reported Plan")
             case "XcodeListTemplates":
                 #expect(call.arguments["templateIdentifier"] == "com.apple.dt.unit.iosFramework")
+            case "XcodeRM":
+                #expect(call.arguments["path"] == "ProxyToolVerifierFixture/RemovalProbe.txt")
             case "AddEntitlement":
                 #expect(call.arguments["workspaceIdentifier"] == "owned-native-id")
                 let workspace = try #require(await ownership.path)
@@ -211,6 +308,7 @@ struct ToolVerifierTests {
         let calls = await runtime.recordedToolCalls()
         #expect(Set(calls.map(\.name)) == Set(tools.map(\.name)))
         let buildIndex = try #require(calls.firstIndex { $0.name == "BuildProject" })
+        #expect(try #require(calls.firstIndex { $0.name == "XcodeRefreshCodeIssuesInFile" }) > buildIndex)
         #expect(try #require(calls.firstIndex { $0.name == "XcodeNewTarget" }) > buildIndex)
     }
 

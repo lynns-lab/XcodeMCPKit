@@ -629,7 +629,9 @@ private struct VerificationState {
     var testTargetName = "ProxyToolVerifierFixtureTests"
     var testIdentifier = "ProxyToolVerifierFixtureTests/testMessage()"
     var testPlanName: String?
+    var hasTestResult = false
     var createdScratchPath: String?
+    var scratchFile: String?
     var interactionSessionIdentifier = "XcodeMCPKit Tool Verifier \(UUID().uuidString)"
     var interactionSessionKey: String?
     var interactionSessionOpenedByVerifier = false
@@ -691,24 +693,28 @@ private struct VerificationState {
     }
 
     func scratchPath(_ filename: String) -> String {
-        (createdScratchPath ?? navPath("VerifierScratch")) + "/" + filename
+        (createdScratchPath ?? navigatorRoot) + "/" + filename
+    }
+
+    var currentProbe: String {
+        scratchFile ?? navPath("RemovalProbe.txt")
     }
 
     func executionDecision(for toolName: String) throws -> ToolExecutionDecision {
-        let arguments: [String: MCPJSONValue]
-        do {
-            guard let plannedArguments = try plannedArguments(for: toolName) else {
-                return .skip("cataloged without a fixture-safe execution plan")
-            }
-            arguments = plannedArguments
-        } catch let unavailable as ToolPlanUnavailable {
-            return .skip(unavailable.reason)
-        }
         guard let tool = toolsByName[toolName] else {
             return .skip("missing tool descriptor")
         }
         guard let schema = ToolInputSchema(tool.inputSchema) else {
             return .skip("tool descriptor has no object input schema")
+        }
+        let arguments: [String: MCPJSONValue]
+        do {
+            guard let plannedArguments = try plannedArguments(for: toolName, schema: schema) else {
+                return .skip("cataloged without a fixture-safe execution plan")
+            }
+            arguments = plannedArguments
+        } catch let unavailable as ToolPlanUnavailable {
+            return .skip(unavailable.reason)
         }
         let missingRequiredArguments = schema.required
             .subtracting(Set(arguments.keys))
@@ -729,7 +735,7 @@ private struct VerificationState {
         return .call(arguments)
     }
 
-    private func plannedArguments(for toolName: String) throws -> [String: MCPJSONValue]? {
+    private func plannedArguments(for toolName: String, schema: ToolInputSchema) throws -> [String: MCPJSONValue]? {
         switch toolName {
         case "AddEntitlement":
             return try withWorkspaceScope(toolName, ["targetName": .string("ProxyToolVerifierFixture"),
@@ -820,6 +826,9 @@ private struct VerificationState {
             ])
         case "GetTestList":
             return try withWorkspaceScope(toolName)
+        case "GetCodeCoverage":
+            guard hasTestResult else { throw ToolPlanUnavailable(reason: "no fixture test run produced a result") }
+            return try withWorkspaceScope(toolName)
         case "SyncOrganizerCrashReports":
             return try withWorkspaceScope(toolName, [
                 "collection": .string("issues"),
@@ -839,9 +848,14 @@ private struct VerificationState {
                 "timeout": .integer(20),
             ])
         case "LocalizationPlanner":
+            if schema.properties.contains("targetLocaleIdentifiers") {
+                return try withWorkspaceScope(toolName, ["targetLocaleIdentifiers": ["ja"]])
+            }
             return try withWorkspaceScope(toolName, [
                 "targetLocaleIdentifier": .string("ja"),
             ])
+        case "LocalizationStatus":
+            return try withWorkspaceScope(toolName, ["queryKind": "translation", "locale": "ja"])
         case "RenderPreview":
             return try withWorkspaceScope(toolName, [
                 "sourceFilePath": .string(navPath("ContentView.swift")),
@@ -869,13 +883,13 @@ private struct VerificationState {
             ])
         case "StopProject":
             return try withWorkspaceScope(toolName)
-        case "StringCatalogContext":
+        case "StringCatalogContext", "StringCatalogTranslationContext":
             return try withWorkspaceScope(toolName, [
                 "filePath": .string(navPath("Localizable.xcstrings")),
                 "stringKey": .string("verifier.title"),
                 "targetLocaleIdentifier": .string("ja"),
             ])
-        case "StringCatalogEdit":
+        case "StringCatalogEdit", "StringCatalogWriteTranslation":
             return try withWorkspaceScope(toolName, [
                 "filePath": .string(navPath("Localizable.xcstrings")),
                 "stringKey": .string("verifier.title"),
@@ -883,10 +897,21 @@ private struct VerificationState {
                 "translation": .string("Verifier Title JA Updated"),
             ])
         case "StringCatalogRead":
+            let locale = schema.properties.contains("locale") ? "locale" : "targetLocaleIdentifier"
             return try withWorkspaceScope(toolName, [
                 "filePath": .string(navPath("Localizable.xcstrings")),
-                "targetLocaleIdentifier": .string("ja"),
+                locale: .string("ja"),
                 "keyLimit": .integer(20),
+            ])
+        case "StringCatalogReadMetadata":
+            return try withWorkspaceScope(toolName, [
+                "filePath": .string(navPath("Localizable.xcstrings")),
+                "stringKeys": ["verifier.title"], "locale": "ja",
+            ])
+        case "StringCatalogWriteStrings":
+            return try withWorkspaceScope(toolName, [
+                "filePath": .string(navPath("Localizable.xcstrings")),
+                "strings": [["key": "verifier.title", "comment": "Title shown by the verifier app."]],
             ])
         case "UpdateFileCompilerFlags":
             return try withWorkspaceScope(toolName, [
@@ -913,7 +938,7 @@ private struct VerificationState {
             return try withWorkspaceScope(toolName)
         case "XcodeListTemplates":
             return ["templateIdentifier": .string("com.apple.dt.unit.iosFramework")]
-        case "XcodeListWorkspaces":
+        case "XcodeListWorkspaces", "XcodeMCPKitListHosts":
             return [:]
         case "XcodeLS":
             return try withWorkspaceScope(toolName, [
@@ -926,7 +951,7 @@ private struct VerificationState {
             ])
         case "XcodeMV":
             return try withWorkspaceScope(toolName, [
-                "sourcePath": .string(scratchPath("probe.txt")),
+                "sourcePath": .string(currentProbe),
                 "destinationPath": .string(scratchPath("probe-moved.txt")),
                 "operation": .object(["rawValue": .string("move")]),
                 "overwriteExisting": .bool(true),
@@ -942,7 +967,7 @@ private struct VerificationState {
             ])
         case "XcodeRM":
             return try withWorkspaceScope(toolName, [
-                "path": .string(scratchPath("probe-moved.txt")),
+                "path": .string(currentProbe),
                 "recursive": .bool(false),
                 "deleteFiles": .bool(true),
             ])
@@ -952,7 +977,7 @@ private struct VerificationState {
             return try withWorkspaceScope(toolName, ["schemeName": .string(schemeName)])
         case "XcodeUpdate":
             return try withWorkspaceScope(toolName, [
-                "filePath": .string(scratchPath("probe.txt")),
+                "filePath": .string(currentProbe),
                 "oldString": .string("initial"),
                 "newString": .string("updated"),
                 "replaceAll": .bool(false),
@@ -1015,6 +1040,14 @@ private struct VerificationState {
             return
         }
 
+        if toolName == "RunSomeTests" || toolName == "RunAllTests" {
+            let result = record.rawResult.flatMap(previewStructuredContent)
+            let executed = ["passed", "failed", "expectedFailures"].contains {
+                (result?["counts"]?[$0]?.integerValue ?? 0) > 0
+            }
+            hasTestResult = executed || result?["xcresultBundlePath"]?.stringValue?.isEmpty == false
+            return
+        }
         guard let rawResult = record.rawResult else { return }
         switch toolName {
         case "XcodeListSchemes":
@@ -1042,6 +1075,10 @@ private struct VerificationState {
                 ?? parseFirstString(named: "name", from: rawResult)
         case "XcodeMakeDir":
             createdScratchPath = parseFirstString(named: "createdPath", from: rawResult)
+        case "XcodeWrite" where record.status == .passed:
+            scratchFile = record.arguments?["filePath"]?.stringValue
+        case "XcodeMV" where record.status == .passed:
+            scratchFile = record.arguments?["destinationPath"]?.stringValue
         case "DeviceInteractionStartSession":
             if let key = parseFirstString(named: "interactionSessionKey", from: rawResult) {
                 interactionSessionKey = key
@@ -1228,6 +1265,21 @@ private func verificationStatus(
             guard case .text(let text, _) = content else { return nil }
             return try? JSONDecoder().decode(MCPJSONValue.self, from: Data(text.utf8)).objectValue
         }.first
+    switch toolName {
+    case "RunCodeSnippet" where object?["error"]?.objectValue != nil:
+        return .toolError
+    case "LocalizationPlanner" where object?["stepsFailed"]?.stringValue?.isEmpty == false:
+        return .toolError
+    case "StringCatalogReadMetadata":
+        guard object?["metadata"]?.arrayValue?.contains(where: { $0["stringKey"] == "verifier.title" }) == true,
+              object?["unresolvedKeys"]?.arrayValue?.isEmpty != false else { return .toolError }
+    case "StringCatalogWriteStrings":
+        guard let entry = object?["results"]?.arrayValue?.first(where: { $0["key"] == "verifier.title" }),
+              entry["outcome"] == "updated", entry["notApplied"]?.arrayValue?.isEmpty != false,
+              object?["counts"]?["blocked"]?.integerValue == 0 else { return .toolError }
+    default:
+        break
+    }
     if object?["success"]?.boolValue == false
         || (object?["result"]?.boolValue == false && object?["errorDescription"] != nil) {
         return .toolError
@@ -1307,6 +1359,7 @@ private func orderedKnownToolNames() -> [String] {
 
 private func catalogToolNames() -> [String] {
     [
+        "XcodeMCPKitListHosts",
         "XcodeListWorkspaces",
         "XcodeListSchemes",
         "XcodeListRunDestinations",
@@ -1350,16 +1403,20 @@ private func navigatorToolNames() -> [String] {
         "XcodeRM",
         "GetFileCompilerFlags",
         "UpdateFileCompilerFlags",
-        "XcodeRefreshCodeIssuesInFile",
     ]
 }
 
 private func stringCatalogToolNames() -> [String] {
     [
-        "StringCatalogRead",
-        "StringCatalogContext",
-        "StringCatalogEdit",
         "LocalizationPlanner",
+        "LocalizationStatus",
+        "StringCatalogRead",
+        "StringCatalogReadMetadata",
+        "StringCatalogContext",
+        "StringCatalogTranslationContext",
+        "StringCatalogWriteStrings",
+        "StringCatalogEdit",
+        "StringCatalogWriteTranslation",
     ]
 }
 
@@ -1367,9 +1424,11 @@ private func buildToolNames() -> [String] {
     [
         "BuildProject",
         "GetBuildLog",
+        "XcodeRefreshCodeIssuesInFile",
         "GetTestList",
         "RunSomeTests",
         "RunAllTests",
+        "GetCodeCoverage",
     ]
 }
 
