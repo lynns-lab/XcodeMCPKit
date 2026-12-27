@@ -452,13 +452,15 @@ struct NativeWorkspaceSelectionsTests {
         #expect(selections.cachedSelection(in: "w1") == nil)
     }
 
-    @Test func aFailedSwitchKeepsTheSessionsResolvedDefault() async throws {
+    @Test(arguments: [false, true])
+    func aFailedSwitchKeepsTheSessionsResolvedDefault(planReset: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
         let pending = try await selections.selection(in: "w1", run: { tool, arguments in
             if tool == "XcodeListRunDestinations" { return ["destinations": .array([])] }
             return try await workspace.run(tool, arguments)
         }, waitForDefault: false)
+        if planReset { workspace.testPlan = "Integration" }
         let action = "XcodeSwitchRunDestination"
         let reports = try await selections.prepare(for: action, requested: pending, in: "w1", run: workspace.run)
         let selected = await selections.finish(action, changesWorkspace: true, output: nil, reportsSelection: reports,
@@ -551,7 +553,8 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.scheme == "App")
     }
 
-    @Test func anUnavailableDestinationDoesNotDelayEveryRecoveryRequest() async throws {
+    @Test(arguments: ["XcodeListSchemes", "XcodeListTestPlans", "XcodeSwitchScheme"])
+    func anUnavailableDestinationDoesNotDelayRecovery(_ tool: String) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections(destinationTimeout: .milliseconds(150))
         let choice = try await selections.selection(in: "w1", run: workspace.run)
@@ -564,13 +567,46 @@ struct NativeWorkspaceSelectionsTests {
             }
             return try await workspace.run(tool, arguments)
         }
+        #expect(try await selections.prepare(for: tool, requested: choice, in: "w1", run: list) == false)
+        #expect(reads == 1)
         await #expect(throws: NativeToolExecutionError.self) {
             try await selections.apply(choice, in: "w1", run: list)
         }
         reads = 0
-        #expect(try await selections.prepare(for: "XcodeListSchemes", requested: choice, in: "w1", run: list) == false)
+        #expect(try await selections.prepare(for: tool, requested: choice, in: "w1", run: list) == false)
         #expect(reads == 1)
         try await selections.apply(choice, in: "w1", run: workspace.run)
+        #expect(selections.cachedSelection(in: "w1") == choice)
+    }
+
+    @Test func thePlanListRestoresThePlanEvenWhenTheDestinationIsUnavailable() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let choice = try await selections.selection(in: "w1", run: workspace.run)
+        workspace.testPlan = "Integration"
+        workspace.context.project = NSObject()
+        let reports = try await selections.prepare(for: "XcodeListTestPlans", requested: choice, in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations" { return ["destinations": .array([])] }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(!reports)
+        #expect(workspace.testPlan == "Unit")
+    }
+
+    @Test func theDestinationListWaitsForASavedDestinationAfterReload() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let choice = try await selections.selection(in: "w1", run: workspace.run)
+        workspace.context.project = NSObject()
+        var loading = true
+        let reports = try await selections.prepare(for: "XcodeListRunDestinations", requested: choice, in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations", loading {
+                loading = false
+                return ["destinations": .array([])]
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(reports)
         #expect(selections.cachedSelection(in: "w1") == choice)
     }
 
