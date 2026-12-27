@@ -233,6 +233,9 @@ final class NativePreviewBuild {
 
             var file: URL? {
                 switch self {
+                // ld decides whether a possible library is needed. Keep
+                // its operand for replay even when there's no image to stage.
+                case .file(let url, "-possible_library", _) where !FileManager.default.fileExists(atPath: url.path): nil
                 case .file(let url, _, _): url
                 case .library(let library): library.file
                 }
@@ -241,11 +244,11 @@ final class NativePreviewBuild {
 
         static let frameworkOptions: Set<String> = [
             "-framework", "-weak_framework", "-assert_weak_framework", "-needed_framework", "-reexport_framework",
-            "-upward_framework", "-delay_framework", "-merge_framework",
+            "-upward_framework", "-delay_framework", "-merge_framework", "-possible_framework",
         ]
         static let fileOptions: Set<String> = [
             "-force_load", "-load_hidden", "-weak_library", "-assert_weak_library", "-needed_library", "-reexport_library",
-            "-upward_library", "-delay_library", "-merge_library",
+            "-upward_library", "-delay_library", "-merge_library", "-possible_library",
         ]
 
         static func libraryOption(for argument: String) -> String? {
@@ -254,7 +257,7 @@ final class NativePreviewBuild {
             guard !fileOptions.contains(argument),
                   !["-lto_library", "-ld_classic", "-ld_new", "-link-objc-runtime"].contains(argument) else { return nil }
             return ["-l", "-weak-l", "-needed-l", "-reexport-l", "-upward-l", "-hidden-l", "-force-l",
-                "-assert-weak-l", "-delay-l", "-merge-l"].first { argument.hasPrefix($0) }
+                "-assert-weak-l", "-delay-l", "-merge-l", "-possible-l"].first { argument.hasPrefix($0) }
         }
 
         func fileListEntries(_ operand: String) throws -> [String] {
@@ -312,15 +315,10 @@ final class NativePreviewBuild {
         // discovery only needs membership. Repeating a link still requires
         // the original inputs in order, including duplicates.
         func linkDependencies() throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)]) {
-            let inputs = try linkedInputs(in: linkCommandLine) { list, flags in
-                do { return try fileListEntries(list) }
-                catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                    if let files = recordedLinkInputs(in: flags) { return files.map(\.path) }
-                    guard let buildManifest, let file = url(for: list), let record = dependencyFile(in: flags),
-                          let inputs = NativePreviewBuildInputs.declaredLinkInputs(for: file, record: record, manifest: buildManifest)
-                    else { throw error }
-                    return inputs
-                }
+            let inputs = try linkedInputs(in: linkCommandLine) { path, flags in
+                if let files = recordedLinkInputs(in: flags) { return files.map(\.path) }
+                guard let buildManifest, let file = url(for: path), let record = dependencyFile(in: flags) else { return nil }
+                return NativePreviewBuildInputs.declaredLinkInputs(for: file, record: record, manifest: buildManifest)
             }
             return (inputs.files, inputs.searchPaths)
         }
@@ -372,10 +370,10 @@ final class NativePreviewBuild {
         }
 
         func linkedInputs(in rawCommand: [String]? = nil) throws -> LinkInputs {
-            try linkedInputs(in: rawCommand ?? linkCommandLine) { list, _ in try fileListEntries(list) }
+            try linkedInputs(in: rawCommand ?? linkCommandLine) { _, _ in nil }
         }
 
-        private func linkedInputs(in rawCommand: [String], fileList: (String, [String]) throws -> [String]) throws -> LinkInputs {
+        private func linkedInputs(in rawCommand: [String], recoverMembership: (String, [String]) -> [String]?) throws -> LinkInputs {
             let parsed = try linkArguments(in: rawCommand)
             let driverArguments = parsed.arguments
             // Darwin Clang inserts LIBRARY_PATH after driver -L and -Xarch
@@ -429,7 +427,13 @@ final class NativePreviewBuild {
                 } else if operands > 0 {
                     index += operands
                 } else if argument == "-filelist", let next {
-                    for entry in try fileList(next, command) {
+                    let entries: [String]
+                    do { entries = try fileListEntries(next) }
+                    catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                        guard let recovered = recoverMembership(next, command) else { throw error }
+                        entries = recovered
+                    }
+                    for entry in entries {
                         if let file = url(for: entry) {
                             let literal = Self.imageVariant(of: file, libraryOption: false, suffixes: suffixes) != nil
                             items.append(.file(file, option: literal ? "-filelist" : nil))
@@ -447,6 +451,15 @@ final class NativePreviewBuild {
                         let translate = option == "-l" && name == "stdc++" && usesLibcXX(at: index - 1)
                         items.append(library(option, translate ? "c++" : name))
                         if argument == option { index += 1 }
+                    }
+                } else if let path = Self.responseFilePath(argument) {
+                    // An unexpanded response file can hide entire objects and
+                    // linker options, even when ld did not record the file itself.
+                    guard let entries = recoverMembership(path, command) else {
+                        throw NativePipelineRequired(reason: "The build did not retain the linker response file \(path) for \(buildableName).")
+                    }
+                    for entry in entries {
+                        if let file = url(for: entry) { items.append(.file(file)) }
                     }
                 } else if !argument.hasPrefix("-"), let file = url(for: argument, swiftSource: arguments[index - 1].isSwiftSource) {
                     items.append(fileInput(file))
@@ -468,17 +481,21 @@ final class NativePreviewBuild {
             try expand(command, syntax: .driver(command), in: directory)
         }
 
+        private static func responseFilePath(_ argument: String) -> String? {
+            // Install names such as @rpath/Foo are literal linker operands.
+            guard argument.hasPrefix("@"), !argument.hasPrefix("@rpath/"),
+                  !argument.hasPrefix("@loader_path/"), !argument.hasPrefix("@executable_path/") else { return nil }
+            return String(argument.dropFirst())
+        }
+
         private func expand(_ arguments: [String], syntax: NativePreviewBuildInputs.ResponseFileSyntax, in directory: URL?,
                             visiting: Set<URL> = []) throws -> [String] {
             var expanded: [String] = []
             for argument in arguments {
-                // Install names such as @rpath/Foo are literal linker operands.
-                guard argument.hasPrefix("@"), !argument.hasPrefix("@rpath/"),
-                      !argument.hasPrefix("@loader_path/"), !argument.hasPrefix("@executable_path/") else {
+                guard let operand = Self.responseFilePath(argument) else {
                     expanded.append(argument)
                     continue
                 }
-                let operand = String(argument.dropFirst())
                 let file = commandURL(operand, relativeTo: directory)
                 guard FileManager.default.fileExists(atPath: file.path) else {
                     expanded.append(argument)

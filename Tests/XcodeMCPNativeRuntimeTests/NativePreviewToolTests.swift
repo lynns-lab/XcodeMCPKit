@@ -120,13 +120,14 @@ struct NativePreviewToolTests {
                 "-Xlinker", "__info_plist", "-Xlinker", info.lastPathComponent, "-o", product.path]
             try """
             #!/usr/bin/swift
-            @MainActor func makeValue() -> Int { 2 }
             let initial = makeValue()
             var addition = initial
             let derived = addition
             """.write(to: main, atomically: true, encoding: .utf8)
             try """
             private import Foundation
+            import _Concurrency
+            @MainActor func makeValue() -> Int { 2 }
             @MainActor func indirect() -> Int { derived }
             func constant() -> Int { 2 }
             nonisolated func readConstant() -> Int { constant() }
@@ -142,6 +143,7 @@ struct NativePreviewToolTests {
             try primary.write(to: compilerDirectory.appendingPathComponent("Primary"), atomically: true, encoding: .utf8)
             try object.path.write(to: compilerDirectory.appendingPathComponent("Outputs"), atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-require-explicit-availability=error", "-warnings-as-errors",
+                "-disable-implicit-concurrency-module-import",
                 "-enable-upcoming-feature", "InternalImportsByDefault", "-filelist", fileList.lastPathComponent,
                 "-primary-filelist", "Primary", "-output-filelist", "Outputs"]
             let base = root.appendingPathComponent("Base.c")
@@ -207,6 +209,7 @@ struct NativePreviewToolTests {
             }
             try "private import Dispatch\ntypealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-disable-implicit-concurrency-module-import",
+                "-disable-all-autolinking",
                 "-enable-experimental-feature", "CheckImplementationOnly",
                 "-sanitize=address", "-F", root.path, "/^source/Helper.swift", "-primary-file", primary, "-o", object.path]
             let flags = root.appendingPathComponent("Link Flags.rsp")
@@ -214,6 +217,7 @@ struct NativePreviewToolTests {
             try Data("\(vendor.path)/libFirst.a\n".utf8).write(to: literal)
             try """
             -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -needed_framework Marker
+            -possible_library "\(root.path)/Absent.a"
             -image_suffix _debug -L "\(vendor.path)" -filelist "\(literal.path)" -lSecond
             -alias _sourceValue _aliasedValue -dead_strip -unexported_symbol _privateEntry
             -init _registerValue -rename_section __VALUES __input __CONFIG __table -rename_segment __CONFIG __APP
@@ -262,6 +266,7 @@ struct NativePreviewToolTests {
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
             codeSnippet: """
             #if os(macOS)
+            import class AppKit.NSApplication
             import Dispatch
             import CoreFoundation
             import struct Foundation.URL; await _Concurrency.Task.yield()
@@ -270,7 +275,7 @@ struct NativePreviewToolTests {
             #else
             import UIKit
             #endif
-            print(#filePath, base + (\(expression)), URL.self, "import NotAModule", Bundle.main.bundleIdentifier ?? "missing")
+            print(#filePath, base + (\(expression)), URL.self, "import NotAModule", Bundle.main.bundleIdentifier ?? "missing", NSApplication.self)
             """, purpose: "Read a file-private value", timeout: nil)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let process = NativePreviewProcess(installation: installation, artifacts: directory)
@@ -283,7 +288,7 @@ struct NativePreviewToolTests {
             }
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
-        #expect(output == "\(primary) 42 URL import NotAModule dev.lynnswap.App\n")
+        #expect(output == "\(primary) 42 URL import NotAModule dev.lynnswap.App NSApplication\n")
         #expect(try String(contentsOf: source, encoding: .utf8) == original)
         #expect(try Data(contentsOf: overlay) == overlayData)
         #expect(!FileManager.default.fileExists(atPath: counts.path))
@@ -654,6 +659,10 @@ struct NativePreviewToolTests {
         let inputs = try target.linkedInputs()
         #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a"])
         #expect(inputs.searchPaths.map(\.url.lastPathComponent) == ["First", "Scoped", "Env", "Other", "Forwarded", "Last", "Driver"])
+        let missing = #expect(throws: NativePipelineRequired.self) {
+            try target.linkedInputs(in: target.linkCommandLine + ["-Wl,@Removed.rsp"])
+        }
+        #expect(missing?.reason?.contains("Removed.rsp") == true)
     }
 
     @Test func clangOnlyTranslatesStandardLibraryRequestsInTheDriver() throws {
@@ -669,6 +678,7 @@ struct NativePreviewToolTests {
         #expect(try libraries([]) == ["c++", "stdc++"])
         #expect(try libraries(["-nostdlib++"]) == ["stdc++", "stdc++"])
         #expect(try libraries(["-stdlib=libstdc++"]) == ["stdc++", "stdc++"])
+        #expect(try libraries(["-Wl,-possible-lswiftCore,-possible_framework,AppKit"]) == ["c++", "stdc++", "swiftCore", "AppKit"])
     }
 
     @Test func clangCanLinkTheObjectiveCRuntimeThroughARC() throws {

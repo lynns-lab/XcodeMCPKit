@@ -347,8 +347,9 @@ struct NativeCodeSnippet: Decodable {
             } else if option == "-output-filelist" {
                 // The single output is replaced below. Never write into Xcode's file list.
                 command[index] = "-o"
-            } else if option == "-disable-implicit-swift-modules" {
-                // The snippet can introduce imports outside Xcode's explicit module graph.
+            } else if option == "-disable-implicit-swift-modules" || option == "-disable-all-autolinking" {
+                // New imports are absent from both Xcode's explicit module
+                // graph and its list of libraries for the original link.
                 command.remove(at: index)
             } else if command[index] == "-Xcc", command.indices.contains(index + 1),
                       ["-fno-implicit-modules", "-fno-implicit-module-maps"].contains(command[index + 1]) {
@@ -494,8 +495,14 @@ struct NativeCodeSnippet: Decodable {
             item.kind == "binding" && !bytes[item.start...].starts(with: annotation)
                 && locations.contains(where: { item.start <= $0 && $0 < item.end })
         }
-        guard hasHashbang || !globals.isEmpty else { throw NativeRuntimeError.invocation(diagnostic) }
+        // The selected file's imports do not make the annotation visible in
+        // main.swift. An existing import there can have its own access level.
+        let declaration = "\nimport _Concurrency\n".utf8
+        let needsImport = diagnostic.contains(/(?:^|\/)main\.swift:\d+:\d+: error: unknown attribute '_Concurrency'/)
+            && !bytes.suffix(declaration.count).elementsEqual(declaration)
+        guard hasHashbang || !globals.isEmpty || needsImport else { throw NativeRuntimeError.invocation(diagnostic) }
         for item in globals.reversed() { bytes.insert(contentsOf: annotation, at: item.start) }
+        if needsImport { bytes.append(contentsOf: declaration) }
         let copy = directory.appendingPathComponent("Script.swift")
         try bytes.write(to: copy)
         return copy
