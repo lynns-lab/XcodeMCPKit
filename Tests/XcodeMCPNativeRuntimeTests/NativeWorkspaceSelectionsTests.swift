@@ -348,7 +348,8 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.destination == "My Mac")
     }
 
-    @Test(arguments: ["XcodeOpenWorkspace", "XcodeListSchemes", "BuildProject"], [true, false])
+    @Test(arguments: ["XcodeOpenWorkspace", "XcodeListSchemes", "XcodeSwitchScheme", "XcodeSwitchTestPlan", "BuildProject"],
+          [true, false])
     func discoveryFailuresKeepTheFirstObservation(tool: String, failsDuringPoll: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
@@ -363,7 +364,20 @@ struct NativeWorkspaceSelectionsTests {
         }
         let recorded: NativeWorkspaceSelection?
         if tool == "XcodeOpenWorkspace" {
-            recorded = await selections.openingSelection(in: "w1", run: run)
+            recorded = await selections.selectionAfterChange(in: "w1", run: run)
+        } else if tool == "XcodeSwitchScheme" {
+            recorded = await selections.finish(tool, changesWorkspace: true, output: [
+                "activeSchemeName": .string("App"), "activeTestPlanName": .string("Unit"),
+            ], reportsSelection: true, in: "w1", run: run)
+        } else if tool == "XcodeSwitchTestPlan" {
+            _ = try await selections.selection(in: "w1", run: { name, arguments in
+                if name == "XcodeListRunDestinations" { return ["destinations": .array([])] }
+                return try await workspace.run(name, arguments)
+            }, waitForDefault: false)
+            workspace.testPlan = "Integration"
+            recorded = await selections.finish(tool, changesWorkspace: true, output: [
+                "schemeName": .string("App"), "activeTestPlanName": .string("Integration"),
+            ], reportsSelection: true, in: "w1", run: run)
         } else if tool == "BuildProject" {
             await #expect(throws: NativeToolExecutionError.self) {
                 _ = try await selections.prepare(for: tool, requested: nil, in: "w1", run: run)

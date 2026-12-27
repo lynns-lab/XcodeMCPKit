@@ -171,7 +171,7 @@ final class NativeWorkspaceSelections {
         states[workspace, default: WorkspaceState()].standalone = selection
     }
 
-    func openingSelection(in workspace: String, run: Run) async -> NativeWorkspaceSelection {
+    func selectionAfterChange(in workspace: String, run: Run) async -> NativeWorkspaceSelection {
         beginRequest(in: workspace)
         do { return try await selection(in: workspace, run: run) }
         catch {
@@ -393,14 +393,14 @@ final class NativeWorkspaceSelections {
                         try await restore(previous, in: workspace, run: run, until: deadline, ignoring: [\.destination])
                         return previous
                     }
-                    let selected = try await selection(in: workspace, run: run)
+                    let selected = await selectionAfterChange(in: workspace, run: run)
                     if let name = NativeWorkspaceSelection.string(output["schemeName"]), name != states[workspace]?.active?.schemeName {
                         return .unknown
                     }
                     guard let scheme = before?.value.scheme, selected.scheme == scheme, selected.testPlan == plan else { return .unknown }
                     return selected
                 }
-                let selected = try await selection(in: workspace, run: run)
+                let selected = await selectionAfterChange(in: workspace, run: run)
                 if tool == "XcodeSwitchScheme" {
                     // A reload can replace the scheme with one of the same name
                     // but different defaults. The switch reports unqualified names.
