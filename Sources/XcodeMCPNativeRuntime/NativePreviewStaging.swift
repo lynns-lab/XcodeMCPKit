@@ -227,12 +227,13 @@ enum NativePreviewStaging {
         var products: [URL: String] = [:]
         var relocations: [Relocation] = []
         var rootLibraries: [String] = []
+        var sanitizerRuntimes: [URL] = []
     }
 
     static func frameworkDependencies(for roots: [NativePreviewBuild.Target], targets: [NativePreviewBuild.Target],
                                       platform: NativePreviewPlatform, in products: URL, agentApp: URL? = nil,
                                       sourceProduct: URL? = nil, linkedImages: [URL: LinkedPreviewImage] = [:],
-                                      environment: [String: String] = [:], nativeApp: URL? = nil,
+                                      environment: [String: String] = [:], nativeApp: URL? = nil, executable: URL? = nil,
                                       originalExecutableDirectory: URL? = nil) throws -> FrameworkDependencies {
         typealias SearchPath = (framework: Bool, url: URL)
         typealias Library = (output: URL, product: URL, identifier: String, dependencies: [String], rpaths: [String], target: NativePreviewBuild.Target?)
@@ -249,7 +250,7 @@ enum NativePreviewStaging {
             var isDirectory: ObjCBool = false
             guard unsafe FileManager.default.fileExists(atPath: output.path, isDirectory: &isDirectory), !isDirectory.boolValue else { return nil }
             if output == nativeImage, let image = try NativePreviewBinary.file(at: output, architecture: architecture),
-               image.header.fileType == .execute {
+               image.header.fileType == .execute || image.header.fileType == .bundle {
                 return (output, output, image.imagePath, image.dependencies.map(\.dylib.name), image.rpaths, target)
             }
             guard let image = try NativePreviewBinary.dynamicLibrary(at: output, architecture: architecture) else { return nil }
@@ -270,7 +271,7 @@ enum NativePreviewStaging {
             let base: URL
             if prefix == "@loader_path" {
                 base = importer.deletingLastPathComponent()
-            } else if prefix == "@executable_path", nativeApp != nil, let output = nativeImage {
+            } else if prefix == "@executable_path", nativeApp != nil, let output = executable ?? nativeImage {
                 base = productBundle(containing: output).map { platform.executableDirectory(in: $0) }
                     ?? output.deletingLastPathComponent()
             } else {
@@ -281,7 +282,7 @@ enum NativePreviewStaging {
             var directories = [base]
             if let originalExecutableDirectory, let nativeImage, let stagedRoot,
                base.pathComponents.starts(with: stagedRoot) {
-                let relative = relativePath(from: nativeImage.deletingLastPathComponent(), to: base)
+                let relative = relativePath(from: (executable ?? nativeImage).deletingLastPathComponent(), to: base)
                 directories.append(originalExecutableDirectory.appendingPathComponent(relative).standardizedFileURL)
             }
             let suffix = String(path.dropFirst(prefix.count).dropFirst())
@@ -419,6 +420,10 @@ enum NativePreviewStaging {
                         replacement: replacement))
                 }
                 if visited.insert(dependency.output.resolvingSymlinksInPath()).inserted {
+                    let name = dependency.output.lastPathComponent
+                    if name.hasPrefix("libclang_rt."), name.hasSuffix("_dynamic.dylib") {
+                        result.sanitizerRuntimes.append(products.appendingPathComponent(target).standardizedFileURL)
+                    }
                     pending.append((dependency, runtimePaths, searchPaths))
                 }
             }

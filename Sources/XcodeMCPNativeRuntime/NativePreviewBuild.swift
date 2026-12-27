@@ -620,6 +620,7 @@ final class NativePreviewBuild {
             NativePreviewBuildInputs.removeImporterOutputs(from: &command)
             var swift: [LinkArgument] = []
             var runtime: [LinkArgument] = []
+            var stableSanitizerABI = false
             var pathsAndFrameworks: [LinkArgument] = []
             var libraries: [LinkArgument] = []
             var linker: [LinkArgument] = []
@@ -662,6 +663,7 @@ final class NativePreviewBuild {
                     if skipFrontendOperand { skipFrontendOperand = false }
                     else if let count = NativePreviewBuildInputs.swiftAuxiliaryOutputOperands(value) { skipFrontendOperand = count > 0 }
                     else { swift += [.init(argument, .compiler), .init(value, .compiler)] }
+                case "-sanitize-stable-abi": stableSanitizerABI = true
                 case "-Xlinker": linker.append(.init(try operand(for: argument), .linker))
                 case "-Xclang-linker": forwarded.append(try operand(for: argument))
                 case "-framework", "-F", "-Fsystem", "-L":
@@ -712,6 +714,11 @@ final class NativePreviewBuild {
                         swift[index].value = commandURL(input.value, relativeTo: workingDirectory).path
                     }
                 }
+            }
+            // Swift forwards this modifier only for its own sanitizer options,
+            // before any overrides passed through -Xclang-linker.
+            if stableSanitizerABI, runtime.contains(where: { $0.value.hasPrefix("-sanitize=") }) {
+                runtime.append(.init("-sanitize-stable-abi", .driver))
             }
             let clang = try clangArguments(forwarded[...], forwarded: true)
             let inputs = [driver] + scopedInputs + clang.scoped + clang.head + swift
