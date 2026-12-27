@@ -79,14 +79,14 @@ struct NativePreviewBuildInputs {
 
     // LLVM sees one stream even when the option and its path came through
     // different forwarding flags. Keep the original slots so other arguments
-    // (including the rest of a comma-separated -Wp list) stay in place.
+    // (including the rest of a comma-separated -Wp or -Wa list) stay in place.
     static func isolateForwardedOutputs(in command: inout [String], assemblerLog: URL? = nil) {
         guard command.contains(where: { $0 == "-Xllvm" || $0 == "-mllvm" || $0.hasPrefix("-mllvm=")
             || $0.hasPrefix("-Xclang=-mllvm") || $0.hasPrefix("-Xclangas=-mllvm")
-            || ($0.hasPrefix("-Wp,") && $0.contains("mllvm"))
+            || (($0.hasPrefix("-Wp,") || $0.hasPrefix("-Wa,")) && $0.contains("mllvm"))
             || (assemblerLog != nil && $0.hasPrefix("-") && $0.contains("-as-secure-log-file")) }) else { return }
         var removed = IndexSet()
-        var lists: [(slots: [Int], parts: Range<Int>)] = []
+        var lists: [(slots: [Int], prefix: String, parts: Range<Int>)] = []
         let originalCount = command.count
         func collect(_ arguments: some Sequence<ForwardedArgument>) -> [ForwardedArgument] {
             var preprocessor: [ForwardedArgument] = []
@@ -104,17 +104,19 @@ struct NativePreviewBuildInputs {
                     command[slot] = prefix + assemblerLog.path
                     continue
                 }
-                if value.hasPrefix("-Wp,") {
+                if value.hasPrefix("-Wp,") || value.hasPrefix("-Wa,") {
                     let start = command.count
                     command += value.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
                     let parts = start..<command.count
-                    lists.append((argument.slots, parts))
-                    preprocessor += parts.map { (command[$0], [$0]) }
+                    lists.append((argument.slots, String(value.prefix(4)), parts))
+                    let elements = parts.map { (command[$0], [$0]) }
+                    if value.hasPrefix("-Wp,") { preprocessor += elements }
+                    else { forwarded["-Xassembler", default: []] += elements }
                     continue
                 }
                 let option = value.prefix { $0 != "=" }
                 switch option {
-                case "-Xllvm", "-mllvm", "-Xfrontend", "-Xcc", "-Xclang", "-Xclangas", "-Xpreprocessor", "-Xclang-linker", "-Xlinker": break
+                case "-Xllvm", "-mllvm", "-Xfrontend", "-Xcc", "-Xclang", "-Xclangas", "-Xassembler", "-Xpreprocessor", "-Xclang-linker", "-Xlinker": break
                 default: guard option.hasPrefix("-Xarch_") else { continue }
                 }
                 let operand: ForwardedArgument
@@ -143,7 +145,7 @@ struct NativePreviewBuildInputs {
             let kept = list.parts.filter { !removed.contains($0) }
             if kept.isEmpty { removed.formUnion(IndexSet(list.slots)) }
             else if let slot = list.slots.last {
-                command[slot] = "-Wp," + kept.map { command[$0] }.joined(separator: ",")
+                command[slot] = list.prefix + kept.map { command[$0] }.joined(separator: ",")
             }
         }
         removed.remove(integersIn: originalCount..<command.count)

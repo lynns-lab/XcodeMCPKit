@@ -188,7 +188,7 @@ final class NativePreviewBuild {
             "-D", "-U", "-include-pch", "-imacros", "-idirafter", "-iprefix",
             "-iwithprefix", "-iwithprefixbefore", "-iwithsysroot", "-isystem-after", "-cxx-isystem", "-stdlib++-isystem",
             "-ivfsoverlay", "-ivfsstatcache", "-vfsoverlay", "-working-directory",
-            "-B", "-x", "-mllvm", "-mmlir", "-Xanalyzer", "-Xassembler", "-Xclangas",
+            "-B", "-x", "-mllvm", "-mmlir", "-Xanalyzer", "-Xclangas",
         ]
         private static let linkTools: Set<String> = ["ld", "ld-classic", "libtool"]
         private static let noStandardLibraries: Set<String> = ["-nostdlib", "-nostdlib++", "-nodefaultlibs"]
@@ -720,6 +720,7 @@ final class NativePreviewBuild {
             var result: [LinkArgument] = []
             var frontend = NativePreviewBuildInputs.ClangForwardedArguments()
             var preprocessor = NativePreviewBuildInputs.ClangForwardedArguments()
+            var assembler = NativePreviewBuildInputs.ClangForwardedArguments()
             let compiler: LinkDestination = forwarded ? .clangCompiler : .compiler
             var arguments = command.makeIterator()
             while var argument = arguments.next() {
@@ -747,6 +748,25 @@ final class NativePreviewBuild {
                     for _ in 0..<count { _ = arguments.next() }
                 } else if argument.hasPrefix("-Wp,") {
                     if let flags = preprocessor.preprocessorOptions(argument) { result.append(.init(flags, compiler)) }
+                } else if argument.hasPrefix("-Wa,") || argument == "-Xassembler" {
+                    // The standalone assembler accepts driver output options. A path
+                    // can arrive through a different forwarding flag than its option.
+                    if argument == "-Xassembler" {
+                        guard let operand = arguments.next() else {
+                            throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
+                        }
+                        if assembler.keep(operand) { result += [.init(argument, compiler), .init(operand, compiler)] }
+                    } else {
+                        let values = argument.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+                        let kept = try expand(values, syntax: .llvmGNU, in: driverDirectory).filter { assembler.keep($0) }
+                        // The integrated assembler binds -defsym to its value within
+                        // one -Wa list. A response file can also contain literal commas.
+                        if kept.contains(where: { $0.contains(",") }) {
+                            for value in kept { result += [.init("-Xassembler", compiler), .init(value, compiler)] }
+                        } else if !kept.isEmpty {
+                            result.append(.init("-Wa," + kept.joined(separator: ","), compiler))
+                        }
+                    }
                 } else if argument == "-Xpreprocessor" || argument == "-Xclang" || argument.hasPrefix("-Xclang=") {
                     guard let operand = argument.hasPrefix("-Xclang=") ? String(argument.dropFirst("-Xclang=".count)) : arguments.next() else {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")

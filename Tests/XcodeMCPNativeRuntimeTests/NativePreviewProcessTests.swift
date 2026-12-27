@@ -135,6 +135,35 @@ struct NativePreviewProcessTests {
         #expect(kill(pid, 0) == -1)
     }
 
+    @Test(arguments: [false, true])
+    func cancellationWaitsForDescendantsInAnotherProcessGroup(denyKill: Bool) async throws {
+        let fixture = try Fixture { pid, signal in
+            if denyKill && signal == SIGKILL {
+                errno = EPERM
+                return -1
+            }
+            return kill(pid, signal)
+        }
+        defer { fixture.remove() }
+        let (task, pid) = try await fixture.startChild("""
+            set -m
+            /bin/sh -c 'trap "" TERM; echo $$ > "$1"; exec /bin/sleep 15' child "$1" &
+            wait
+            """)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("A cancelled preview command returned success")
+        } catch is CancellationError {
+            #expect(!denyKill)
+            #expect(kill(pid, 0) == -1)
+        } catch {
+            #expect(denyKill)
+            #expect(String(describing: error).contains("PID \(pid)"))
+            if denyKill { #expect(kill(pid, SIGKILL) == 0) }
+        }
+    }
+
     @Test func cancelledCommandThatIgnoresTerminationIsReaped() async throws {
         let forced = Mutex<ContinuousClock.Instant?>(nil)
         let fixture = try Fixture { pid, signal in
@@ -213,9 +242,12 @@ struct NativePreviewProcessTests {
         }
 
         func startChild(ignoringTermination: Bool, outputLog: URL? = nil) async throws -> (Task<String, any Error>, Int32) {
-            let marker = root.appendingPathComponent("pid")
             let trap = ignoringTermination ? "trap '' TERM; " : ""
-            let command = trap + #"echo $$ > "$1" && exec /bin/sleep 60"#
+            return try await startChild(trap + #"echo $$ > "$1" && exec /bin/sleep 60"#, outputLog: outputLog)
+        }
+
+        func startChild(_ command: String, outputLog: URL? = nil) async throws -> (Task<String, any Error>, Int32) {
+            let marker = root.appendingPathComponent("pid")
             let task = Task { try await process.run("/bin/sh", ["-c", command, "sh", marker.path], outputLog: outputLog) }
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
             do {

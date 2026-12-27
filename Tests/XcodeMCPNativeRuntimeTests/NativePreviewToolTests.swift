@@ -742,6 +742,7 @@ struct NativePreviewToolTests {
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang", "-Wl,-image_suffix,_debug,-force_load,libCore.a",
+                "-Wa,-defsym,VALUE=42",
                 "-Xclang", "-fverify-debuginfo-preserve", "-Xclang", "-fverify-debuginfo-preserve-export=Verify.json",
                 "-Xclang", "-split-dwarf-output", "-Xclang", "Original.dwo"],
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: true)
@@ -750,6 +751,7 @@ struct NativePreviewToolTests {
             output: root.appendingPathComponent("Staged"), directory: root) { $0 == archive.path ? "Replacement.a" : $0 }
         #expect(!staged.contains("Original.dwo"))
         #expect(!staged.contains { $0.contains("Verify.json") })
+        #expect(staged.contains("-Wa,-defsym,VALUE=42"))
         #expect(try target.linkedInputs(in: staged).files.map(\.lastPathComponent) == ["Replacement.a"])
         try Data().write(to: root.appendingPathComponent("libCore_debug.dylib"))
         var library = target
@@ -2145,6 +2147,7 @@ struct NativePreviewToolTests {
                 "-Xarch_x86_64", "-all_load", wrapper.path, "-Xlinker", "-rpath", root.path, "-Xlinker", "-map",
                 "-Xarch_arm64", "-Wl,-u,_linked_value", "-L", root.path, existingMap.path, "-fproc-stat-report=" + statistics.path,
                 "-serialize-diagnostics", existingDiagnostics.path, "-Xarch_arm64", "-MJ" + existingDatabase.path,
+                "-fno-integrated-as", "-Wa,-I," + root.path + ",-serialize-diagnostics", "-Xassembler", existingDiagnostics.path,
                 generated.path, "-std=c++20", "-fcxx-modules", "-fmodule-output=" + existingModule.path,
                 "-ftest-coverage", "-dumpdir", root.appendingPathComponent("Existing-").path,
                 "-MMD", "-MF", existingDependencies.path, "-Wp,-MMD," + preprocessorDependencies.path, "-fsave-optimization-record",
