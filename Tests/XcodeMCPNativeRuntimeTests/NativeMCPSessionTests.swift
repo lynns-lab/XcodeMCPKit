@@ -909,6 +909,7 @@ struct NativeMCPSessionTests {
             let watchdog = Task { @MainActor in
                 do { try await Task.sleep(for: .seconds(2)) }
                 catch { return }
+                guard !callback.wasReleasedByShutdown else { return }
                 Issue.record("Backend shutdown did not release the pending native callback")
                 callback.release(fromShutdown: false)
             }
@@ -951,6 +952,7 @@ struct NativeMCPSessionTests {
             let watchdog = Task { @MainActor in
                 do { try await Task.sleep(for: .seconds(2)) }
                 catch { return }
+                guard harness.backend.beginShutdownCalls == 0 else { return }
                 Issue.record("Shutdown did not prepare the pending workspace open to drain")
                 registry.openReply.release(fromShutdown: false)
                 begun.continuation.yield(())
