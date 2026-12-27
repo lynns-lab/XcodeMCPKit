@@ -179,7 +179,13 @@ final class NativeWorkspaceSelections {
             // Each full list action writes a temporary file. Check the native
             // objects promptly but back off when only the list might change.
             if !observed.nativeDestinationsEmpty, ContinuousClock.now >= nextList {
-                let list = try await run("XcodeListRunDestinations", ["workspaceIdentifier": .string(workspace)])
+                let list: [String: JSONValue]
+                do {
+                    list = try await run("XcodeListRunDestinations", ["workspaceIdentifier": .string(workspace)])
+                } catch let error as NativeToolExecutionError {
+                    guard try await context(workspace, .synchronizeProject) != current.context else { throw error }
+                    return
+                }
                 if list["totalDestinations"] != .number(.int(0)),
                    !needsDefault || Self.activeDestination(in: list) != nil { return }
                 interval = min(interval * 2, .seconds(1))
@@ -194,28 +200,22 @@ final class NativeWorkspaceSelections {
         // The destination list can finish loading without replacing the active object.
         if let cached = states[workspace]?.active, cached.context == observed, !cached.awaitingDefault { return cached }
         states[workspace]?.active = nil
-        let arguments: [String: JSONValue] = ["workspaceIdentifier": .string(workspace)]
         repeat {
             try Task.checkCancellation()
-            let schemes = try await run("XcodeListSchemes", arguments)
-            let scheme = Self.activeEntry(in: schemes, list: "schemes", identifier: "disambiguatedName", active: "activeSchemeName")
-            let destinations = try await run("XcodeListRunDestinations", arguments)
-            var testPlan: String?
-            // Test plans belong to the active scheme; a workspace without one has none.
-            if scheme != nil {
-                let plans = try await run("XcodeListTestPlans", arguments)
-                testPlan = Self.activeEntry(in: plans, list: "testPlans", identifier: "path", active: "activeTestPlanName")
+            let result: Result<ActiveSelection, NativeToolExecutionError>
+            do {
+                result = .success(try await readSelection(in: workspace, context: observed, run: run))
+            } catch let error as NativeToolExecutionError {
+                result = .failure(error)
             }
-            // The three actions can straddle a reload even with exclusive access to the workspace.
+            // A reload can invalidate either a successful read or an error
+            // such as "No scheme is active" from the test plan action.
             let updated = try await context(workspace, .synchronizeProject)
             if updated != observed {
                 observed = updated
                 continue
             }
-            let value = NativeWorkspaceSelection(scheme: scheme, destination: Self.activeDestination(in: destinations), testPlan: testPlan)
-            let current = ActiveSelection(value: value, schemeName: NativeWorkspaceSelection.string(schemes["activeSchemeName"]),
-                                          context: observed,
-                                          destinationsEmpty: destinations["totalDestinations"] == .number(.int(0)))
+            let current = try result.get()
             states[workspace, default: WorkspaceState()].active = current
             // Other sessions can still present the pending id after this read.
             // A subsequent reload gets its own discovery wait.
@@ -223,6 +223,21 @@ final class NativeWorkspaceSelections {
             return current
         } while ContinuousClock.now < deadline
         throw NativeToolExecutionError(message: "Xcode kept changing the active scheme or destination. Retry when the project has finished reloading.")
+    }
+
+    private func readSelection(in workspace: String, context: Context, run: Run) async throws -> ActiveSelection {
+        let arguments: [String: JSONValue] = ["workspaceIdentifier": .string(workspace)]
+        let schemes = try await run("XcodeListSchemes", arguments)
+        let scheme = Self.activeEntry(in: schemes, list: "schemes", identifier: "disambiguatedName", active: "activeSchemeName")
+        let destinations = try await run("XcodeListRunDestinations", arguments)
+        var testPlan: String?
+        if scheme != nil {
+            let plans = try await run("XcodeListTestPlans", arguments)
+            testPlan = Self.activeEntry(in: plans, list: "testPlans", identifier: "path", active: "activeTestPlanName")
+        }
+        let value = NativeWorkspaceSelection(scheme: scheme, destination: Self.activeDestination(in: destinations), testPlan: testPlan)
+        return ActiveSelection(value: value, schemeName: NativeWorkspaceSelection.string(schemes["activeSchemeName"]),
+                               context: context, destinationsEmpty: destinations["totalDestinations"] == .number(.int(0)))
     }
 
     /// Prepares `workspace` for `tool` with the session's `requested` selection, or with the active

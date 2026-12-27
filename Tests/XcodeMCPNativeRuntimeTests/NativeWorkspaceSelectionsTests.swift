@@ -190,6 +190,27 @@ struct NativeWorkspaceSelectionsTests {
         #expect(selections.cachedSelection(in: "w1") == session)
     }
 
+    @Test(arguments: ["XcodeListSchemes", "XcodeListTestPlans", "XcodeListRunDestinations"])
+    func aReloadCanInterruptASelectionRead(_ action: String) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        var waiting = false
+        let selection = try await selections.selection(in: "w1") { tool, arguments in
+            if tool == action, workspace.context.scheme == nil {
+                if tool == "XcodeListRunDestinations", !waiting {
+                    waiting = true
+                    return ["totalDestinations": .number(.int(0))]
+                }
+                workspace.context.scheme = NSObject()
+                workspace.scheme = "Tool"
+                workspace.testPlan = "Integration"
+                throw NativeToolExecutionError(message: "No scheme is active")
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(selection == NativeWorkspaceSelection(scheme: "Tool", destination: "My Mac", testPlan: "Integration"))
+    }
+
     @Test func aDisappearingDestinationInvalidatesThePreviousSelection() async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
@@ -378,7 +399,7 @@ struct NativeWorkspaceSelectionsTests {
             return try await workspace.run(tool, arguments)
         }
         let session = try await selections.selection(in: "w1", run: list)
-        for tool in ["XcodeRead", "XcodeUpdate", "XcodeListTargets", "GetTargetBuildSettings", "UpdateTargetBuildSetting"] {
+        for tool in ["XcodeRead", "XcodeUpdate", "XcodeListTargets", "GetTargetBuildSettings", "UpdateTargetBuildSetting", "LocalizationPlanner"] {
             #expect(try await selections.prepare(for: tool, requested: session, in: "w1", run: list))
             #expect(selections.cachedSelection(in: "w1") == session)
         }
