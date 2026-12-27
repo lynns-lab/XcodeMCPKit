@@ -69,6 +69,10 @@ final class NativeWorkspaceSelections {
     ]
     private static let switchTools: Set<String> = ["XcodeSwitchScheme", "XcodeSwitchRunDestination", "XcodeSwitchTestPlan"]
 
+    static let buildAndRunTools: Set<String> = [
+        "BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "RenderPreview", "RunCodeSnippet",
+    ]
+
     struct Context: Equatable {
         var project: AnyObject?
         var scheme: AnyObject?
@@ -87,7 +91,9 @@ final class NativeWorkspaceSelections {
         let context: Context
         let destinationsEmpty: Bool
 
-        var resolvingDestination: Bool { destinationsEmpty && value.scheme != nil && !context.hasNoBuildables }
+        var awaitingDefault: Bool {
+            value.scheme != nil && !context.hasNoBuildables && (destinationsEmpty || value.destination == nil)
+        }
     }
 
     private struct WorkspaceState {
@@ -115,8 +121,8 @@ final class NativeWorkspaceSelections {
         // default. Do not record the temporary absence as the session's choice.
         let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
         var current = try await currentSelection(in: workspace, run: run, until: deadline)
-        while current.resolvingDestination {
-            guard try await waitForDestinations(current, in: workspace, run: run, until: deadline) else {
+        while current.awaitingDefault {
+            guard try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: true) else {
                 let pending = states[workspace]?.pendingDestination ?? UUID().uuidString
                 states[workspace]?.pendingDestination = pending
                 current.value.pendingDestination = pending
@@ -130,7 +136,7 @@ final class NativeWorkspaceSelections {
     }
 
     private func waitForDestinations(_ current: ActiveSelection, in workspace: String, run: Run,
-                                     until deadline: ContinuousClock.Instant) async throws -> Bool {
+                                     until deadline: ContinuousClock.Instant, needsDefault: Bool) async throws -> Bool {
         while ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
             if current.context.nativeDestinationsEmpty {
@@ -138,7 +144,8 @@ final class NativeWorkspaceSelections {
                 if try await context(workspace) != current.context { return true }
             } else {
                 let list = try await run("XcodeListRunDestinations", ["workspaceIdentifier": .string(workspace)])
-                if list["totalDestinations"] != .number(.int(0)) { return true }
+                if list["totalDestinations"] != .number(.int(0)),
+                   !needsDefault || NativeWorkspaceSelection.string(list["activeDestinationDisplayTitle"]) != nil { return true }
             }
         }
         return false
@@ -189,6 +196,15 @@ final class NativeWorkspaceSelections {
                  run: Run) async throws -> Bool {
         guard tool != "XcodeCloseWorkspace" else { return false }
         do {
+            // Without a default destination the user still needs to inspect or repair
+            // the loaded project. Keep the pending record until Xcode resolves it.
+            if let requested, let pending = requested.pendingDestination,
+               !Self.buildAndRunTools.contains(tool), states[workspace]?.pendingDestination == pending {
+                let current = try await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout))
+                if current.awaitingDefault, current.value.scheme == requested.scheme, current.value.testPlan == requested.testPlan {
+                    return false
+                }
+            }
             try await apply(requested, in: workspace, run: run)
             return true
         } catch let error where Self.selectionTools.contains(tool) && !(error is CancellationError) {
@@ -219,6 +235,11 @@ final class NativeWorkspaceSelections {
                     selected.destination = destination
                     selected.pendingDestination = nil
                     try await apply(selected, in: workspace, run: run)
+                } else if tool == "XcodeSwitchTestPlan", var previous = applied {
+                    // A plan switch does not ask to change the scheme or run destination.
+                    previous.testPlan = selected.testPlan ?? NativeWorkspaceSelection.string(output["activeTestPlanName"])
+                    try await apply(previous, in: workspace, run: run)
+                    selected = previous
                 }
                 return selected
             } catch { return .unknown }
@@ -290,8 +311,8 @@ final class NativeWorkspaceSelections {
                 let destination = step.part == \.destination
                 let previous = current
                 var failure: NativeToolExecutionError?
-                if destination && previous.resolvingDestination {
-                    guard try await waitForDestinations(previous, in: workspace, run: run, until: deadline) else {
+                if destination && previous.destinationsEmpty && !previous.context.hasNoBuildables {
+                    guard try await waitForDestinations(previous, in: workspace, run: run, until: deadline, needsDefault: false) else {
                         throw NativeToolExecutionError(message: "Xcode did not finish loading run destinations. Retry or choose a destination with XcodeSwitchRunDestination.")
                     }
                 } else {

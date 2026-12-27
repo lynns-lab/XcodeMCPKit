@@ -144,7 +144,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
         if Self.bypassesCrashWorkspace(name, arguments: arguments) {
             return NativeExecutionResource()
         }
-        let heavy = ["BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "RenderPreview", "RunCodeSnippet"].contains(name)
+        let heavy = NativeWorkspaceSelections.buildAndRunTools.contains(name)
         if name == "XcodeOpenWorkspace", case .string(let path) = arguments["path"] {
             return NativeExecutionResource(workspace: try workspaces.executionKey(for: path), heavy: heavy)
         }
