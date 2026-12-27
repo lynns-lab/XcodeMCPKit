@@ -119,6 +119,22 @@ final class NativeWorkspaceSelections {
         var pendingDestination: String?
         // Both default discovery and restoring a saved choice can exhaust this wait.
         var timedOut: Context?
+
+        mutating func record(_ selection: ActiveSelection) -> ActiveSelection {
+            var current = selection
+            // A failed poll can return the last observation to the session.
+            // Mark it pending before starting the next read.
+            if current.awaitingDefault {
+                let pending = pendingDestination ?? UUID().uuidString
+                pendingDestination = pending
+                current.value.pendingDestination = pending
+            }
+            // Other sessions can still present the pending id after this read.
+            // A subsequent reload gets its own discovery wait.
+            if !current.awaitingDefault || timedOut != current.context { timedOut = nil }
+            active = current
+            return current
+        }
     }
 
     private let destinationTimeout: Duration
@@ -152,13 +168,7 @@ final class NativeWorkspaceSelections {
         while current.awaitingDefault {
             // Calls with an absolute path open the workspace each time. Once the
             // initial wait expires, check readiness without repeating that wait.
-            guard waitForDefault, states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else {
-                let pending = states[workspace]?.pendingDestination ?? UUID().uuidString
-                states[workspace]?.pendingDestination = pending
-                current.value.pendingDestination = pending
-                states[workspace]?.active = current
-                break
-            }
+            guard waitForDefault, states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else { break }
             try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: true)
             // A different scheme may have become active even if the wait timed out.
             states[workspace]?.active = nil
@@ -216,14 +226,7 @@ final class NativeWorkspaceSelections {
                 observed = updated
                 continue
             }
-            let current = try result.get()
-            states[workspace, default: WorkspaceState()].active = current
-            // Other sessions can still present the pending id after this read.
-            // A subsequent reload gets its own discovery wait.
-            if !current.awaitingDefault || states[workspace]?.timedOut != current.context {
-                states[workspace]?.timedOut = nil
-            }
-            return current
+            return states[workspace, default: WorkspaceState()].record(try result.get())
         } while ContinuousClock.now < deadline
         throw NativeToolExecutionError(message: "Xcode kept changing the active scheme or destination. Retry when the project has finished reloading.")
     }

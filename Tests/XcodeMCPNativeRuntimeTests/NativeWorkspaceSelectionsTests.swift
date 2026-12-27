@@ -348,6 +348,25 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.destination == "My Mac")
     }
 
+    @Test func aFailedPollDoesNotMakeAnUnresolvedDestinationPermanent() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        var loading = false
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "BuildProject", requested: nil, in: "w1") { tool, arguments in
+                if tool == "XcodeListRunDestinations" {
+                    if loading { throw NativeToolExecutionError(message: "Could not list destinations") }
+                    loading = true
+                    return ["destinations": .array([])]
+                }
+                return try await workspace.run(tool, arguments)
+            }
+        }
+        let choice = try #require(selections.cachedSelection(in: "w1"))
+        #expect(try await selections.prepare(for: "BuildProject", requested: choice, in: "w1", run: workspace.run))
+        #expect(selections.cachedSelection(in: "w1")?.destination == "My Mac")
+    }
+
     @Test(arguments: [false, true])
     func switchingTestPlansRetainsTheSessionsDestination(replacedScheme: Bool) async throws {
         let workspace = Workspace()
