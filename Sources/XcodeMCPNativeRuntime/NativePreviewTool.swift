@@ -140,7 +140,8 @@ final class NativePreviewTool {
         }
         return start(request: context.artifactsDirectory, message: "Building the snippet target...") { continuation in
             do {
-                try await self.produce(timeout: snippet.timeout ?? 600, name: "Snippet execution", continuation: continuation, native: native) {
+                try await self.produce(timeout: snippet.timeout ?? 600, name: "Snippet execution", continuation: continuation,
+                                       snippetArtifacts: context.artifactsDirectory, native: native) {
                     try await self.run(snippet, context: context)
                 }
             } catch {
@@ -281,12 +282,13 @@ final class NativePreviewTool {
     }
 
     private func produce(timeout: Int, name: String, continuation: AsyncStream<Data>.Continuation,
+                         snippetArtifacts: URL? = nil,
                          native: @escaping @MainActor @Sendable () async throws -> AsyncStream<Data>,
                          operation: @escaping @MainActor @Sendable () async throws -> JSONValue) async throws {
         let result: JSONValue? = try await Self.withTimeout(seconds: timeout, name: name) {
             do { return try await operation() }
             catch let required as NativePipelineRequired {
-                try await self.relayNative(native, continuation: continuation, reason: required.reason)
+                try await self.relayNative(native, continuation: continuation, reason: required.reason, snippetArtifacts: snippetArtifacts)
                 return nil
             }
         }
@@ -295,14 +297,17 @@ final class NativePreviewTool {
     }
 
     private func relayNative(_ native: @MainActor @Sendable () async throws -> AsyncStream<Data>,
-                             continuation: AsyncStream<Data>.Continuation, reason: String? = nil) async throws {
+                             continuation: AsyncStream<Data>.Continuation, reason: String? = nil, snippetArtifacts: URL? = nil) async throws {
         try Task.checkCancellation()
         let stream = try await native()
         for await data in stream {
             try Task.checkCancellation()
             if let reason, case .object(let envelope)? = JSONValue(any: try JSONSerialization.jsonObject(with: data)),
                envelope["type"] == .string("completed"), case .object(var output)? = envelope["data"],
-               case .object(var error)? = output["error"], case .string(let summary)? = error["summary"] {
+               case .object(var error)? = output["error"], case .string(var summary)? = error["summary"] {
+                if let snippetArtifacts {
+                    summary = NativeCodeSnippet.nativeSummary(summary, detailsPath: error["detailsPath"], in: snippetArtifacts)
+                }
                 error["summary"] = .string(summary.isEmpty ? reason : reason + "\n" + summary)
                 output["error"] = .object(error)
                 continuation.yield(try event("error", .object(output)))

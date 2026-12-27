@@ -223,17 +223,32 @@ struct NativePreviewBuildInputs {
     }
 
     // Swift's importer receives the -Xcc values as one Clang command.
-    static func removeImporterOutputs(from command: inout [String]) {
+    static func removeImporterOutputs(from command: inout [String], directory: URL?,
+                                      tracking configuration: inout ClangConfiguration) throws {
+        func slots(at index: Int) -> Range<Int>? {
+            let wrapped = index > 0 && command[index - 1] == "-Xfrontend"
+            let value = index + (wrapped ? 2 : 1)
+            guard command.indices.contains(value) else { return nil }
+            return (wrapped ? index - 1 : index)..<(value + 1)
+        }
+        if command.contains(where: ClangConfiguration.isOption) {
+            let ranges = command.indices.filter { command[$0] == "-Xcc" }.compactMap(slots)
+            let values = ranges.map { command[$0.upperBound - 1] }
+            if let first = ranges.first, values.contains(where: ClangConfiguration.isOption) {
+                let expanded = try configuration.expand(values[...], driver: command, directory: directory, linking: false)
+                for range in ranges.reversed() { command.removeSubrange(range) }
+                let flags = (expanded.head + expanded.arguments).flatMap { ["-Xcc", $0] }
+                command.insert(contentsOf: flags, at: first.lowerBound)
+            }
+        }
         var removed = IndexSet()
         var forwarding: (option: String, slots: Range<Int>)?
         var skipDriverOperand = false
         var frontend = ClangForwardedArguments()
         var preprocessor = ClangForwardedArguments()
         for i in command.indices where command[i] == "-Xcc" {
-            let wrapped = i > 0 && command[i - 1] == "-Xfrontend"
-            let value = i + (wrapped ? 2 : 1)
-            guard command.indices.contains(value) else { continue }
-            let slots = (wrapped ? i - 1 : i)..<(value + 1)
+            guard let slots = slots(at: i) else { continue }
+            let value = slots.upperBound - 1
             let argument = command[value]
             if argument == "-Xclang" || argument == "-Xpreprocessor" {
                 forwarding = (argument, slots)
@@ -842,7 +857,7 @@ struct NativePreviewBuildInputs {
                 || value.hasPrefix("--config-system-dir=")
         }
 
-        mutating func expand(_ command: ArraySlice<String>, driver: [String], directory: URL?) throws
+        mutating func expand(_ command: ArraySlice<String>, driver: [String], directory: URL?, linking: Bool = true) throws
             -> (head: [String], arguments: ArraySlice<String>) {
             guard command.contains(where: Self.isOption) else { return ([], command) }
             let executable = driver.first.map { URL(filePath: $0, relativeTo: directory) }
@@ -939,7 +954,7 @@ struct NativePreviewBuildInputs {
             // Within a file LLVM expands only --config= and @. Replaying the
             // separate spelling as a command-line option would load a new file.
             head = try options(head[...]) { _ in }
-            remaining += try options(tail[...]) { _ in }
+            if linking { remaining += try options(tail[...]) { _ in } }
             isolateForwardedOutputs(in: &head)
             isolateForwardedOutputs(in: &remaining)
             return (head, remaining[...])

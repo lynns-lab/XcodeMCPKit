@@ -13,15 +13,13 @@ struct NativeCodeSnippet: Decodable {
 
     // The native playground action can leave the summary empty and record
     // the interruption only in this request's diagnostic file.
-    static func nativeError(_ fields: [String: JSONValue], in directory: URL) -> JSONValue {
-        guard fields["summary"] == .string(""), case .string(let path) = fields["detailsPath"] else { return .object(fields) }
+    static func nativeSummary(_ summary: String, detailsPath: JSONValue?, in directory: URL) -> String {
+        guard summary.isEmpty, case .string(let path) = detailsPath else { return summary }
         let file = URL(filePath: path).resolvingSymlinksInPath()
         guard file.deletingLastPathComponent().path == directory.resolvingSymlinksInPath().path,
               let details = try? Data(contentsOf: file, options: .mappedIfSafe),
-              details.range(of: Data("PreviewsServices.XPCError.Kind.connectionInterrupted".utf8)) != nil else { return .object(fields) }
-        var fields = fields
-        fields["summary"] = .string("The connection to Xcode’s preview service was interrupted while running the snippet.")
-        return .object(fields)
+              details.range(of: Data("PreviewsServices.XPCError.Kind.connectionInterrupted".utf8)) != nil else { return summary }
+        return "The connection to Xcode’s preview service was interrupted while running the snippet."
     }
 
     func failure(_ cause: any Error, in directory: URL) -> JSONValue {
@@ -319,7 +317,7 @@ struct NativeCodeSnippet: Decodable {
         \(imports)
         \(Self.concurrencyAvailability)
         @_silgen_name("\(entry)_body")
-        @_spi(XcodeMCP) @_Concurrency.MainActor public func \(entry)_body() async throws {
+        @_spi(XcodeMCP) @_Concurrency::MainActor public func \(entry)_body() async throws {
 
         """
         let start = prelude.count(where: \.isNewline)
@@ -436,7 +434,6 @@ struct NativeCodeSnippet: Decodable {
     // Only temporary objects belong to the snippet. The selected source
     // and Swift sources compiled at link time can both have other outputs.
     private func removeAuxiliaryOutputs(from command: inout [String]) {
-        NativePreviewBuildInputs.removeImporterOutputs(from: &command)
         for index in command.indices.reversed() {
             if index > 0, command[index - 1] == "-Xcc" || command[index - 1] == "-Xllvm" { continue }
             if let count = NativePreviewBuildInputs.swiftAuxiliaryOutputOperands(command[index]),
@@ -504,6 +501,8 @@ struct NativeCodeSnippet: Decodable {
             let url = URL(filePath: physical, relativeTo: workingDirectory)
             return try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
         }
+        var configuration = NativePreviewBuildInputs.ClangConfiguration()
+        try NativePreviewBuildInputs.removeImporterOutputs(from: &command, directory: workingDirectory, tracking: &configuration)
         removeAuxiliaryOutputs(from: &command)
         for index in command.indices.reversed() {
             let option = command[index]
@@ -559,6 +558,7 @@ struct NativeCodeSnippet: Decodable {
             entry: entry, compiler: command, directory: directory, process: process)
         let start = Date()
         var moduleInputs = try session.prepareSnippetModules()
+        moduleInputs.formUnion(configuration.files)
         command += NativePreviewStaging.swiftModuleCaches(in: session.snippetModulesDirectory)
         let importCommand = command
         // Override only the selected source. Xcode's overlays may also map the SDK
@@ -685,7 +685,7 @@ struct NativeCodeSnippet: Decodable {
         let hasHashbang = bytes.starts(with: "#!".utf8)
         if hasHashbang { bytes.replaceSubrange(0..<2, with: "//".utf8) }
         // Isolating a binding can expose another initializer that reads it.
-        let annotation = "@_Concurrency.MainActor ".utf8
+        let annotation = "@_Concurrency::MainActor ".utf8
         let bindings = items.filter { $0.kind == "binding" }
         let globals = bindings.filter { item in
             !bytes[item.start...].starts(with: annotation)
@@ -695,7 +695,8 @@ struct NativeCodeSnippet: Decodable {
         // main.swift. An existing import there can have its own access level.
         let declaration = "\nimport _Concurrency\n".utf8
         let needsImport = errors.contains { error in
-            error.4.hasPrefix("unknown attribute '_Concurrency'")
+            (error.4.hasPrefix("unknown attribute '_Concurrency::MainActor'")
+                || error.4.hasPrefix("'MainActor' is not imported through module '_Concurrency'"))
                 && bindings.contains { $0.contains(error.1, line: error.2, column: error.3) }
         } && !bytes.suffix(declaration.count).elementsEqual(declaration)
         guard hasHashbang || !globals.isEmpty || needsImport else { return nil }

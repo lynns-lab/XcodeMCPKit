@@ -617,7 +617,7 @@ final class NativePreviewBuild {
 
             // Swift sends positional inputs to Clang first, then search paths,
             // frameworks, libraries, -Xlinker and -Xclang-linker.
-            NativePreviewBuildInputs.removeImporterOutputs(from: &command)
+            try NativePreviewBuildInputs.removeImporterOutputs(from: &command, directory: driverDirectory, tracking: &configuration)
             var swift: [LinkArgument] = []
             var runtime: [LinkArgument] = []
             var stableSanitizerABI = false

@@ -29,6 +29,7 @@ struct NativePreviewToolTests {
         import AppKit
         #endif
         #sourceLocation()
+        struct _Concurrency {}
         @available(macOS 10.0, *) public typealias Queue = DispatchQueue
         @_silgen_name("base") fileprivate func linkedBase() -> Int32
         """ : """
@@ -38,6 +39,7 @@ struct NativePreviewToolTests {
         internal import Foundation
         #endif
         @_implementationOnly import CoreFoundation
+        struct MainActor {}
         struct Task {}
         struct Swift {}
         struct Darwin {}
@@ -111,7 +113,11 @@ struct NativePreviewToolTests {
             let generated = root.appendingPathComponent("Client's Generated.swift")
             let extra = root.appendingPathComponent("Extra.swift")
             let bridge = root.appendingPathComponent("Link Bridge.h")
-            try Data("int bridgeValue(void);".utf8).write(to: bridge)
+            try Data("#if LINK_BRIDGE\nint bridgeValue(void);\n#endif".utf8).write(to: bridge)
+            try """
+            -DLINK_BRIDGE=1
+            -Xclang -dump-minimization-hints="<CFGDIR>/Link Records/Bridge.json"
+            """.write(to: root.appendingPathComponent("Bridge.cfg"), atomically: true, encoding: .utf8)
             try bridgeSource.write(to: implementation)
             try """
             @_cdecl("generated_value") public func linkedValue() -> Int32 {
@@ -132,6 +138,7 @@ struct NativePreviewToolTests {
                 "-Xclang-linker", "-fsanitize-coverage=trace-pc-guard",
                 "-Xclang-linker", "-flto=thin", "-Xclang-linker", "-fthin-link-bitcode=" + thinLink.path,
                 "-Xcc", "-Xclang=-header-include-file", "-Xcc", "-Xclang=" + strings.path,
+                "-Xfrontend", "-Xcc", "-Xfrontend", "--config=./Bridge.cfg",
                 "-D", "LINK_SETTING", generated.path, extra.lastPathComponent, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
                 "-Xlinker", "__info_plist", "-Xlinker", info.lastPathComponent, "-o", product.path]
             try """
@@ -304,7 +311,14 @@ struct NativePreviewToolTests {
         -emit-module-path="\(module.path)"
         """.write(to: compilerDirectory.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
         inputs += script ? ["-module-cache-path", records.path] : ["-Xcc", "-fmodules-cache-path=" + records.path]
-        if script { inputs += ["-Xcc", "-index-unit-output-path", "-Xcc", object.path] }
+        if script {
+            inputs += ["-Xcc", "-index-unit-output-path", "-Xcc", object.path]
+        } else {
+            try """
+            -Xclang -header-include-file -Xclang "<CFGDIR>/../Link Records/Headers.txt"
+            """.write(to: compilerDirectory.appendingPathComponent("Header.cfg"), atomically: true, encoding: .utf8)
+            inputs += ["-Xcc", "--config", "-Xcc", "./Header.cfg"]
+        }
         var target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
             linkerWorkingDirectory: root.path, objects: objects,
@@ -332,9 +346,9 @@ struct NativePreviewToolTests {
             #sourceLocation()
             import CoreFoundation
             import SQLite3
-            import struct Foundation.URL; await _Concurrency.Task.yield()
+            import struct Foundation.URL; await _Concurrency::Task.yield()
             CFRunLoopStop(CFRunLoopGetMain())
-            try await _Concurrency.Task.sleep(for: .milliseconds(10))
+            try await _Concurrency::Task.sleep(for: .milliseconds(10))
             #else
             import Excluded
             import UIKit
@@ -3143,6 +3157,37 @@ struct NativePreviewToolTests {
             #expect(description.contains("cleanup failed"))
             #expect(description.contains(identifier))
         }
+    }
+
+    @Test func snippetFallbackPreservesTheNativeInterruption() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let app = root.appendingPathComponent("Xcode.app")
+        try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/Frameworks/IDEFoundation.framework"),
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tool = NativePreviewTool(installation: try NativeXcodeInstallation(developerDirectory: app), snippetResultType: 0)
+        let input = Data(#"{"workspaceIdentifier":"workspace","sourceFilePath":"File.swift","purpose":"Compute","codeSnippet":"print(42)"}"#.utf8)
+        let details = root.appendingPathComponent("RunCodeSnippet-ErrorDetails.txt")
+        try Data("PreviewsServices.XPCError.Kind.connectionInterrupted".utf8).write(to: details)
+        let native = try JSONSerialization.data(withJSONObject: [
+            "type": "completed", "data": ["error": ["summary": "", "detailsPath": details.path]],
+        ])
+        let context = NativeToolContext(artifactsDirectory: root, artifactsRoot: root, conversationID: "snippet")
+        let stream = try await tool.runCodeSnippet(input: input, context: context) {
+            AsyncStream { continuation in
+                continuation.yield(native)
+                continuation.finish()
+            }
+        }
+        var events: [Data] = []
+        for await event in stream { events.append(event) }
+        let failure = try nativeTestJSON(#require(events.last))
+        #expect(try nativeTestField(failure, "type") == .string("error"))
+        #expect(try nativeTestField(failure, "data", "error", "detailsPath") == .string(details.path))
+        #expect(try nativeTestField(failure, "data", "error", "summary") == .string("""
+            This Xcode installation could not resolve the source, destination or build settings for the snippet.
+            The connection to Xcode’s preview service was interrupted while running the snippet.
+            """))
     }
 
     @Test(arguments: [1, 2])
