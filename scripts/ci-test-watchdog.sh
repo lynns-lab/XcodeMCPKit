@@ -14,10 +14,10 @@ RESUME_RECHECK_SECONDS=5
 
 log="$(mktemp -t ci-test-watchdog)"
 
-# Swift Testing captures stdout and stderr until a test completes. Give tests
-# with legitimately long child processes a direct progress channel that is
-# still included in the watchdog's observed log.
-CI_TEST_WATCHDOG_HEARTBEAT_FD=3 "$@" \
+# SwiftPM buffers test events when stdout is a pipe. Flush each event so
+# several healthy tests cannot look like a single stall. Keep fd 3 for
+# progress from long-running children whose output Swift Testing captures.
+NSUnbufferedIO=YES CI_TEST_WATCHDOG_HEARTBEAT_FD=3 "$@" \
     > >(tee -a "$log") \
     2>&1 \
     3> >(tee -a "$log") &
