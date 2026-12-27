@@ -303,6 +303,26 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.testPlan == "Integration")
     }
 
+    @Test func aLaterReloadGetsItsOwnDestinationWait() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections(destinationTimeout: .milliseconds(250))
+        let pending = try await selections.selection(in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations" { return ["totalDestinations": .number(.int(0))] }
+            return try await workspace.run(tool, arguments)
+        }
+        try await selections.apply(pending, in: "w1", run: workspace.run)
+        workspace.context.project = NSObject()
+        var loading = true
+        let next = try await selections.selection(in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations", loading {
+                loading = false
+                return ["totalDestinations": .number(.int(0))]
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(next.destination == "My Mac")
+    }
+
     @Test func aFirstPlanSwitchCanOutliveDestinationDiscovery() async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections(destinationTimeout: .zero)

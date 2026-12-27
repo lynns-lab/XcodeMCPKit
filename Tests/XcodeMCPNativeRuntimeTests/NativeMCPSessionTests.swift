@@ -132,6 +132,7 @@ struct NativeMCPSessionTests {
             #expect(execution.arguments == arguments)
             #expect(FileManager.default.fileExists(atPath: execution.context.artifactsDirectory.path))
             #expect(!execution.context.conversationID.isEmpty)
+            #expect(execution.context.isStandalone)
 
             let progress: JSONValue = .object(["progress": .number(.int(1)), "total": .number(.int(2)), "message": .string("Building")])
             try execution.emit("update", data: progress)
@@ -437,6 +438,7 @@ struct NativeMCPSessionTests {
             ]))
             let execution = try await harness.backend.nextExecution()
             #expect(execution.context.conversationID == "session-a")
+            #expect(!execution.context.isStandalone)
             #expect(execution.context.selection == NativeWorkspaceSelection(scheme: "App", destination: "My Mac"))
             try execution.complete(.object(["value": .bool(true)]))
 

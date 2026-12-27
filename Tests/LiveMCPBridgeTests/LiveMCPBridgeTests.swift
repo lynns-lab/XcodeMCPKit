@@ -183,6 +183,42 @@ struct NativeHostLiveTests {
         }
     }
 
+    @Test func standaloneHostDoesNotAdoptAnotherDestinationAfterASave() async throws {
+        let repository = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Destination-\(UUID())", isDirectory: true)
+        try FileManager.default.copyItem(at: repository.appendingPathComponent("Fixtures/PreviewVerifier/Platform"), to: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = directory.appendingPathComponent("PlatformPreviewFixture.xcodeproj")
+        try FileManager.default.removeItem(at: project.appendingPathComponent("xcshareddata"))
+        let settings = project.appendingPathComponent("project.pbxproj")
+        let original = try String(contentsOf: settings, encoding: .utf8)
+        let client = try await XcodeMCP(configuration: .init(transport: .nativeHost(), requestTimeout: .seconds(120)))
+        do {
+            let opened = try await client.callTool("XcodeOpenWorkspace", arguments: ["path": .string(project.path)])
+            let identifier = try #require(opened.structuredContent?["workspaceIdentifier"])
+            let scheme = try await client.callTool("XcodeSwitchScheme", arguments: [
+                "workspaceIdentifier": identifier, "schemeName": "CatalystPreviewFixture",
+            ])
+            try #require(!scheme.isError)
+            let catalyst: [String: MCPJSONValue] = ["workspaceIdentifier": identifier, "displayTitle": "My Mac (Mac Catalyst)"]
+            let selected = try await client.callTool("XcodeSwitchRunDestination", arguments: catalyst)
+            try #require(!selected.isError)
+            try original.replacingOccurrences(of: "SUPPORTS_MACCATALYST = YES;", with: "SUPPORTS_MACCATALYST = NO;")
+                .replacingOccurrences(of: "iphoneos iphonesimulator macosx", with: "iphoneos iphonesimulator")
+                .write(to: settings, atomically: true, encoding: .utf8)
+            let unavailable = try await client.callTool("XcodeListTargets", arguments: ["workspaceIdentifier": identifier])
+            #expect(unavailable.isError)
+            #expect(unavailable.text.contains("My Mac (Mac Catalyst)"))
+            try original.write(to: settings, atomically: true, encoding: .utf8)
+            let recovered = try await client.callTool("XcodeListRunDestinations", arguments: ["workspaceIdentifier": identifier])
+            #expect(recovered.structuredContent?["activeDestinationDisplayTitle"] == catalyst["displayTitle"])
+            await client.close()
+        } catch {
+            await client.close()
+            throw error
+        }
+    }
+
     @Test func standaloneHostProvidesTheDynamicCatalogAndClosesCleanly() async throws {
         let client = try await XcodeMCP(configuration: .init(transport: .nativeHost(), requestTimeout: .seconds(120)))
         do {

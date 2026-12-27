@@ -11,18 +11,21 @@ package struct NativeToolContext: Sendable {
     package let artifactsRoot: URL
     package let crashCacheRoot: URL
     package let conversationID: String
+    /// A directly launched host has one session and no broker to retain its choices.
+    let isStandalone: Bool
     /// The calling session's selection for a headless workspace operation.
     package let selection: NativeWorkspaceSelection?
     package let executionResource: NativeExecutionResource
     let executionScope: NativeExecutionOperations.Scope
 
-    package init(artifactsDirectory: URL, artifactsRoot: URL, conversationID: String,
+    package init(artifactsDirectory: URL, artifactsRoot: URL, conversationID: String, isStandalone: Bool = true,
                  selection: NativeWorkspaceSelection? = nil,
                  executionResource: NativeExecutionResource = NativeExecutionResource(), crashCacheRoot: URL? = nil) {
         self.artifactsDirectory = artifactsDirectory
         self.artifactsRoot = artifactsRoot
         self.crashCacheRoot = crashCacheRoot ?? artifactsRoot.appendingPathComponent("CrashCache", isDirectory: true)
         self.conversationID = conversationID
+        self.isStandalone = isStandalone
         self.selection = selection
         self.executionResource = executionResource
         executionScope = NativeExecutionOperations.Scope()
@@ -217,8 +220,9 @@ package final class NativeXcodeBackend: NativeToolBackend {
             requestWorkspaces[context.artifactsDirectory] = (identifier, schemeName, false, false)
             // The request holds the workspace's execution permit, so no other session's operation
             // runs between applying this session's selection and the action.
+            let requested = context.selection ?? (context.isStandalone ? selections.standaloneSelection(in: identifier) : nil)
             let reportsSelection = try await selections.prepare(
-                for: name, requested: context.selection, in: identifier
+                for: name, requested: requested, in: identifier
             ) { [self] tool, arguments in try await runInternal(tool, arguments: arguments, context: context) }
             requestWorkspaces[context.artifactsDirectory]?.reportsSelection = reportsSelection
         }
@@ -270,11 +274,14 @@ package final class NativeXcodeBackend: NativeToolBackend {
             try await runInternal(tool, arguments: arguments, context: context)
         }
         let selection: NativeWorkspaceSelection?
+        let workspace: String
         // Opening or creating a workspace runs under its permit or exclusively in the process, so
         // the new workspace's selection can be read for the session that opened it.
-        if name == "XcodeOpenWorkspace" || name == "XcodeNewProject" {
+        let opening = name == "XcodeOpenWorkspace" || name == "XcodeNewProject"
+        if opening {
             guard case .object(let fields)? = output,
                   let identifier = NativeWorkspaceSelection.string(fields["workspaceIdentifier"]) else { return [:] }
+            workspace = identifier
             do { selection = try await selections.selection(in: identifier, run: run) }
             catch {
                 // The session must choose its selection before its operations run.
@@ -282,6 +289,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
                 selection = .unknown
             }
         } else if let request = requestWorkspaces[context.artifactsDirectory] {
+            workspace = request.identifier
             requestWorkspaces[context.artifactsDirectory]?.finished = true
             var fields: [String: JSONValue]?
             if case .object(let object)? = output { fields = object }
@@ -290,6 +298,9 @@ package final class NativeXcodeBackend: NativeToolBackend {
                 reportsSelection: request.reportsSelection, requestedScheme: request.schemeName, in: request.identifier, run: run)
         } else {
             return [:]
+        }
+        if context.isStandalone, let selection {
+            selections.recordStandaloneSelection(selection, in: workspace, opening: opening)
         }
         return selection.map { [NativeWorkspaceSelection.metadataKey: $0.json] } ?? [:]
     }

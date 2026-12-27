@@ -195,9 +195,10 @@ package actor NativeMCPSession {
                 try? FileManager.default.removeItem(at: directory)
             }
         }
+        let caller = NativeWorkspaceSelection.string(metadata[Self.conversationKey])
         let context = NativeToolContext(
             artifactsDirectory: directory, artifactsRoot: artifactsRoot,
-            conversationID: NativeWorkspaceSelection.string(metadata[Self.conversationKey]) ?? conversationID,
+            conversationID: caller ?? conversationID, isStandalone: caller == nil,
             selection: NativeWorkspaceSelection(json: metadata[NativeWorkspaceSelection.metadataKey]),
             executionResource: resource, crashCacheRoot: crashCacheRoot)
         return try await NativeExecutionOperations.$scope.withValue(context.executionScope) {
