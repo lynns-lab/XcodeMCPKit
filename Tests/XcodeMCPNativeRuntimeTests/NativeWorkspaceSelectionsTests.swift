@@ -151,6 +151,23 @@ struct NativeWorkspaceSelectionsTests {
         #expect(selections.cachedSelection(in: "w1") == session)
     }
 
+    @Test(arguments: [true, false])
+    func aReplacementSchemeCanResetThePlanDuringRestoration(switchFails: Bool) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let desired = NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Integration")
+        try await selections.apply(desired, in: "w1") { tool, arguments in
+            if tool == "XcodeSwitchTestPlan", workspace.context.scheme == nil {
+                workspace.context.scheme = NSObject()
+                if switchFails { throw NativeToolExecutionError(message: "No active scheme") }
+                return ["activeTestPlanName": .string("Integration")]
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(workspace.testPlan == "Integration")
+        #expect(selections.cachedSelection(in: "w1") == desired)
+    }
+
     @Test func aRejectedDestinationCannotBeConfirmedByItsTitleAlone() async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
@@ -649,6 +666,23 @@ struct NativeWorkspaceSelectionsTests {
             }
         #expect(readsBeforeSwitch == 1)
         #expect(selected?.destination == expected)
+    }
+
+    @Test(arguments: [false, true])
+    func anExplicitSwitchWaitsForCandidatesBeforeRunning(hasSelection: Bool) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let requested = hasSelection ? try await selections.selection(in: "w1", run: workspace.run) : nil
+        workspace.context.project = NSObject()
+        var reads = 0
+        _ = try await selections.prepare(for: "XcodeSwitchRunDestination", requested: requested, in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations" {
+                reads += 1
+                return ["totalDestinations": .number(.int(reads == 1 ? 0 : 2))]
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(reads > 1)
     }
 
     @Test func aSuccessfulDestinationSwitchWaitsForTheReloadedList() async throws {

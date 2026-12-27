@@ -249,11 +249,25 @@ final class NativeWorkspaceSelections {
     func prepare(for tool: String, requested: NativeWorkspaceSelection?, in workspace: String,
                  run: Run) async throws -> Bool {
         guard tool != "XcodeCloseWorkspace" else { return false }
+        let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
+        while true {
+            let reports = try await applySelection(for: tool, requested: requested, in: workspace, run: run, until: deadline)
+            // Xcode rejects an explicit destination while the scheme's list is
+            // empty. A populated list is sufficient even without a default.
+            guard tool == "XcodeSwitchRunDestination", let current = states[workspace]?.active,
+                  current.destinationsEmpty, !current.context.hasNoBuildables,
+                  states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else { return reports }
+            try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: false)
+            states[workspace]?.active = nil
+        }
+    }
+
+    private func applySelection(for tool: String, requested: NativeWorkspaceSelection?, in workspace: String,
+                                run: Run, until deadline: ContinuousClock.Instant) async throws -> Bool {
         do {
             if tool == "XcodeSwitchRunDestination", requested?.isUnknown != true {
                 if let requested {
-                    try await restore(requested, in: workspace, run: run, until: .now.advanced(by: destinationTimeout),
-                                      ignoring: [\.destination])
+                    try await restore(requested, in: workspace, run: run, until: deadline, ignoring: [\.destination])
                     return cachedSelection(in: workspace) == requested
                 }
                 _ = try await selection(in: workspace, run: run, waitForDefault: false)
@@ -263,7 +277,6 @@ final class NativeWorkspaceSelections {
             return true
         } catch let error where Self.selectionTools.contains(tool) && !(error is CancellationError) {
             if tool == "XcodeSwitchRunDestination" || tool == "XcodeSwitchTestPlan" {
-                let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
                 if let requested, !requested.isUnknown {
                     // The plan and destination may both have disappeared.
                     // Repair them independently, always in the original scheme.
@@ -448,16 +461,17 @@ final class NativeWorkspaceSelections {
                     states[workspace]?.pendingDestination = nil
                     do {
                         _ = try await run(step.tool, ["workspaceIdentifier": .string(workspace), step.argument: .string(value)])
-                    } catch let error as NativeToolExecutionError where destination {
+                    } catch let error as NativeToolExecutionError {
+                        // A replacement scheme can invalidate a plan or a
+                        // destination while Xcode is applying it.
                         failure = error
                     }
                 }
                 states[workspace]?.active = nil
                 current = try await currentSelection(in: workspace, run: run, until: deadline)
                 if current.value[keyPath: step.part] == value { continue }
-                if destination, !current.context.hasNoBuildables,
-                   previous.destinationsEmpty || current.destinationsEmpty
-                    || previous.context.scheme !== current.context.scheme || previous.context.project !== current.context.project { continue }
+                if previous.context.scheme !== current.context.scheme || previous.context.project !== current.context.project { continue }
+                if destination, !current.context.hasNoBuildables, previous.destinationsEmpty || current.destinationsEmpty { continue }
                 if let failure { throw failure }
                 throw NativeToolExecutionError(message: "This session's \(step.kind) '\(value)' could not be "
                     + "selected; Xcode selected \(current.value[keyPath: step.part].map { "'\($0)'" } ?? "none"). "
