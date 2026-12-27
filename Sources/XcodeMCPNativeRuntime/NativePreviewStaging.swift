@@ -783,15 +783,22 @@ enum NativePreviewStaging {
                 if option == "-mllvm" {
                     llvm.append((value, [start, index]))
                 } else if NativePreviewBuild.Target.linkOutputOptions.contains(option) {
-                    let path = option == "-o" ? output.path : option == "-install_name" ? installName ?? value
-                        : directory.appendingPathComponent(URL(filePath: value).lastPathComponent).path
                     // This may be Swift's only input. Clang checks positional
                     // paths for existence before ld sees the output option.
                     let positional = swift && bare && destination == .driver
-                    if positional && option != "-install_name" && option != "-o" {
-                        try Data().write(to: URL(filePath: path), options: .withoutOverwriting)
+                    switch option {
+                    case "-o": staged[index]?.value = output.path
+                    case "-install_name": staged[index]?.value = installName ?? value
+                    case "-cache_path_lto", "-cache_dir":
+                        // ld may also prune existing files in its cache.
+                        let cache = directory.appendingPathComponent("LinkCache-\(start)", isDirectory: true)
+                        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+                        staged[index]?.value = cache.path
+                    default:
+                        let file = directory.appendingPathComponent(URL(filePath: value).lastPathComponent)
+                        if positional { try Data().write(to: file, options: .withoutOverwriting) }
+                        staged[index]?.value = file.path
                     }
-                    staged[index]?.value = path
                     if bare && !positional { staged[index]?.destination = original[start].destination }
                 } else if option == "-filelist" {
                     var entries: [String] = []

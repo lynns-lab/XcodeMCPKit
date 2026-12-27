@@ -177,7 +177,8 @@ final class NativePreviewBuild {
         }
 
         static let linkOutputOptions: Set<String> = [
-            "-o", "-install_name", "-dependency_info", "-object_path_lto", "-map", "-trace_symbol_layout_file", "-dot",
+            "-o", "-install_name", "-dependency_info", "-object_path_lto", "-cache_path_lto", "-cache_dir",
+            "-map", "-trace_symbol_layout_file", "-dot",
         ]
         static let driverOptions: Set<String> = [
             "-target", "-target-variant", "-arch", "-isysroot", "--sysroot", "-sdk", "-module-name", "-resource-dir",
@@ -196,6 +197,7 @@ final class NativePreviewBuild {
             if driverOptions.contains(option) { return 1 }
             return switch option {
             case "-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
+                 "-prune_interval_lto", "-prune_after_lto", "-max_relative_cache_size_lto",
                  "-u", "-U", "-undefined", "-mllvm", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
                  "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant", "-add_ast_path", "-e", "-init", "-image_suffix",
                  "-compatibility_version", "-current_version", "-dylib_compatibility_version", "-dylib_current_version",

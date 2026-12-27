@@ -20,7 +20,11 @@ struct NativePreviewToolTests {
         try FileManager.default.createDirectory(at: compilerDirectory, withIntermediateDirectories: true)
         let source = root.appendingPathComponent("App.swift")
         let original = "fileprivate let base = 40\n" + (script ? """
+        #sourceLocation(file: "Generated Imports.swift", line: 100)
         fileprivate import Foundation
+        public import Dispatch
+        #sourceLocation()
+        @available(macOS 10.0, *) public typealias Queue = DispatchQueue
         @_silgen_name("base") fileprivate func linkedBase() -> Int32
         """ : """
         #if os(iOS)
@@ -124,9 +128,11 @@ struct NativePreviewToolTests {
                 "-Xlinker", "__info_plist", "-Xlinker", info.lastPathComponent, "-o", product.path]
             try """
             #!/usr/bin/swift
+            #sourceLocation(file: "Generated.swift", line: 100)
             let initial = makeValue()
             var addition = initial
             let derived = addition
+            #sourceLocation()
             """.write(to: main, atomically: true, encoding: .utf8)
             try """
             private import Foundation
@@ -279,7 +285,9 @@ struct NativePreviewToolTests {
             codeSnippet: """
             #if os(macOS)
             import class AppKit.NSApplication
+            #sourceLocation(file: "Snippet.swift", line: 70)
             import Dispatch
+            #sourceLocation()
             import CoreFoundation
             import struct Foundation.URL; await _Concurrency.Task.yield()
             CFRunLoopStop(CFRunLoopGetMain())
@@ -777,7 +785,7 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", library.path])
         try Data(#"int puts(const char *); int preview_fixture_value(void); int main(void) { puts("linked"); return preview_fixture_value() != 42; }"#.utf8)
             .write(to: source)
-        let optimizations = option == "-Xlinker" ? ["-flto"] : []
+        let optimizations = option == "-Xlinker" ? ["-flto"] : option == "-Wl" ? ["-flto=thin"] : []
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang"] + optimizations + ["-c", source.path, "-o", main.path])
         let list = option != "-map"
         let operand = root.appendingPathComponent(list ? "Host's List.LinkFileList" : "Host \\ original.map")
@@ -789,6 +797,7 @@ struct NativePreviewToolTests {
         let product = root.appendingPathComponent("Host")
         try original.write(to: product)
         let report = root.appendingPathComponent("Host.opt.yaml")
+        let cache = root.appendingPathComponent("Build Cache", isDirectory: true)
         var commandLine = ["swiftc", "-sdk", sdk, "-target", NativePreviewPlatform.macOS.triple] + runtime + inputs
         commandLine += ["-L", root.path, "-location", "-o", product.path]
         switch option {
@@ -798,6 +807,8 @@ struct NativePreviewToolTests {
                             "-Xclang-linker", "-Wl,-mllvm," + report.path]
             commandLine += ["--", "-L" + libraryDirectory.path, "-Xlinker", "-filelist", "-Xlinker", operand.path]
         case "-Wl":
+            try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: false)
+            commandLine += ["-Xclang-linker", "-Wl,-cache_path_lto," + cache.path + ",-prune_interval_lto,0,-prune_after_lto,3600,-max_relative_cache_size_lto,25"]
             commandLine += ["-driver-filelist-threshold", "1", "--", "-Wl,-image_suffix,_debug,-filelist," + operand.path]
         case "-Xarch":
             commandLine += ["--", "-Xarch_arm64", "-Wl,-filelist," + operand.path]
@@ -823,6 +834,7 @@ struct NativePreviewToolTests {
         #expect(plan.contains("-Xlinker -why_load"))
         _ = try await process.xcrun(["--sdk", "macosx"] + command)
         if option == "-Xlinker" { #expect(try Data(contentsOf: report) == original) }
+        if option == "-Wl" { #expect(try FileManager.default.contentsOfDirectory(atPath: cache.path).isEmpty) }
         #expect(try Data(contentsOf: product) == original)
         #expect(try await previewBinaryOutput(output.path, []) == "linked\n")
         #expect(try Data(contentsOf: operand) == original)
@@ -1267,6 +1279,8 @@ struct NativePreviewToolTests {
         let result = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let program = try await snippet.build(source: coreSource, selection: commandLine,
                 platform: .macOS, directory: directory, process: process)
+            let symbols = try NativePreviewBinary.previewSymbols(in: [program.executable])
+            #expect(!symbols.registryNames.isEmpty == forceLoad)
             return try await process.run(program.executable.path, [], directory: directory)
         }
         #expect(result.hasPrefix("22 "))
