@@ -117,6 +117,7 @@ struct NativePreviewToolTests {
                 "-explicit-module-build", "-module-cache-path", records.path, "-driver-force-response-files", "-explicit-auto-linking",
                 "-Xfrontend", "-Xllvm", "-Xfrontend", "-save-ir=" + records.appendingPathComponent("Link.ll").path,
                 "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path, "-l", "stdc++",
+                "-Xclang-linker", "-fsanitize-coverage=trace-pc-guard",
                 "-Xclang-linker", "-flto=thin", "-Xclang-linker", "-fthin-link-bitcode=" + thinLink.path,
                 "-Xcc", "-Xclang=-header-include-file", "-Xcc", "-Xclang=" + strings.path,
                 "-D", "LINK_SETTING", generated.path, extra.lastPathComponent, "-link-objc-runtime", "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
@@ -152,7 +153,7 @@ struct NativePreviewToolTests {
             let base = root.appendingPathComponent("Base.c")
             try "extern int preview_fixture_value(void), generated_value(void); int base(void) { return preview_fixture_value() + generated_value() - 42; }"
                 .write(to: base, atomically: true, encoding: .utf8)
-            let autolink = ["-c", base.path, "-Xclang", "--linker-option=-lSupport"]
+            let autolink = ["-c", base.path, "-fsanitize-coverage=trace-pc-guard", "-Xclang", "--linker-option=-lSupport"]
             for (name, options) in [("Base", autolink), ("Merged", ["-r", "-nostdlib", root.appendingPathComponent("Base.o").path])] {
                 let command = ["clang", "-target", NativePreviewPlatform.macOS.triple] + options + ["-o", root.appendingPathComponent(name + ".o").path]
                 try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + command)
@@ -776,7 +777,8 @@ struct NativePreviewToolTests {
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", library.path])
         try Data(#"int puts(const char *); int preview_fixture_value(void); int main(void) { puts("linked"); return preview_fixture_value() != 42; }"#.utf8)
             .write(to: source)
-        try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-c", source.path, "-o", main.path])
+        let optimizations = option == "-Xlinker" ? ["-flto"] : []
+        try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang"] + optimizations + ["-c", source.path, "-o", main.path])
         let list = option != "-map"
         let operand = root.appendingPathComponent(list ? "Host's List.LinkFileList" : "Host \\ original.map")
         let original = Data((list ? main.path + "\n" : "existing map").utf8)
@@ -786,10 +788,14 @@ struct NativePreviewToolTests {
         let runtime = list ? ["-no-link-objc-runtime", "-link-objc-runtime"] : ["-link-objc-runtime", "-no-link-objc-runtime"]
         let product = root.appendingPathComponent("Host")
         try original.write(to: product)
+        let report = root.appendingPathComponent("Host.opt.yaml")
         var commandLine = ["swiftc", "-sdk", sdk, "-target", NativePreviewPlatform.macOS.triple] + runtime + inputs
         commandLine += ["-L", root.path, "-location", "-o", product.path]
         switch option {
         case "-Xlinker":
+            try original.write(to: report)
+            commandLine += ["-Xlinker", "-mllvm", "-Xlinker", "-lto-pass-remarks-output",
+                            "-Xclang-linker", "-Wl,-mllvm," + report.path]
             commandLine += ["--", "-L" + libraryDirectory.path, "-Xlinker", "-filelist", "-Xlinker", operand.path]
         case "-Wl":
             commandLine += ["-driver-filelist-threshold", "1", "--", "-Wl,-image_suffix,_debug,-filelist," + operand.path]
@@ -816,6 +822,7 @@ struct NativePreviewToolTests {
         #expect(plan.contains("-fobjc-link-runtime") == list)
         #expect(plan.contains("-Xlinker -why_load"))
         _ = try await process.xcrun(["--sdk", "macosx"] + command)
+        if option == "-Xlinker" { #expect(try Data(contentsOf: report) == original) }
         #expect(try Data(contentsOf: product) == original)
         #expect(try await previewBinaryOutput(output.path, []) == "linked\n")
         #expect(try Data(contentsOf: operand) == original)

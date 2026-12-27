@@ -1025,7 +1025,8 @@ struct NativeCodeSnippet: Decodable {
     private func isClangRuntimeOption(_ flag: String) -> Bool {
         guard flag.hasPrefix("-") else { return false }
         switch flag.prefix(while: { $0 != "=" }) {
-        case "-fsanitize", "-fno-sanitize", "-fsanitize-link-runtime", "-fno-sanitize-link-runtime",
+        case "-fsanitize", "-fno-sanitize", "-fsanitize-coverage", "-fno-sanitize-coverage",
+             "-fsanitize-link-runtime", "-fno-sanitize-link-runtime",
              "-fsanitize-minimal-runtime", "-fno-sanitize-minimal-runtime", "-shared-libsan", "-static-libsan",
              "-coverage", "--coverage", "-fprofile-arcs", "-fno-profile-arcs", "-fprofile-instr-generate",
              "-fno-profile-instr-generate", "-fprofile-generate", "-fno-profile-generate", "-fcs-profile-generate":

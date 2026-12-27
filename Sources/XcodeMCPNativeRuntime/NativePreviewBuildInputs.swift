@@ -50,36 +50,42 @@ struct NativePreviewBuildInputs {
     private static let llvmOutputOptions: Set<Substring> = [
         "stack-usage-file", "info-output-file", "save-ir", "save-irgen", "save-sil", "sil-stats-output-file",
         "as-secure-log-file", "ir-dump-directory", "module-summary-dot-file", "print-on-crash-path",
-        "lowertypetests-write-summary", "wholeprogramdevirt-write-summary",
+        "lowertypetests-write-summary", "wholeprogramdevirt-write-summary", "lto-pass-remarks-output", "lto-stats-file",
     ]
+
+    typealias ForwardedArgument = (value: String, slots: [Int])
+
+    static func llvmOutputSlots(in values: [ForwardedArgument]) -> IndexSet {
+        var removed = IndexSet()
+        var options = values.makeIterator()
+        while let argument = options.next() {
+            let name = argument.value.drop(while: { $0 == "-" }).prefix { $0 != "=" }
+            guard llvmOutputOptions.contains(name) else { continue }
+            if name.endIndex == argument.value.endIndex {
+                guard let path = options.next() else { continue }
+                removed.formUnion(IndexSet(path.slots))
+            }
+            removed.formUnion(IndexSet(argument.slots))
+        }
+        return removed
+    }
 
     // LLVM sees one stream even when the option and its path came through
     // different forwarding flags. Keep the original slots so other arguments
     // (including the rest of a comma-separated -Wp list) stay in place.
     static func isolateForwardedOutputs(in command: inout [String], assemblerLog: URL? = nil) {
         guard command.contains(where: { $0 == "-Xllvm" || $0 == "-mllvm" || $0.hasPrefix("-mllvm=")
-            || $0.hasPrefix("-Xclang=-mllvm") || ($0.hasPrefix("-Wp,") && $0.contains("mllvm"))
+            || $0.hasPrefix("-Xclang=-mllvm") || $0.hasPrefix("-Xclangas=-mllvm")
+            || ($0.hasPrefix("-Wp,") && $0.contains("mllvm"))
             || (assemblerLog != nil && $0.hasPrefix("-") && $0.contains("-as-secure-log-file")) }) else { return }
-        typealias Argument = (value: String, slots: [Int])
         var removed = IndexSet()
         var lists: [(slots: [Int], parts: Range<Int>)] = []
         let originalCount = command.count
-        func discardOutputs(_ values: [Argument]) {
-            var options = values.makeIterator()
-            while let argument = options.next() {
-                let name = argument.value.drop(while: { $0 == "-" }).prefix { $0 != "=" }
-                guard llvmOutputOptions.contains(name) else { continue }
-                removed.formUnion(IndexSet(argument.slots))
-                if name.endIndex == argument.value.endIndex, let path = options.next() {
-                    removed.formUnion(IndexSet(path.slots))
-                }
-            }
-        }
-        func collect(_ arguments: some Sequence<Argument>) -> [Argument] {
-            var preprocessor: [Argument] = []
-            var frontend: [Argument] = []
-            var llvm: [Argument] = []
-            var forwarded: [Substring: [Argument]] = [:]
+        func collect(_ arguments: some Sequence<ForwardedArgument>) -> [ForwardedArgument] {
+            var preprocessor: [ForwardedArgument] = []
+            var frontend: [ForwardedArgument] = []
+            var llvm: [ForwardedArgument] = []
+            var forwarded: [Substring: [ForwardedArgument]] = [:]
             var iterator = arguments.makeIterator()
             while let argument = iterator.next() {
                 let value = argument.value
@@ -101,29 +107,31 @@ struct NativePreviewBuildInputs {
                 }
                 let option = value.prefix { $0 != "=" }
                 switch option {
-                case "-Xllvm", "-mllvm", "-Xfrontend", "-Xcc", "-Xclang", "-Xpreprocessor", "-Xclang-linker", "-Xlinker": break
+                case "-Xllvm", "-mllvm", "-Xfrontend", "-Xcc", "-Xclang", "-Xclangas", "-Xpreprocessor", "-Xclang-linker", "-Xlinker": break
                 default: guard option.hasPrefix("-Xarch_") else { continue }
                 }
-                let operand: Argument
+                let operand: ForwardedArgument
                 if option.endIndex != value.endIndex {
                     operand = (String(value[value.index(after: option.endIndex)...]), argument.slots)
                 } else if let next = iterator.next() {
                     operand = (next.value, argument.slots + next.slots)
                 } else { continue }
                 switch option {
+                case "-Xlinker": continue // Filtered after the drivers combine their linker arguments.
                 case "-Xllvm", "-mllvm": llvm.append(operand)
                 case "-Xfrontend", "-Xclang": frontend.append(operand)
                 case "-Xpreprocessor": preprocessor.append(operand)
                 default: forwarded[option, default: []].append(operand)
                 }
             }
-            for values in forwarded.values { discardOutputs(collect(values)) }
+            for values in forwarded.values { removed.formUnion(llvmOutputSlots(in: collect(values))) }
             // The drivers put forwarded frontend arguments before their
             // own LLVM options. Clang passes preprocessor arguments first.
             if preprocessor.isEmpty && frontend.isEmpty { return llvm }
             return collect(preprocessor + frontend) + llvm
         }
-        discardOutputs(collect(command.enumerated().lazy.map { (value: $0.element, slots: [$0.offset]) }))
+        let llvm = collect(command.enumerated().lazy.map { (value: $0.element, slots: [$0.offset]) })
+        removed.formUnion(llvmOutputSlots(in: llvm))
         for list in lists.reversed() {
             let kept = list.parts.filter { !removed.contains($0) }
             if kept.isEmpty { removed.formUnion(IndexSet(list.slots)) }

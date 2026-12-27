@@ -750,6 +750,7 @@ enum NativePreviewStaging {
         var lists: [(file: URL, entries: [String])] = []
         var remaining: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
         var options: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
+        var llvm: [NativePreviewBuildInputs.ForwardedArgument] = []
         let suffixes = NativePreviewBuild.Target.imageSuffixes(in: original.map(\.value))
         for index in original.indices.dropFirst() {
             let value = original[index].value
@@ -779,7 +780,9 @@ enum NativePreviewStaging {
             }
             if let start = options.removeValue(forKey: layer) {
                 let option = original[start].value
-                if NativePreviewBuild.Target.linkOutputOptions.contains(option) {
+                if option == "-mllvm" {
+                    llvm.append((value, [start, index]))
+                } else if NativePreviewBuild.Target.linkOutputOptions.contains(option) {
                     let path = option == "-o" ? output.path : option == "-install_name" ? installName ?? value
                         : directory.appendingPathComponent(URL(filePath: value).lastPathComponent).path
                     // This may be Swift's only input. Clang checks positional
@@ -805,7 +808,7 @@ enum NativePreviewStaging {
                     staged[start] = nil
                     staged[index] = nil
                 }
-            } else if NativePreviewBuild.Target.linkOutputOptions.contains(value) || value == "-filelist"
+            } else if NativePreviewBuild.Target.linkOutputOptions.contains(value) || value == "-filelist" || value == "-mllvm"
                         || NativePreviewBuild.Target.fileOptions.contains(value) || NativePreviewBuild.Target.frameworkOptions.contains(value) {
                 options[layer] = index
             } else if let option = NativePreviewBuild.Target.libraryOption(for: value) {
@@ -821,6 +824,9 @@ enum NativePreviewStaging {
         if let index = options.values.first(where: { NativePreviewBuild.Target.linkOutputOptions.contains(original[$0].value) }) {
             throw NativeRuntimeError.unsupportedContract("Could not identify the output path for \(original[index].value) in \(target.buildableName).")
         }
+        // Swift, Clang and architecture-specific flags can supply different
+        // halves of the same LTO option. ld receives one ordered stream.
+        for index in NativePreviewBuildInputs.llvmOutputSlots(in: llvm) { staged[index] = nil }
         // Decide after removing complete option/operand pairs. Use the first
         // slot seen by ld unless Swift would otherwise lose its only input.
         let needsSwiftInput = swift && !staged.contains { $0?.swiftInput != nil }
