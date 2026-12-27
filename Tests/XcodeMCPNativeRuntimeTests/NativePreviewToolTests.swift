@@ -2044,6 +2044,8 @@ struct NativePreviewToolTests {
             in: products, linkedImages: [try #require(target.outputURL).resolvingSymlinksInPath(): linked], environment: nativeEnvironment)
         try NativePreviewStaging.copyFrameworkDependencies(dependencies, into: products)
         let libraries = try NativePreviewStaging.registryLibraries(in: app, previewLibraries: [image], products: products)
+        #expect(libraries.contains { $0.lastPathComponent == dependencyBinary.lastPathComponent })
+        _ = try NativePreviewBinary.previewSymbols(in: libraries)
         let paths = try NativePreviewStaging.libraryPaths(in: app, previewLibraries: [image], registryLibraries: libraries,
             sourceOutput: image, products: products)
         #expect(paths == ["../Products/" + products.lastPathComponent + "/XcodeMCPPreviewSource.dylib"])
