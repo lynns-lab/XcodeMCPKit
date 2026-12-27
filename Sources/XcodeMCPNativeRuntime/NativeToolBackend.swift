@@ -73,7 +73,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
     private let previewTool: NativePreviewTool
     private let selections: NativeWorkspaceSelections
     /// The headless workspace of each running request, by its artifacts directory.
-    private var requestWorkspaces: [URL: (identifier: String, reportsSelection: Bool, finished: Bool)] = [:]
+    private var requestWorkspaces: [URL: (identifier: String, schemeName: String?, reportsSelection: Bool, finished: Bool)] = [:]
     private var actions: [String: NativeActionClass] = unsafe [:]
     private var tools: [String: NativeTool] = [:]
     private var previewBuildInvalidations: [URL: String?] = [:]
@@ -212,7 +212,9 @@ package final class NativeXcodeBackend: NativeToolBackend {
             try await workspaces.prepareDebugger(for: identifier)
         }
         if tool.acceptsWorkspaceIdentifier, case .string(let identifier) = arguments["workspaceIdentifier"] {
-            requestWorkspaces[context.artifactsDirectory] = (identifier, false, false)
+            // XcodeSwitchScheme returns only the short name, even for a qualified request.
+            let schemeName = NativeWorkspaceSelection.string(arguments["schemeName"])
+            requestWorkspaces[context.artifactsDirectory] = (identifier, schemeName, false, false)
             // The request holds the workspace's execution permit, so no other session's operation
             // runs between applying this session's selection and the action.
             let reportsSelection = try await selections.prepare(
@@ -285,7 +287,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
             if case .object(let object)? = output { fields = object }
             selection = await selections.finish(
                 name, changesWorkspace: tools[name]?.requiresPreviewBuildInvalidation ?? true, output: fields,
-                reportsSelection: request.reportsSelection, in: request.identifier, run: run)
+                reportsSelection: request.reportsSelection, requestedScheme: request.schemeName, in: request.identifier, run: run)
         } else {
             return [:]
         }

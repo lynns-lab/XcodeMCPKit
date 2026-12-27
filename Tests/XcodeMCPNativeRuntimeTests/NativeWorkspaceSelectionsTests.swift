@@ -66,6 +66,10 @@ struct NativeWorkspaceSelectionsTests {
                 if argument("displayTitle") != unavailableDestination { destination = argument("displayTitle") }
                 return ["activeDestinationDisplayTitle": .string(destination)]
             case "XcodeSwitchTestPlan":
+                if let index = duplicatePlanPaths.firstIndex(of: argument("testPlanName")) {
+                    duplicatePlanPaths.swapAt(0, index)
+                    return ["activeTestPlanName": .string(testPlan), "activeTestPlanPath": .string(argument("testPlanName"))]
+                }
                 testPlan = argument("testPlanName")
                 return ["activeTestPlanName": .string(testPlan)]
             default:
@@ -340,6 +344,41 @@ struct NativeWorkspaceSelectionsTests {
         #expect(selections.cachedSelection(in: "w1") == NativeWorkspaceSelection(scheme: "App", testPlan: "Unit"))
     }
 
+    @Test func aSchemeReplacedDuringDiscoveryDoesNotBecomeTheSessionsChoice() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let selected = await selections.finish("XcodeSwitchScheme", changesWorkspace: true,
+            output: ["activeSchemeName": .string("App")], reportsSelection: true, in: "w1") { tool, arguments in
+                if tool == "XcodeListRunDestinations", workspace.scheme == "App" {
+                    workspace.scheme = "Tool"
+                    return ["totalDestinations": .number(.int(0))]
+                }
+                return try await workspace.run(tool, arguments)
+            }
+        #expect(selected == .unknown)
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "BuildProject", requested: selected, in: "w1", run: workspace.run)
+        }
+    }
+
+    @Test func anExplicitDestinationDoesNotWaitForADefault() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        _ = try await selections.selection(in: "w1", run: workspace.run)
+        let expected = "My Mac (Mac Catalyst)"
+        var readsBeforeSwitch = 0
+        let selected = await selections.finish("XcodeSwitchRunDestination", changesWorkspace: true,
+            output: ["activeDestinationDisplayTitle": .string(expected)], reportsSelection: true, in: "w1") { tool, arguments in
+                if tool == "XcodeListRunDestinations", workspace.destination != expected {
+                    readsBeforeSwitch += 1
+                    if readsBeforeSwitch == 1 { return ["totalDestinations": .number(.int(2))] }
+                }
+                return try await workspace.run(tool, arguments)
+            }
+        #expect(readsBeforeSwitch == 1)
+        #expect(selected?.destination == expected)
+    }
+
     @Test func aSuccessfulDestinationSwitchWaitsForTheReloadedList() async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
@@ -445,11 +484,22 @@ struct NativeWorkspaceSelectionsTests {
         #expect(selection.scheme == "App (iOS)")
         #expect(selection.testPlan == "/A/Unit.xctestplan")
 
+        // A reload went back to A after Xcode switched to B.
+        let selected = await selections.finish("XcodeSwitchTestPlan", changesWorkspace: true,
+            output: ["activeTestPlanName": .string("Unit"), "activeTestPlanPath": .string("/B/Unit.xctestplan")],
+            reportsSelection: true, in: "w1", run: workspace.run)
+        #expect(selected?.testPlan == "/B/Unit.xctestplan")
+        #expect(workspace.duplicatePlanPaths.first == "/B/Unit.xctestplan")
+
         // Another session's scheme of the same name in the other project is restored too.
         try await selections.apply(
             NativeWorkspaceSelection(scheme: "App (Mac)", destination: "My Mac", testPlan: "/A/Unit.xctestplan"),
             in: "w1", run: workspace.run)
         #expect(workspace.scheme == "App (Mac)")
+        let other = await selections.finish("XcodeSwitchScheme", changesWorkspace: true,
+            output: ["activeSchemeName": .string("App")], reportsSelection: true, requestedScheme: "App (iOS)",
+            in: "w1", run: workspace.run)
+        #expect(other == .unknown)
     }
 
     @Test func aClosedWorkspaceIsReadAgainWhenReopened() async throws {
