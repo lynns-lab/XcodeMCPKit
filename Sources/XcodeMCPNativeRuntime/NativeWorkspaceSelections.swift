@@ -205,9 +205,9 @@ final class NativeWorkspaceSelections {
         if tool == "XcodeCloseWorkspace" { states[workspace] = nil }
         else if changesWorkspace || Self.switchTools.contains(tool) { states[workspace]?.active = nil }
         if Self.switchTools.contains(tool) {
-            // A failed switch leaves the session with the selection it started from.
-            guard let output else { return applied }
+            // Even a failed switch can change the workspace while a default is pending.
             states[workspace]?.pendingDestination = nil
+            guard let output else { return applied }
             // A session whose switch cannot be confirmed must switch again, so that it neither
             // restores what it had before nor runs with another session's selection.
             do {
@@ -257,7 +257,8 @@ final class NativeWorkspaceSelections {
                 throw NativeToolExecutionError(message: "The workspace changed before Xcode selected a destination. Choose one with XcodeSwitchRunDestination.")
             }
             let resolved = try await selection(in: workspace, run: run)
-            guard resolved.pendingDestination == nil, resolved.destination != nil,
+            guard resolved.pendingDestination == nil,
+                  resolved.destination != nil || states[workspace]?.active?.context.hasNoBuildables == true,
                   resolved.scheme == requested.scheme, resolved.testPlan == requested.testPlan else {
                 throw NativeToolExecutionError(message: "Xcode could not confirm this session's destination. Retry or choose one with XcodeSwitchRunDestination.")
             }

@@ -219,7 +219,8 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.calls.filter { $0 == "XcodeListTestPlans" }.count == (hasNoBuildables ? 1 : 2))
     }
 
-    @Test func anUnresolvedDestinationCanRecoverOnlyBeforeAnotherSwitch() async throws {
+    @Test(arguments: [true, false])
+    func anUnresolvedDestinationCanRecoverOnlyBeforeAnotherSwitch(switchSucceeds: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections(destinationTimeout: .zero)
         let pending = await selections.finish("XcodeSwitchScheme", changesWorkspace: true,
@@ -247,11 +248,24 @@ struct NativeWorkspaceSelectionsTests {
         #expect(selections.cachedSelection(in: "w1")?.destination == "My Mac")
 
         workspace.destination = "Any iOS Simulator Device"
-        _ = await selections.finish("XcodeSwitchRunDestination", changesWorkspace: true, output: [:],
+        _ = await selections.finish("XcodeSwitchRunDestination", changesWorkspace: true, output: switchSucceeds ? [:] : nil,
             reportsSelection: true, in: "w1", run: workspace.run)
         await #expect(throws: NativeToolExecutionError.self) {
             try await selections.apply(recorded, in: "w1", run: workspace.run)
         }
+    }
+
+    @Test func aPendingDestinationCanSettleOnAnEmptyScheme() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections(destinationTimeout: .zero)
+        let list: NativeWorkspaceSelections.Run = { tool, arguments in
+            if tool == "XcodeListRunDestinations" { return ["totalDestinations": .number(.int(0))] }
+            return try await workspace.run(tool, arguments)
+        }
+        let session = try await selections.selection(in: "w1", run: list)
+        workspace.context.hasNoBuildables = true
+        #expect(try await selections.prepare(for: "XcodeRead", requested: session, in: "w1", run: list))
+        #expect(selections.cachedSelection(in: "w1") == NativeWorkspaceSelection(scheme: "App", testPlan: "Unit"))
     }
 
     @Test func aSuccessfulDestinationSwitchWaitsForTheReloadedList() async throws {
