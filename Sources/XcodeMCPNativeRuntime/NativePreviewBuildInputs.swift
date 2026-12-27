@@ -137,22 +137,23 @@ struct NativePreviewBuildInputs {
     }
 
     static func swiftAuxiliaryOutputOperands(_ option: String) -> Int? {
-        switch option {
+        let name = option.prefix { $0 != "=" }
+        let operands = name.endIndex == option.endIndex ? 1 : 0
+        switch name {
         case "-serialize-diagnostics-path", "-dependency-scan-serialize-diagnostics-path", "-supplementary-output-file-map",
              "-output-file-map", "-index-store-path",
              "-index-unit-output-path", "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path",
              "-ir-output-dir", "-sil-output-dir", "-serialize-breaking-changes-path", "-dependency-scan-cache-path",
              "-stats-output-dir", "-scanner-output-dir", "-save-optimization-record-path", "-save-optimization-record-passes",
              "-dump-api-path", "-dump-migration-states-dir", "-pch-output-dir":
-            return 1
+            return operands
         case "-emit-localized-strings", "-save-optimization-record", "-save-temps", "-emit-dependencies",
              "-emit-reference-dependencies", "-serialize-diagnostics", "-emit-symbol-graph", "-emit-module",
              "-emit-objc-header", "-emit-module-interface", "-emit-tbd", "-emit-module-summary",
              "-emit-api-descriptor", "-emit-digester-baseline", "-emit-loaded-module-trace":
             return 0
         default:
-            if option.hasPrefix("-emit-") && (option.hasSuffix("-path") || option.hasSuffix("-dir")) { return 1 }
-            if option.hasPrefix("-save-optimization-record=") { return 0 }
+            if name.hasPrefix("-emit-") && (name.hasSuffix("-path") || name.hasSuffix("-dir")) { return operands }
             return nil
         }
     }

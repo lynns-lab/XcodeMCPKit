@@ -672,6 +672,7 @@ struct NativeCodeSnippet: Decodable {
     private struct Archive {
         let original: URL
         let file: URL?
+        let linkedByHost: Bool
         let members: [URL]
         let restored: [URL: URL]
     }
@@ -706,15 +707,18 @@ struct NativeCodeSnippet: Decodable {
         // A consumer may link some or all objects directly. Including them
         // in the archive again would define their symbols twice with -all_load.
         var direct: Set<URL> = []
+        var linkedByHost = false
         var linksArchive = true
         if selection.host.outputURL != output {
-            let hostFiles = Set(try selection.host.linkedInputs().files.map { $0.resolvingSymlinksInPath() })
+            let inputs = try selection.host.linkDependencies(includingAutolinks: true)
+            let hostFiles = Set(inputs.files.map { $0.resolvingSymlinksInPath() })
             let shared = hostFiles.intersection(members)
             let objects = try shared.filter { member in
                 if replacement.originals.contains(member) || restored[member] != nil { return true }
                 return try !NativePreviewBinary.isStaticArchive(at: member, architecture: target.architecture)
             }
-            linksArchive = objects.isEmpty || hostFiles.contains(output.resolvingSymlinksInPath())
+            linkedByHost = hostFiles.contains(output.resolvingSymlinksInPath())
+            linksArchive = objects.isEmpty || linkedByHost
             // A force-loaded product can still supply members that an earlier
             // archive reference didn't load. Direct-object links have no such product.
             direct = linksArchive ? objects : shared
@@ -735,14 +739,14 @@ struct NativeCodeSnippet: Decodable {
         // The consumer may have linked every object directly. In that case
         // it still needs the recovered files, but no archive to load.
         let archive = Archive(original: output.resolvingSymlinksInPath(), file: inputs.isEmpty ? nil : file,
-            members: members, restored: restored)
+            linkedByHost: linkedByHost, members: members, restored: restored)
         guard !inputs.isEmpty else { return archive }
         var command = ["libtool", "-static", "-arch_only", target.architecture]
-        // libtool synthesizes an autolink member for these references. A
-        // consumer of individual objects supplies its own dependencies.
+        // Preserve common-symbol indexing and libtool's autolink member.
+        // A consumer of individual objects supplies its own dependencies.
         let flags = linksArchive ? target.linkCommandLine : []
         for (index, flag) in flags.enumerated() {
-            if flag.hasPrefix("-ref-l") || flag == "-encode_sdk_libraries_as_references" {
+            if flag == "-c" || flag.hasPrefix("-ref-l") || flag == "-encode_sdk_libraries_as_references" {
                 command.append(flag)
             } else if flag == "-ref-framework" || flag == "-syslibroot", flags.indices.contains(index + 1) {
                 command += [flag, flags[index + 1]]
@@ -1080,7 +1084,6 @@ struct NativeCodeSnippet: Decodable {
         let substitutions = replacement.files
         let products = ([target] + selection.intermediates).compactMap(\.outputURL)
         var archiveNames: Set<URL> = []
-        var linkedArchive = false
         // Xcode's preview link description can omit the main executable's
         // Simulator sections, especially when the app code lives in a debug dylib.
         var simulatorSections: [String: Data] = [:]
@@ -1176,7 +1179,6 @@ struct NativeCodeSnippet: Decodable {
                         if let named = library.file { archiveNames.insert(named) }
                         arguments += library.linkerArguments
                     }
-                    linkedArchive = true
                     continue
                 }
                 if let path, let object = substitutions[path] ?? compiled[path] {
@@ -1218,7 +1220,9 @@ struct NativeCodeSnippet: Decodable {
         arguments += deferred.files.map(\.path)
         if selection.intermediates.isEmpty, let output = target.outputURL?.resolvingSymlinksInPath(),
            let archive = replacement.archives[output] {
-            if !linkedArchive, let file = archive.file { arguments.append(file.path) }
+            // Autolinks find the replacement through its staged search path.
+            // A positional copy would load every member twice under -all_load.
+            if !archive.linkedByHost, let file = archive.file { arguments.append(file.path) }
         } else if replacement.archives.isEmpty, replacement.partialTraces.isEmpty, linked.insert(replacement.object).inserted {
             arguments.append(replacement.object.path)
         }

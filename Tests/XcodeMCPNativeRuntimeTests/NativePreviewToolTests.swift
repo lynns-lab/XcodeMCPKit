@@ -48,6 +48,7 @@ struct NativePreviewToolTests {
         try original.write(to: source, atomically: true, encoding: .utf8)
         let object = root.appendingPathComponent(script ? "App-1.o" : "App.o")
         let diagnostics = root.appendingPathComponent("App.dia")
+        let module = root.appendingPathComponent("App.swiftmodule")
         let dependenciesFile = root.appendingPathComponent("App.d")
         let references = root.appendingPathComponent("App.swiftdeps")
         let optimizationRecord = root.appendingPathComponent("App.opt.yaml")
@@ -71,7 +72,7 @@ struct NativePreviewToolTests {
         let records = root.appendingPathComponent("Link Records")
         try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
         let stackUsage = root.appendingPathComponent("App.su")
-        let products = objects.map(\.file) + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product, thinLink, notes, stackUsage]
+        let products = objects.map(\.file) + [diagnostics, module, dependenciesFile, references, optimizationRecord, strings, product, thinLink, notes, stackUsage]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -253,8 +254,10 @@ struct NativePreviewToolTests {
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue() + linkedValue() - 7)"#
         }
         try #""@Output Flags.rsp""#.write(to: compilerDirectory.appendingPathComponent("Compile.rsp"), atomically: true, encoding: .utf8)
+        let separator = script ? "=" : " "
         try """
-        -emit-dependencies-path "\(dependenciesFile.path)" -serialize-diagnostics-path "\(diagnostics.path)"
+        -emit-dependencies-path "\(dependenciesFile.path)" -serialize-diagnostics-path\(separator)"\(diagnostics.path)"
+        -emit-module-path="\(module.path)"
         """.write(to: compilerDirectory.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
         var target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
@@ -815,7 +818,7 @@ struct NativePreviewToolTests {
         #expect(try Data(contentsOf: operand) == original)
     }
 
-    @Test(arguments: ["archive", "forwarded", "object", "filelist", "working", "joined", "scoped", "tilde", "stdin",
+    @Test(arguments: ["archive", "autolink", "forwarded", "object", "filelist", "working", "joined", "scoped", "tilde", "stdin",
                       "ordered", "orderedLinker", "orderedClang", "orderedScoped", "scopedForceLoad", "scopedList", "orderedForceLoad", "module"])
     func swiftPreviewHostReplacesItsStaticInputs(kind: String) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -834,18 +837,24 @@ struct NativePreviewToolTests {
         default: root.appendingPathComponent("Source.o")
         }
         try FileManager.default.createDirectory(at: object.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let archive = root.appendingPathComponent("Source.a")
+        let archive = root.appendingPathComponent("libSource.a")
         try Data("int preview_value(void) { return 42; }".utf8).write(to: code)
         let compile = ["clang", "-c", code.path, "-o", object.path]
         _ = try await process.xcrun(["--sdk", "macosx"] + compile)
         let archiveCommand = ["libtool", "-static", object.path, "-o", archive.path]
-        let input = kind == "archive" || kind == "forwarded" ? archive : object
+        let input = ["archive", "autolink", "forwarded"].contains(kind) ? archive : object
         if input == archive { _ = try await process.xcrun(archiveCommand) }
         var sourceCommand = input == archive ? archiveCommand : compile
         let inputs: [String]
         let module = root.appendingPathComponent("Original.swiftmodule")
         let scanDiagnostics = root.appendingPathComponent("Scan.dia")
         switch kind {
+        case "autolink":
+            let client = root.appendingPathComponent("Client.o")
+            _ = try await process.xcrun(["--sdk", "macosx", "clang", "-Xclang", "--linker-option=-lSource",
+                "-c", "-x", "c", "/dev/null", "-o", client.path])
+            inputs = [client.path, "-L", root.path, "-Xlinker", "-all_load",
+                "-Xlinker", "-dependency_info", "-Xlinker", root.appendingPathComponent("Host.dat").path]
         case "module":
             let extra = root.appendingPathComponent("Linked.swift")
             try "public func linked() -> Int { 13 }".write(to: extra, atomically: true, encoding: .utf8)
@@ -906,6 +915,7 @@ struct NativePreviewToolTests {
             linkCommandLine: [compiler, "-sdk", sdk, "-emit-library", "-o",
                               kind == "joined" ? "Host.dylib" : root.appendingPathComponent("Host.dylib").path] + inputs,
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: true, isRunnable: true)
+        if kind == "autolink" { _ = try await process.run(compiler, Array(host.linkCommandLine.dropFirst())) }
         try await host.resolveLinkCommand(swiftOptions: { try SwiftLinkOptions.read(from: installation) }) { nil }
         #expect(try host.linksProduct(at: input))
         if kind == "joined" {
@@ -1230,7 +1240,8 @@ struct NativePreviewToolTests {
         let tool = root.appendingPathComponent("Consumer")
         let toolCommand = ["swiftc", "-target", NativePreviewPlatform.macOS.triple, appObject.path, "-F", root.path,
             "-Xlinker", "-all_load", support.path, "-o", tool.path]
-            + (forceLoad ? ["-framework", "FixtureKit"] : [core.path, previewObject.path, packageObject.path, mergedArchive.path, "-lz"])
+            + (forceLoad ? ["-Xlinker", "-dependency_info", "-Xlinker", root.appendingPathComponent("Consumer.dat").path]
+                : [core.path, previewObject.path, packageObject.path, mergedArchive.path, "-lz"])
         try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + toolCommand)
         if !forceLoad {
             try FileManager.default.removeItem(at: core)

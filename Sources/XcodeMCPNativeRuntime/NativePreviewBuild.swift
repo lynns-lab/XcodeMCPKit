@@ -173,7 +173,7 @@ final class NativePreviewBuild {
 
         func linksProduct(at product: URL) throws -> Bool {
             let productPath = product.resolvingSymlinksInPath().path
-            return try linkDependencies().files.contains { $0.resolvingSymlinksInPath().path == productPath }
+            return try linkDependencies(includingAutolinks: true).files.contains { $0.resolvingSymlinksInPath().path == productPath }
         }
 
         static let linkOutputOptions: Set<String> = [
@@ -318,11 +318,19 @@ final class NativePreviewBuild {
         // A completed link can outlive its temporary file list. Dependency
         // discovery only needs membership. Repeating a link still requires
         // the original inputs in order, including duplicates.
-        func linkDependencies() throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)]) {
+        func linkDependencies(includingAutolinks: Bool = false) throws -> (files: [URL], searchPaths: [(framework: Bool, url: URL)]) {
+            var recoveredFromRecord = false
             let inputs = try linkedInputs(in: linkCommandLine) { path, flags in
-                if let files = recordedLinkInputs(in: flags) { return files.map(\.path) }
+                if let files = recordedLinkInputs(in: flags) {
+                    recoveredFromRecord = true
+                    return files.map(\.path)
+                }
                 guard let buildManifest, let file = url(for: path), let record = dependencyFile(in: flags) else { return nil }
                 return NativePreviewBuildInputs.declaredLinkInputs(for: file, record: record, manifest: buildManifest)
+            }
+            // Objects can request libraries that appear only in ld's dependency record.
+            if includingAutolinks, !recoveredFromRecord, let files = recordedLinkInputs(in: inputs.arguments.map(\.value)) {
+                return (inputs.files + files.subtracting(inputs.files), inputs.searchPaths)
             }
             return (inputs.files, inputs.searchPaths)
         }

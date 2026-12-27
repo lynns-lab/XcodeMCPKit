@@ -128,7 +128,7 @@ enum NativePreviewStaging {
             func includesSource(_ target: NativePreviewBuild.Target) throws -> Bool {
                 var found = target.objectFiles.contains { objects.contains($0.resolvingSymlinksInPath()) }
                 let files: [URL]
-                do { files = try target.linkDependencies().files }
+                do { files = try target.linkDependencies(includingAutolinks: true).files }
                 catch let error as NativePipelineRequired {
                     // An unrelated archive can outlive its link file list. Its
                     // contents still identify the objects libtool merged.
@@ -594,13 +594,10 @@ enum NativePreviewStaging {
         guard let output = source.outputURL else {
             throw NativeRuntimeError.unsupportedContract("The static preview target has no linked product")
         }
-        let input = directory.appendingPathComponent(try NativePreviewBinary.isStaticArchive(at: output)
-            ? "PreviewSource.a" : output.lastPathComponent)
-        try copyReplacingItem(output, to: input)
         return try await withLinkFiles(in: directory) { auxiliary in
             let inputs = try host.linkedInputs()
             let linked = try stagedOutput(for: host, inputs: inputs, in: auxiliary, fallback: image)
-            let command = try hostedStaticProductCommand(source: source, host: host, inputs: inputs, product: input, image: linked,
+            let command = try hostedStaticProductCommand(source: source, host: host, inputs: inputs, product: output, image: linked,
                 directory: auxiliary.appendingPathComponent("PreviewLink", isDirectory: true), installName: installName)
             try await process.runCompiler(command, responseFile: auxiliary.appendingPathComponent("HostLink.rsp"),
                 directory: host.driverDirectory)
@@ -683,7 +680,15 @@ enum NativePreviewStaging {
                                                    product: URL, image: URL, directory: URL, installName: String?) throws -> [String] {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let mergesArchives = try NativePreviewBinary.isStaticArchive(at: product)
-        var owned = Set((source.objectFiles + [source.outputURL].compactMap { $0 }).map { $0.resolvingSymlinksInPath() })
+        // -all_load already includes unreferenced preview registries. A second
+        // -force_load would duplicate symbols from an autolinked archive.
+        if mergesArchives, inputs.arguments.contains(where: { $0.value == "-all_load" }), try host.linksProduct(at: product) {
+            return try stagedLinkCommand(host, arguments: inputs.driverArguments, output: image, directory: directory,
+                installName: installName, linkerArguments: ["-headerpad_max_install_names"]) { $0 }
+        }
+        let input = directory.appendingPathComponent(mergesArchives ? "PreviewSource.a" : product.lastPathComponent)
+        try copyReplacingItem(product, to: input)
+        var owned = Set((source.objectFiles + [product]).map { $0.resolvingSymlinksInPath() })
         // A relocatable link can leave archive members for the host's final link.
         owned.formUnion(try mergedInputs(of: source, includeArchives: mergesArchives))
         func owns(_ path: String) -> Bool {
@@ -699,7 +704,7 @@ enum NativePreviewStaging {
         let sourceFlags = try source.linkedInputs().arguments.map(\.value)
         return try stagedLinkCommand(host, arguments: inputs.driverArguments, output: image, directory: directory,
             installName: installName, additionalSearchPaths: source.searchPaths(in: sourceFlags) + source.compilerSearchPaths,
-            replacement: (product, mergesArchives), linkerArguments: ["-headerpad_max_install_names"],
+            replacement: (input, mergesArchives), linkerArguments: ["-headerpad_max_install_names"],
             excludingLibrary: ownsLibrary) { owns($0) ? nil : $0 }
     }
 
