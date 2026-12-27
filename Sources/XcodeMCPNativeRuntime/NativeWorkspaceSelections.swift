@@ -151,6 +151,17 @@ final class NativeWorkspaceSelections {
         states[workspace]?.active?.value
     }
 
+    // A pending observation can be reported on error only to the request
+    // that made it. Its identifier remains valid for sessions already waiting.
+    private func beginRequest(in workspace: String) {
+        if states[workspace]?.active?.awaitingDefault == true { states[workspace]?.active = nil }
+    }
+
+    func pendingSelection(in workspace: String) -> NativeWorkspaceSelection? {
+        guard let current = states[workspace]?.active, current.awaitingDefault else { return nil }
+        return current.value
+    }
+
     func standaloneSelection(in workspace: String) -> NativeWorkspaceSelection? {
         states[workspace]?.standalone
     }
@@ -158,6 +169,15 @@ final class NativeWorkspaceSelections {
     func recordStandaloneSelection(_ selection: NativeWorkspaceSelection, in workspace: String, opening: Bool) {
         guard !opening || states[workspace]?.standalone == nil else { return }
         states[workspace, default: WorkspaceState()].standalone = selection
+    }
+
+    func openingSelection(in workspace: String, run: Run) async -> NativeWorkspaceSelection {
+        beginRequest(in: workspace)
+        do { return try await selection(in: workspace, run: run) }
+        catch {
+            NativeErrorPresentation.reportBackground("Reading the workspace's selection failed: \(error)")
+            return pendingSelection(in: workspace) ?? .unknown
+        }
     }
 
     func selection(in workspace: String, run: Run, waitForDefault: Bool = true) async throws -> NativeWorkspaceSelection {
@@ -254,6 +274,7 @@ final class NativeWorkspaceSelections {
     /// session can correct settings that Xcode no longer offers.
     func prepare(for tool: String, requested: NativeWorkspaceSelection?, in workspace: String,
                  run: Run) async throws -> Bool {
+        beginRequest(in: workspace)
         guard tool != "XcodeCloseWorkspace" else { return false }
         let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
         while true {

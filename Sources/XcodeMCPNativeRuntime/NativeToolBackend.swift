@@ -291,12 +291,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
             guard case .object(let fields)? = output,
                   let identifier = NativeWorkspaceSelection.string(fields["workspaceIdentifier"]) else { return [:] }
             workspace = identifier
-            do { selection = try await selections.selection(in: identifier, run: run) }
-            catch {
-                // The session must choose its selection before its operations run.
-                NativeErrorPresentation.reportBackground("Reading the workspace's selection failed: \(error)")
-                selection = .unknown
-            }
+            selection = await selections.openingSelection(in: identifier, run: run)
         } else if let request = requestWorkspaces.removeValue(forKey: context.artifactsDirectory) {
             workspace = request.identifier
             let requested = requestedSelection(in: workspace, context: context)
@@ -310,7 +305,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
             } else {
                 // A workspace found via XcodeListWorkspaces has no session choice
                 // until its first request, which may itself time out during discovery.
-                selection = requested == nil ? selections.cachedSelection(in: workspace) : nil
+                selection = requested == nil ? selections.pendingSelection(in: workspace) : nil
             }
         } else {
             return [:]

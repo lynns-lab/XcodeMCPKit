@@ -348,7 +348,7 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.destination == "My Mac")
     }
 
-    @Test(arguments: ["XcodeListSchemes", "BuildProject"], [true, false])
+    @Test(arguments: ["XcodeOpenWorkspace", "XcodeListSchemes", "BuildProject"], [true, false])
     func discoveryFailuresKeepTheFirstObservation(tool: String, failsDuringPoll: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
@@ -362,11 +362,13 @@ struct NativeWorkspaceSelectionsTests {
             return try await workspace.run(name, arguments)
         }
         let recorded: NativeWorkspaceSelection?
-        if tool == "BuildProject" {
+        if tool == "XcodeOpenWorkspace" {
+            recorded = await selections.openingSelection(in: "w1", run: run)
+        } else if tool == "BuildProject" {
             await #expect(throws: NativeToolExecutionError.self) {
                 _ = try await selections.prepare(for: tool, requested: nil, in: "w1", run: run)
             }
-            recorded = selections.cachedSelection(in: "w1")
+            recorded = selections.pendingSelection(in: "w1")
         } else {
             let reports = try await selections.prepare(for: tool, requested: nil, in: "w1", run: run)
             recorded = await selections.finish(tool, changesWorkspace: false, output: try await workspace.run(tool, [:]),
@@ -380,6 +382,22 @@ struct NativeWorkspaceSelectionsTests {
         await #expect(throws: NativeToolExecutionError.self) {
             try await selections.apply(choice, in: "w1", run: workspace.run)
         }
+    }
+
+    @Test func aFailedInitialReadDoesNotReportAnotherSessionsPendingSelection() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        _ = try await selections.selection(in: "w1", run: { tool, arguments in
+            if tool == "XcodeListRunDestinations" { return ["destinations": .array([])] }
+            return try await workspace.run(tool, arguments)
+        }, waitForDefault: false)
+        workspace.scheme = "Tool"
+        workspace.context.scheme = NSObject()
+        workspace.listsFail = true
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "BuildProject", requested: nil, in: "w1", run: workspace.run)
+        }
+        #expect(selections.cachedSelection(in: "w1") == nil)
     }
 
     @Test func aFailedSwitchKeepsTheSessionsResolvedDefault() async throws {
