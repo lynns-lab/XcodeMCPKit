@@ -182,7 +182,8 @@ struct NativePreviewToolTests {
                 return preview_fixture_value() + generated_value() - 42;
             }
             """.write(to: base, atomically: true, encoding: .utf8)
-            let autolink = ["-c", base.path, "-fsanitize-coverage=trace-pc-guard", "-Xclang", "--linker-option=-lSupport"]
+            let autolink = ["-c", base.path, "-fsanitize-coverage=trace-pc-guard",
+                            "-Xclang", "--linker-option=-lSupport", "-Xclang", "--linker-option=-lSecondBase"]
             for (name, options) in [("Base", autolink), ("Merged", ["-r", "-nostdlib", root.appendingPathComponent("Base.o").path])] {
                 let command = ["clang", "-target", NativePreviewPlatform.macOS.triple] + options + ["-o", root.appendingPathComponent(name + ".o").path]
                 try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx"] + command)
@@ -192,7 +193,7 @@ struct NativePreviewToolTests {
                     compilerCommand: .init(arguments: name == "Base" ? ["clang", "-L", support.deletingLastPathComponent().path] : [],
                         workingDirectory: root)))
             }
-            // The inactive import must not cause a second copy of base() to be loaded.
+            // Neither the inactive import nor the excluded library should load a second copy of base().
             let framework = root.appendingPathComponent("Excluded.framework")
             let modules = framework.appendingPathComponent("Modules")
             try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
@@ -200,7 +201,11 @@ struct NativePreviewToolTests {
                 .write(to: modules.appendingPathComponent("module.modulemap"))
             try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", "-o",
                 framework.appendingPathComponent("Excluded").path, root.appendingPathComponent("Base.o").path])
-            link += ["-Xlinker", "-all_load"]
+            try FileManager.default.copyItem(at: framework.appendingPathComponent("Excluded"),
+                                             to: root.appendingPathComponent("libSecondBase.a"))
+            link += ["-Xlinker", "-all_load", "-L", root.path,
+                     "-Xlinker", "-ignore_auto_link_library", "-Xlinker", "SecondBase",
+                     "-Xlinker", "-ignore_auto_link_library", "-Xlinker", "swift_Concurrency"]
         } else {
             dependencies.append(.init(moduleName: nil, buildableName: "Support", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", "-dynamiclib", "-o", support.path],
@@ -310,10 +315,12 @@ struct NativePreviewToolTests {
         -emit-dependencies-path "\(dependenciesFile.path)" -serialize-diagnostics-path\(separator)"\(diagnostics.path)"
         -emit-module-path="\(module.path)"
         """.write(to: compilerDirectory.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
-        inputs += script ? ["-module-cache-path", records.path] : ["-Xcc", "-fmodules-cache-path=" + records.path]
         if script {
+            inputs += ["-module-cache-path", records.path]
             inputs += ["-Xcc", "-index-unit-output-path", "-Xcc", object.path]
         } else {
+            inputs += ["-Xcc", "-Qunused-arguments", "-Xcc", "-Xarch_x86_64", "-Xcc", "-Xclang", "-Xcc", "-Xarch_arm64",
+                       "-Xcc", "-fmodules-cache-path=" + records.path, "-Xcc", "-I", "-Xcc", root.path]
             try """
             -Xclang -header-include-file -Xclang "<CFGDIR>/../Link Records/Headers.txt"
             """.write(to: compilerDirectory.appendingPathComponent("Header.cfg"), atomically: true, encoding: .utf8)

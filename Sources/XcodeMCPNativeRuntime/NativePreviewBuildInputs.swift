@@ -222,9 +222,13 @@ struct NativePreviewBuildInputs {
         }
     }
 
+    static func clangSelector(_ selector: String, appliesTo architecture: String) -> Bool {
+        selector == "-Xarch_" + architecture || selector == "-Xarch_host"
+    }
+
     // Swift's importer receives the -Xcc values as one Clang command.
-    static func removeImporterOutputs(from command: inout [String], directory: URL?,
-                                      tracking configuration: inout ClangConfiguration) throws {
+    static func removeImporterOutputs(from command: inout [String], directory: URL?, architecture: String,
+                                      tracking configuration: inout ClangConfiguration, allowingImplicitModules: Bool = false) throws {
         func slots(at index: Int) -> Range<Int>? {
             let wrapped = index > 0 && command[index - 1] == "-Xfrontend"
             let value = index + (wrapped ? 2 : 1)
@@ -242,6 +246,7 @@ struct NativePreviewBuildInputs {
             }
         }
         var removed = IndexSet()
+        var selector: Range<Int>?
         var forwarding: (option: String, slots: Range<Int>)?
         var skipDriverOperand = false
         var frontend = ClangForwardedArguments()
@@ -250,6 +255,15 @@ struct NativePreviewBuildInputs {
             guard let slots = slots(at: i) else { continue }
             let value = slots.upperBound - 1
             let argument = command[value]
+            // Clang scopes exactly one argument. The two -Xcc pairs can
+            // have unrelated Swift options between them.
+            if argument.hasPrefix("-Xarch_"), selector == nil, forwarding == nil, !skipDriverOperand {
+                selector = slots
+                continue
+            }
+            defer { selector = nil }
+            // An inactive -Xclang or -Xpreprocessor does not consume a following option.
+            if let selector, !clangSelector(command[selector.upperBound - 1], appliesTo: architecture) { continue }
             if argument == "-Xclang" || argument == "-Xpreprocessor" {
                 forwarding = (argument, slots)
                 continue
@@ -267,8 +281,9 @@ struct NativePreviewBuildInputs {
                     continue
                 }
             }
-            else if let count = clangAuxiliaryOutputOperands(argument) { skipDriverOperand = count > 0 }
-            else { continue }
+            else if let count = clangAuxiliaryOutputOperands(argument) { skipDriverOperand = selector == nil && count > 0 }
+            else if !allowingImplicitModules || !["-fno-implicit-modules", "-fno-implicit-module-maps"].contains(argument) { continue }
+            if let selector { removed.insert(integersIn: selector) }
             removed.insert(integersIn: slots)
         }
         for range in removed.rangeView.reversed() { command.removeSubrange(range) }

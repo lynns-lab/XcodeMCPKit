@@ -531,7 +531,8 @@ struct NativeCodeSnippet: Decodable {
             return try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
         }
         var configuration = NativePreviewBuildInputs.ClangConfiguration()
-        try NativePreviewBuildInputs.removeImporterOutputs(from: &command, directory: workingDirectory, tracking: &configuration)
+        try NativePreviewBuildInputs.removeImporterOutputs(from: &command, directory: workingDirectory, architecture: target.architecture,
+                                                          tracking: &configuration, allowingImplicitModules: true)
         removeAuxiliaryOutputs(from: &command)
         for index in command.indices.reversed() {
             let option = command[index]
@@ -547,9 +548,6 @@ struct NativeCodeSnippet: Decodable {
             } else if option == "-disable-implicit-swift-modules" {
                 // A snippet can import modules outside the original build graph.
                 command.remove(at: index)
-            } else if command[index] == "-Xcc", command.indices.contains(index + 1),
-                      ["-fno-implicit-modules", "-fno-implicit-module-maps"].contains(command[index + 1]) {
-                command.removeSubrange(index...index + 1)
             }
         }
         guard !command.contains("-primary-filelist"),
@@ -1455,14 +1453,14 @@ struct NativeCodeSnippet: Decodable {
                     arguments.append(flag)
                 } else if ["-noall_load", "-dead_strip", "-dead_strip_dylibs",
                     "-search_dylibs_first", "-search_paths_first", "-search_in_sparse_frameworks", "-export_dynamic", "-no_exported_symbols",
-                    "-flat_namespace", "-force_flat_namespace", "-twolevel_namespace"].contains(flag) {
+                    "-flat_namespace", "-force_flat_namespace", "-twolevel_namespace", "-ignore_auto_link"].contains(flag) {
                     arguments += [flag]
                 } else if flag == "-rdynamic" {
                     // Clang translates this driver option before invoking ld.
                     arguments.append("-export_dynamic")
                 } else if flag == "-final_output", flags.indices.contains(index + 1) {
                     finalOutput = flags[index + 1]
-                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-image_suffix",
+                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-image_suffix", "-ignore_auto_link_library",
                            "-sectalign", "-client_name", "-stack_size", "-stack_addr", "-duplicate_symbols",
                            "-arch_variant_lto_cache_mismatch", "-poison_symbol",
                            "-add_empty_section", "-rename_section", "-rename_segment"].contains(flag) {
@@ -1710,6 +1708,22 @@ struct NativeCodeSnippet: Decodable {
             }
             guard let index = linker.firstIndex(of: marker) else {
                 throw NativePipelineRequired(reason: "The compiler did not return the snippet's linker command.")
+            }
+            // The project may disable autolinking even for Swift concurrency.
+            // Supply the temporary driver's own requirements explicitly, leaving
+            // the exclusions in effect for all of the project's objects.
+            let ignoreAll = arguments.contains("-ignore_auto_link")
+            if ignoreAll || arguments.contains("-ignore_auto_link_library") {
+                let exclusions = Set(zip(arguments, arguments.dropFirst()).compactMap { flag, name in
+                    flag == "-ignore_auto_link_library" ? name : nil
+                })
+                let image = try MachOFile(url: object)
+                for directive in image.loadCommands.infos(of: LoadCommand.linkerOption) {
+                    let options = directive.options(in: image)
+                    guard let last = options.last else { continue }
+                    let name = last.hasPrefix("-l") ? String(last.dropFirst(2)) : last
+                    if ignoreAll || exclusions.contains(name) { linkArguments += options }
+                }
             }
             linker.replaceSubrange(index...index, with: prefix + linkArguments)
             do {

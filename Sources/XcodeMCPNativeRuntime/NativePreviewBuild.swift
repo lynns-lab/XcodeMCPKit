@@ -212,7 +212,7 @@ final class NativePreviewBuild {
                  "-compatibility_version", "-current_version", "-dylib_compatibility_version", "-dylib_current_version",
                  "-macos_version_min", "-ios_version_min", "-macosx_version_min", "-iphoneos_version_min",
                  "-headerpad", "-stack_size", "-stack_addr", "-image_base", "-pagezero_size", "-segalign", "-order_file",
-                 "-segment_order", "-final_output", "-objc_abi_version", "-why_live", "-trace_implicit_library": 1
+                 "-segment_order", "-final_output", "-objc_abi_version", "-why_live", "-trace_implicit_library", "-ignore_auto_link_library": 1
             case "-alias", "-rename_segment", "-add_empty_section", "-section_order", "-segaddr", "-seg_page_size",
                  "-move_to_ro_segment", "-move_to_rw_segment": 2
             case "-sectcreate", "-sectalign", "-platform_version", "-segprot", "-sectorder": 3
@@ -617,7 +617,8 @@ final class NativePreviewBuild {
 
             // Swift sends positional inputs to Clang first, then search paths,
             // frameworks, libraries, -Xlinker and -Xclang-linker.
-            try NativePreviewBuildInputs.removeImporterOutputs(from: &command, directory: driverDirectory, tracking: &configuration)
+            try NativePreviewBuildInputs.removeImporterOutputs(from: &command, directory: driverDirectory,
+                                                              architecture: architecture, tracking: &configuration)
             var swift: [LinkArgument] = []
             var runtime: [LinkArgument] = []
             var stableSanitizerABI = false
@@ -751,7 +752,7 @@ final class NativePreviewBuild {
                     guard let operand = arguments.next() else {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(selector) in \(buildableName).")
                     }
-                    guard selector == "-Xarch_" + architecture || selector == "-Xarch_host" else { continue }
+                    guard NativePreviewBuildInputs.clangSelector(selector, appliesTo: architecture) else { continue }
                     // Clang ignores a bare scoped input. For joined library
                     // options it forwards the value itself as a linker input.
                     guard operand.hasPrefix("-") else { continue }
