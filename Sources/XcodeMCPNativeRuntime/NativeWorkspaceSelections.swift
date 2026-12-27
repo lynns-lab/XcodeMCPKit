@@ -288,12 +288,8 @@ final class NativeWorkspaceSelections {
         beginRequest(in: workspace)
         guard tool != "XcodeCloseWorkspace" else { return false }
         let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
-        // Restoring a scheme can supersede the pending identifier. The workspace
-        // permit excludes other sessions throughout this preparation.
-        let ownsPending = requested?.pendingDestination.map { $0 == states[workspace]?.pendingDestination } ?? false
         while true {
-            let reports = try await applySelection(for: tool, requested: requested, ownsPending: ownsPending,
-                                                   in: workspace, run: run, until: deadline)
+            let reports = try await applySelection(for: tool, requested: requested, in: workspace, run: run, until: deadline)
             // An explicit switch needs an eligible candidate but not a default.
             guard tool == "XcodeSwitchRunDestination", let current = states[workspace]?.active,
                   current.awaitingCandidates,
@@ -302,8 +298,9 @@ final class NativeWorkspaceSelections {
         }
     }
 
-    private func applySelection(for tool: String, requested: NativeWorkspaceSelection?, ownsPending: Bool,
+    private func applySelection(for tool: String, requested: NativeWorkspaceSelection?,
                                 in workspace: String, run: Run, until deadline: ContinuousClock.Instant) async throws -> Bool {
+        let ownsPending = requested?.pendingDestination.map { $0 == states[workspace]?.pendingDestination } ?? false
         let pendingList = requested?.pendingDestination != nil
             && (tool == "XcodeListRunDestinations" || tool == "XcodeListTestPlans")
         do {
@@ -375,15 +372,15 @@ final class NativeWorkspaceSelections {
             // Even a failed switch can change the workspace while a default is pending.
             let pendingBeforeSwitch = states[workspace]?.pendingDestination
             states[workspace]?.pendingDestination = nil
+            let original = applied ?? (requested?.isUnknown == false ? requested : nil)
             guard let output else {
                 // Only the caller keeps waiting. The next operation checks the
                 // scheme and plan before accepting the resolved destination.
-                guard let applied, let pending = applied.pendingDestination, pending == pendingBeforeSwitch else { return applied }
-                return states[workspace]?.waitingForDestination(applied)
+                guard let original, let pending = original.pendingDestination, pending == pendingBeforeSwitch else { return applied }
+                return states[workspace]?.waitingForDestination(original)
             }
             // Verify the field that changed. The other choice may disappear
             // during the switch, so retain it for the next operation to restore.
-            let original = applied ?? (requested?.isUnknown == false ? requested : nil)
             // A reload can change the scheme after preparation but before Xcode executes the action.
             if tool != "XcodeSwitchScheme",
                let name = NativeWorkspaceSelection.string(output[tool == "XcodeSwitchTestPlan" ? "schemeName" : "activeSchemeName"]),
@@ -535,9 +532,9 @@ final class NativeWorkspaceSelections {
                     }
                     try await waitForDestinations(previous, in: workspace, run: run, until: deadline, needsDefault: false)
                 } else {
-                    // Reapplying the pending session's own plan leaves its
-                    // destination unresolved, even if the plan has disappeared.
-                    if step.part != \.testPlan || requested.pendingDestination != states[workspace]?.pendingDestination {
+                    // Restoring the waiting session's own scheme or plan is
+                    // part of its request. Only a competing choice supersedes it.
+                    if requested.pendingDestination != states[workspace]?.pendingDestination {
                         states[workspace]?.pendingDestination = nil
                     }
                     do {

@@ -417,7 +417,7 @@ struct NativeWorkspaceSelectionsTests {
     }
 
     @Test(arguments: ["XcodeSwitchScheme", "XcodeSwitchRunDestination", "XcodeSwitchTestPlan"], [true, false])
-    func aRejectedSwitchCanKeepWaitingOnlyForTheCallingSession(_ tool: String, failedRead: Bool) async throws {
+    func aRejectedSwitchCanKeepWaitingOnlyForTheCallingSession(_ tool: String, planRemoved: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections(destinationTimeout: .zero)
         let loading: NativeWorkspaceSelections.Run = { name, arguments in
@@ -425,11 +425,13 @@ struct NativeWorkspaceSelectionsTests {
             return try await workspace.run(name, arguments)
         }
         let first = try await selections.selection(in: "w1", run: loading)
+        if planRemoved { workspace.testPlan = "Replacement" }
         let reports = try await selections.prepare(for: tool, requested: first, in: "w1", run: loading)
-        workspace.listsFail = failedRead
+        workspace.listsFail = true
         let reported = await selections.finish(tool, changesWorkspace: true, output: nil, reportsSelection: reports,
             requested: first, in: "w1", run: loading)
         workspace.listsFail = false
+        workspace.testPlan = "Unit"
         let next = try #require(reported)
         await #expect(throws: NativeToolExecutionError.self) {
             try await selections.apply(first, in: "w1", run: workspace.run)
@@ -653,8 +655,8 @@ struct NativeWorkspaceSelectionsTests {
         #expect(next.destination == "My Mac")
     }
 
-    @Test(arguments: [false, true])
-    func aPlanSwitchCanOutliveDestinationDiscovery(planRemoved: Bool) async throws {
+    @Test(arguments: [false, true], [false, true])
+    func aPlanSwitchCanOutliveDestinationDiscovery(planRemoved: Bool, schemeReplaced: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
         let loading: NativeWorkspaceSelections.Run = { tool, arguments in
@@ -662,9 +664,11 @@ struct NativeWorkspaceSelectionsTests {
             return try await workspace.run(tool, arguments)
         }
         var requested: NativeWorkspaceSelection?
-        if planRemoved {
+        if planRemoved || schemeReplaced {
             requested = try await selections.selection(in: "w1", run: loading, waitForDefault: false)
             workspace.context.project = NSObject()
+        }
+        if planRemoved {
             workspace.testPlan = "New Default"
             let reports = try await selections.prepare(for: "XcodeListTestPlans", requested: requested, in: "w1") { name, args in
                 if name == "XcodeSwitchTestPlan", args["testPlanName"] == .string("Unit") {
@@ -677,8 +681,13 @@ struct NativeWorkspaceSelectionsTests {
                 reportsSelection: reports, requested: requested, in: "w1", run: workspace.run)
             requested = reported ?? requested
         }
+        if schemeReplaced {
+            workspace.scheme = "Tool"
+            workspace.testPlan = "ToolTests"
+            workspace.context.scheme = NSObject()
+        }
         let reports = try await selections.prepare(for: "XcodeSwitchTestPlan", requested: requested, in: "w1",
-                                                   run: planRemoved ? workspace.run : loading)
+                                                   run: planRemoved || schemeReplaced ? workspace.run : loading)
         workspace.testPlan = "Integration"
         let applied = await selections.finish("XcodeSwitchTestPlan", changesWorkspace: true,
             output: ["activeTestPlanName": .string("Integration")], reportsSelection: reports,
