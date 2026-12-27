@@ -528,11 +528,10 @@ struct NativeCodeSnippet: Decodable {
             // A single-file executable can use script globals in a file with any name.
             main = !library && swiftFiles.count == 1 ? primaryPath : nil
         }
-        // Keep named exclusions for the original target. A new framework
-        // imported by the snippet needs its own link directive.
+        // Only the compiler knows which imports in the original file are
+        // active. Permit link directives for frameworks named by the snippet.
         if let parsed = generated.parsed {
             let modules = Set(parsed.items.filter { $0.start >= generated.prefixLength }.compactMap(\.module))
-                .subtracting(generated.originalImports.compactMap(\.module))
             for index in command.indices.reversed() where command[index] == "-disable-autolink-framework" {
                 if command.indices.contains(index + 1), modules.contains(command[index + 1]) {
                     command.removeSubrange(index...index + 1)
@@ -1342,9 +1341,7 @@ struct NativeCodeSnippet: Decodable {
         let substitutions = replacement.files
         let products = ([target] + selection.intermediates).compactMap(\.outputURL)
         var archiveNames: Set<URL> = []
-        // Only sections linked into the process executable replace its
-        // Simulator entitlements. A loaded plug-in has its own sections.
-        var missingSections = simulatorSections
+        let directory = driver.deletingLastPathComponent()
         for owner in owners {
             let inputs = try owner.outputURL == selection.host.outputURL ? hostInputs : owner.linkedInputs()
             let output = owner.outputURL?.resolvingSymlinksInPath()
@@ -1396,8 +1393,13 @@ struct NativeCodeSnippet: Decodable {
                     arguments += [flag, flags[index + 1], paths.physical(list.path)]
                 } else if flag == "-sectcreate", flags.indices.contains(index + 3),
                           let file = owner.url(for: flags[index + 3]) {
-                    if plugin == nil, flags[index + 1] == "__TEXT" { missingSections[flags[index + 2]] = nil }
-                    arguments += [flag, flags[index + 1], flags[index + 2], paths.physical(file.path)]
+                    let segment = flags[index + 1], name = flags[index + 2]
+                    // The executable receives both entitlement sections from
+                    // the built app. A plug-in still needs its own sections.
+                    if plugin == nil, segment == "__TEXT", simulatorSections[name] != nil { continue }
+                    let path = try NativePreviewStaging.sectionInput(paths.physical(file.path), segment: segment,
+                        name: name, target: owner, directory: directory)
+                    arguments += [flag, segment, name, path]
                 } else if flag == "-alias", flags.indices.contains(index + 2) {
                     // Xcode's debug dylib entry point belongs to the app launcher.
                     if flags[index + 2] != "___debug_main_executable_dylib_entry_point" {
@@ -1482,7 +1484,6 @@ struct NativeCodeSnippet: Decodable {
                 if let file = item.file, let path, linked.insert(path).inserted { try locate(file) }
             }
         }
-        let directory = driver.deletingLastPathComponent()
         let deferred = try await deferredMembers(in: selection, replacement: replacement, entry: entry,
             directory: directory, sdk: platform.sdk, process: process)
         arguments += deferred.files.map(\.path)
@@ -1499,7 +1500,7 @@ struct NativeCodeSnippet: Decodable {
             arguments.append(replacement.object.path)
         }
         var sectionArguments: [String] = []
-        for (name, data) in missingSections.sorted(by: { $0.key < $1.key }) {
+        for (name, data) in simulatorSections.sorted(by: { $0.key < $1.key }) {
             let section = directory.appendingPathComponent(name)
             try data.write(to: section)
             sectionArguments += ["-sectcreate", "__TEXT", name, section.path]

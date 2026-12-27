@@ -24,6 +24,9 @@ struct NativePreviewToolTests {
         #sourceLocation(file: "Generated Imports.swift", line: 100)
         fileprivate import Foundation
         public import Dispatch
+        #if OTHER_BUILD
+        import AppKit
+        #endif
         #sourceLocation()
         @available(macOS 10.0, *) public typealias Queue = DispatchQueue
         @_silgen_name("base") fileprivate func linkedBase() -> Int32
@@ -369,12 +372,19 @@ struct NativePreviewToolTests {
         let loader = try executable("Loader", wrapper: "app", marker: "host")
         let code = root.appendingPathComponent("Loader.c")
         let object = root.appendingPathComponent("Loader.o")
-        try Data("int host_value(void) { return 40; } int main(void) { return 1; }".utf8).write(to: code)
+        let contents = root.appendingPathComponent("Value.bin")
+        try Data([40]).write(to: contents)
+        try Data("""
+        extern const unsigned char value[] __asm("section$start$__TEXT$__fixture");
+        int host_value(void) { return value[0]; }
+        int main(void) { return 1; }
+        """.utf8).write(to: code)
         // A loader that first initializes ASan inside dlopen aborts before running the snippet.
         let clang = ["clang", "-target", NativePreviewPlatform.macOS.triple] + (explicitClient ? ["-fsanitize=address"] : [])
         _ = try await process.xcrun(["--sdk", "macosx"] + clang + ["-c", code.path, "-o", object.path])
-        let link = clang + [object.path, "-o", loader.path]
+        let link = clang + [object.path, "-Wl,-sectcreate,__TEXT,__fixture," + contents.path, "-o", loader.path]
         _ = try await process.xcrun(["--sdk", "macosx"] + link)
+        try FileManager.default.removeItem(at: contents)
         let host = NativePreviewBuild.Target(moduleName: "Loader", buildableName: "Loader", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link, linkerWorkingDirectory: root.path,
             objects: [(object, [code])], debugDylibEnabled: false, isRunnable: true)

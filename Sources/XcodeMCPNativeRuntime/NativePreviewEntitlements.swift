@@ -14,8 +14,10 @@ struct NativePreviewEntitlements {
         guard let executable = Bundle(url: bundle)?.executableURL else {
             throw NativeRuntimeError.unsupportedContract("The preview product has no main executable: \(bundle.path)")
         }
-        return try Self(signed: signedEntitlements(in: bundle),
-                        simulatorSections: readSimulatorSections(in: executable))
+        guard let file = try NativePreviewBinary.file(at: executable) else {
+            throw NativeRuntimeError.unsupportedContract("The preview product has no arm64 executable: \(executable.path)")
+        }
+        return try Self(signed: signedEntitlements(in: bundle), simulatorSections: readSimulatorSections(in: executable, file: file))
     }
 
     private static func staticCode(at bundle: URL) throws -> SecStaticCode {
@@ -40,9 +42,10 @@ struct NativePreviewEntitlements {
         // carries the process entitlements in that case.
         let bundle = NativePreviewStaging.productBundle(containing: output)
         let executable = bundle.flatMap { Bundle(url: $0)?.executableURL } ?? output
-        guard try NativePreviewBinary.file(at: executable, architecture: architecture)?.header.fileType == .execute else { return nil }
+        guard let file = try NativePreviewBinary.file(at: executable, architecture: architecture),
+              file.header.fileType == .execute else { return nil }
         if platform.isSimulator {
-            return try Self(signed: nil, simulatorSections: readSimulatorSections(in: executable, architecture: architecture))
+            return try Self(signed: nil, simulatorSections: readSimulatorSections(in: executable, file: file))
         }
         return try Self(signed: signedEntitlements(in: bundle ?? executable), simulatorSections: [:])
     }
@@ -68,25 +71,9 @@ struct NativePreviewEntitlements {
         return try PropertyListSerialization.data(fromPropertyList: entitlements, format: .xml, options: 0)
     }
 
-    private static func readSimulatorSections(in executable: URL, architecture: String = "arm64") throws -> [String: Data] {
-        guard let file = try NativePreviewBinary.file(at: executable, architecture: architecture) else {
-            throw NativeRuntimeError.unsupportedContract("The preview product has no \(architecture) executable: \(executable.path)")
-        }
+    private static func readSimulatorSections(in executable: URL, file: MachOFile) throws -> [String: Data] {
         // Both encodings describe Simulator capabilities separately from the code signature.
-        let sections = file.sections64.filter {
-            $0.segmentName == "__TEXT" && ($0.sectionName == "__entitlements" || $0.sectionName == "__ents_der")
-        }
-        guard !sections.isEmpty else { return [:] }
-        let data = try Data(contentsOf: executable, options: .mappedIfSafe)
-        var result: [String: Data] = [:]
-        for section in sections {
-            let (start, overflowed) = file.headerStartOffset.addingReportingOverflow(section.offset)
-            guard !overflowed, start >= 0, section.size >= 0, start <= data.count, section.size <= data.count - start else {
-                throw NativeRuntimeError.unsupportedContract("The preview product's Simulator entitlement section is truncated: \(executable.path)")
-            }
-            result[section.sectionName] = data.subdata(in: start..<(start + section.size))
-        }
-        return result
+        try NativePreviewBinary.sections(in: file, at: executable, segment: "__TEXT", names: ["__entitlements", "__ents_der"])
     }
 
     private static func check(_ status: OSStatus, operation: String, bundle: URL) throws {

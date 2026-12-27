@@ -732,6 +732,25 @@ enum NativePreviewStaging {
         return ["-module-cache-path", cache, "-sdk-module-cache-path", cache, "-clang-scanner-module-cache-path", cache]
     }
 
+    // A build phase can remove a -sectcreate input after linking. Its
+    // bytes remain in the matching slice of the product that consumed it.
+    static func sectionInput(_ path: String, segment: String, name: String, target: NativePreviewBuild.Target,
+                             directory: URL) throws -> String {
+        guard let input = target.url(for: path), let product = target.outputURL else { return path }
+        do {
+            _ = try input.checkResourceIsReachable()
+            return path
+        } catch CocoaError.fileReadNoSuchFile {
+            guard let file = try NativePreviewBinary.file(at: product, architecture: target.architecture),
+                  let data = try NativePreviewBinary.sections(in: file, at: product, segment: segment, names: [name])[name] else {
+                return path
+            }
+            let copy = directory.appendingPathComponent(UUID().uuidString)
+            try data.write(to: copy)
+            return copy.path
+        }
+    }
+
     // Keep the driver's argument order and redirect its auxiliary outputs and
     // file lists away from Xcode's build directory.
     static func stagedLinkCommand(_ target: NativePreviewBuild.Target, arguments original: [NativePreviewBuild.Target.LinkArgument],
@@ -754,7 +773,7 @@ enum NativePreviewStaging {
         }
         var removed: [Int: ObjectSlot] = [:]
         var lists: [(file: URL, entries: [String])] = []
-        var remaining: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
+        var remaining: [NativePreviewBuild.Target.LinkDestination: (count: Int, section: [String]?)] = [:]
         var options: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
         var redirectedOutput = false
         var llvm: [NativePreviewBuildInputs.ForwardedArgument] = []
@@ -766,7 +785,7 @@ enum NativePreviewStaging {
             // Swift and Clang pass positional inputs to ld. Values consumed
             // by the driver itself never supply operands to linker options.
             let bare = (destination == .clang || destination == .driver) && !value.hasPrefix("-")
-                && options[destination] == nil && remaining[destination, default: 0] == 0
+                && options[destination] == nil && remaining[destination] == nil
             func stagedInput(_ path: String, option: Int? = nil, list: (index: Int, offset: Int)? = nil) -> String? {
                 var input = path
                 if !suffixes.isEmpty, list == nil, let file = target.url(for: path),
@@ -781,8 +800,14 @@ enum NativePreviewStaging {
             }
             let layer: NativePreviewBuild.Target.LinkDestination =
                 bare || destination == .clangLinker || destination == .architectureLinker ? .linker : destination
-            if let count = remaining[layer], count > 0 {
-                remaining[layer] = count - 1
+            if var operands = remaining.removeValue(forKey: layer) {
+                if operands.count > 1 {
+                    operands.section?.append(value)
+                    operands.count -= 1
+                    remaining[layer] = operands
+                } else if let names = operands.section {
+                    staged[index]?.value = try sectionInput(value, segment: names[0], name: names[1], target: target, directory: directory)
+                }
                 continue
             }
             if let start = options.removeValue(forKey: layer) {
@@ -832,8 +857,9 @@ enum NativePreviewStaging {
                 else if excludingLibrary(false, String(value.dropFirst(option.count))) { staged[index] = nil }
             } else {
                 let count = NativePreviewBuild.Target.nonInputOperandCount(for: value)
-                if count > 0 { remaining[layer] = count }
-                else if let replacement = stagedInput(value) { staged[index]?.value = replacement }
+                if count > 0 {
+                    remaining[layer] = (count, value == "-sectcreate" ? [] : nil)
+                } else if let replacement = stagedInput(value) { staged[index]?.value = replacement }
                 else { staged[index] = nil }
             }
         }

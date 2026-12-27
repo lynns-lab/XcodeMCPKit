@@ -128,6 +128,24 @@ enum NativePreviewBinary {
         return try file(at: url, header: header)
     }
 
+    static func sections(in file: MachOFile, at url: URL, segment: String, names: Set<String>) throws -> [String: Data] {
+        let sections = file.sections64.filter {
+            $0.segmentName == segment && names.contains($0.sectionName) && $0.offset != 0
+        }
+        guard !sections.isEmpty else { return [:] }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        var result: [String: Data] = [:]
+        for section in sections {
+            let (start, overflowed) = file.headerStartOffset.addingReportingOverflow(section.offset)
+            guard !overflowed, start >= 0, start <= data.count,
+                  let size = Int(exactly: section.layout.size), size <= data.count - start else {
+                throw NativeRuntimeError.unsupportedContract("The section \(segment),\(section.sectionName) is truncated: \(url.path)")
+            }
+            result[section.sectionName] = data.subdata(in: start..<(start + size))
+        }
+        return result
+    }
+
     private typealias Header = (bytes: Data, offset: Int, cpu: CPUType, size: Int?)
 
     private static func file(at url: URL, header: Header) throws -> MachOFile? {

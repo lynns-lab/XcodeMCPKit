@@ -63,6 +63,10 @@ struct NativePreviewEntitlementsTests {
             try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", platform.sdk, "clang", "-target", platform.triple,
                 "-isysroot", sdk, "-bundle", product.root.appendingPathComponent("main.c").path, "-o", binary.path])
             link = ["clang", "-bundle", "-bundle_loader", executable.path, object.path, "-o", binary.path]
+        } else if platform.isSimulator {
+            let intermediate = product.root.appendingPathComponent("simulator.plist")
+            link.append("-Wl,-sectcreate,__TEXT,__entitlements," + intermediate.path)
+            try FileManager.default.removeItem(at: intermediate)
         }
         let target = NativePreviewBuild.Target(moduleName: "Fixture", buildableName: plugin ? "Plugin.bundle" : "Fixture.app", sdkRoot: platform.sdk,
             sdkVariant: nil, architecture: "arm64",
