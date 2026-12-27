@@ -70,7 +70,8 @@ struct NativePreviewToolTests {
         let counts = root.appendingPathComponent("Registration.gcda")
         let records = root.appendingPathComponent("Link Records")
         try FileManager.default.createDirectory(at: records, withIntermediateDirectories: true)
-        let products = objects.map(\.file) + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product, thinLink, notes]
+        let stackUsage = root.appendingPathComponent("App.su")
+        let products = objects.map(\.file) + [diagnostics, dependenciesFile, references, optimizationRecord, strings, product, thinLink, notes, stackUsage]
         for file in products { try Data("original".utf8).write(to: file) }
         let sdk = try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "--show-sdk-path"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -113,6 +114,7 @@ struct NativePreviewToolTests {
             try "func extraValue() -> Int32 { bridgeValue() }".write(to: extra, atomically: true, encoding: .utf8)
             link = ["swiftc", object.path, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-parse-as-library",
                 "-explicit-module-build", "-module-cache-path", records.path, "-driver-force-response-files", "-explicit-auto-linking",
+                "-Xfrontend", "-Xllvm", "-Xfrontend", "-save-ir=" + records.appendingPathComponent("Link.ll").path,
                 "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path, "-l", "stdc++",
                 "-Xclang-linker", "-flto=thin", "-Xclang-linker", "-fthin-link-bitcode=" + thinLink.path,
                 "-Xcc", "-Xclang=-header-include-file", "-Xcc", "-Xclang=" + strings.path,
@@ -234,10 +236,12 @@ struct NativePreviewToolTests {
                 return getsectiondata(&_mh_execute_header, "__APP", "__table", &size) ? value : -1;
             }
             """.write(to: generated, atomically: true, encoding: .utf8)
-            link += ["-iframework", vendor.path, "-Wp,-dependency-file," + dependenciesFile.path + ",-MT,Link,-DLINK_SETTING=7",
+            link += ["-iframework", vendor.path, "-Wp,-dependency-file," + dependenciesFile.path + ",-MT,Link",
                      "--emit-source-metadata=" + records.appendingPathComponent("Source.json").path,
                      "-Xclang", "-emit-symbol-graph", "-Xclang", "--symbol-graph-dir=" + records.path,
                      "-gen-cdb-fragment-path", records.path,
+                     "-Wp,-mllvm,-stack-usage-file,-DLINK_SETTING=7",
+                     "-Xclang", "-mllvm", "-Xclang", records.appendingPathComponent("Link.su").path,
                      "-MMD", "-MF", dependenciesFile.path,
                      "-MJ", references.path, "--serialize-diagnostics", diagnostics.path, "-ftime-trace=" + optimizationRecord.path,
                      "-Xclang", "-header-include-file", "-Xclang", strings.path,
@@ -256,6 +260,7 @@ struct NativePreviewToolTests {
                 "-cache-replay-prefix-map", "/^source", root.path,
                 "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
+                "-Xllvm", "-stack-usage-file=" + stackUsage.path,
                 "-Xcc", "-Xclang", "-Xcc", "-header-include-file", "-Xcc", "-Xclang", "-Xcc", references.path,
                 "@Compile.rsp", "-emit-reference-dependencies-path", references.path,
                 "-save-optimization-record-path", optimizationRecord.path,

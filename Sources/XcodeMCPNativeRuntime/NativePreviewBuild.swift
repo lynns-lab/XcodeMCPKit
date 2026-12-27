@@ -530,6 +530,7 @@ final class NativePreviewBuild {
         private func linkArguments(in raw: [String]) throws
             -> (arguments: [LinkArgument], swiftDirectory: URL?, clangDirectory: URL?, swiftCompilerArguments: [String]) {
             var command = try expandedCommand(raw, in: driverDirectory)
+            NativePreviewBuildInputs.removeLLVMOutputs(from: &command)
             guard let executable = command.first else { return ([], nil, nil, []) }
             if Self.linkTools.contains(URL(filePath: executable).lastPathComponent) { return (command.map { LinkArgument($0, .driver) }, nil, nil, []) }
             let driver = LinkArgument(executable, .driver)

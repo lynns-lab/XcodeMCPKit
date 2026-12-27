@@ -47,6 +47,87 @@ struct NativePreviewBuildInputs {
 
     // A driver can compile additional sources while linking a product.
     // Auxiliary files produced by that compilation belong to the original build.
+    private static let llvmOutputOptions: Set<Substring> = [
+        "stack-usage-file", "info-output-file", "save-ir", "save-irgen", "save-sil", "sil-stats-output-file",
+        "as-secure-log-file", "ir-dump-directory", "module-summary-dot-file", "print-on-crash-path",
+        "lowertypetests-write-summary", "wholeprogramdevirt-write-summary",
+    ]
+
+    // LLVM sees one stream even when the option and its path came through
+    // different forwarding flags. Keep the original slots so other arguments
+    // (including the rest of a comma-separated -Wp list) stay in place.
+    static func removeLLVMOutputs(from command: inout [String]) {
+        guard command.contains(where: { $0 == "-Xllvm" || $0 == "-mllvm" || $0.hasPrefix("-mllvm=")
+            || $0.hasPrefix("-Xclang=-mllvm") || ($0.hasPrefix("-Wp,") && $0.contains("mllvm")) }) else { return }
+        typealias Argument = (value: String, slots: [Int])
+        var removed = IndexSet()
+        var lists: [(slots: [Int], values: [Argument])] = []
+        var nextSlot = command.count
+        func discardOutputs(_ values: [Argument]) {
+            var options = values.makeIterator()
+            while let argument = options.next() {
+                let name = argument.value.drop(while: { $0 == "-" }).prefix { $0 != "=" }
+                guard llvmOutputOptions.contains(name) else { continue }
+                removed.formUnion(IndexSet(argument.slots))
+                if name.endIndex == argument.value.endIndex, let path = options.next() {
+                    removed.formUnion(IndexSet(path.slots))
+                }
+            }
+        }
+        func collect(_ arguments: some Sequence<Argument>) -> [Argument] {
+            var preprocessor: [Argument] = []
+            var frontend: [Argument] = []
+            var llvm: [Argument] = []
+            var forwarded: [Substring: [Argument]] = [:]
+            var iterator = arguments.makeIterator()
+            while let argument = iterator.next() {
+                let value = argument.value
+                guard value.hasPrefix("-") else { continue }
+                if value.hasPrefix("-Wp,") {
+                    let parts: [Argument] = value.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map {
+                        defer { nextSlot += 1 }
+                        return (String($0), [nextSlot])
+                    }
+                    lists.append((argument.slots, parts))
+                    preprocessor += parts
+                    continue
+                }
+                let option = value.prefix { $0 != "=" }
+                switch option {
+                case "-Xllvm", "-mllvm", "-Xfrontend", "-Xcc", "-Xclang", "-Xpreprocessor", "-Xclang-linker", "-Xlinker": break
+                default: guard option.hasPrefix("-Xarch_") else { continue }
+                }
+                let operand: Argument
+                if option.endIndex != value.endIndex {
+                    operand = (String(value[value.index(after: option.endIndex)...]), argument.slots)
+                } else if let next = iterator.next() {
+                    operand = (next.value, argument.slots + next.slots)
+                } else { continue }
+                switch option {
+                case "-Xllvm", "-mllvm": llvm.append(operand)
+                case "-Xfrontend", "-Xclang": frontend.append(operand)
+                case "-Xpreprocessor": preprocessor.append(operand)
+                default: forwarded[option, default: []].append(operand)
+                }
+            }
+            for values in forwarded.values { discardOutputs(collect(values)) }
+            // The drivers put forwarded frontend arguments before their
+            // own LLVM options. Clang passes preprocessor arguments first.
+            if preprocessor.isEmpty && frontend.isEmpty { return llvm }
+            return collect(preprocessor + frontend) + llvm
+        }
+        discardOutputs(collect(command.enumerated().lazy.map { (value: $0.element, slots: [$0.offset]) }))
+        for list in lists.reversed() {
+            let kept = list.values.filter { !removed.contains($0.slots[0]) }
+            if kept.isEmpty { removed.formUnion(IndexSet(list.slots)) }
+            else if kept.count != list.values.count, let slot = list.slots.last {
+                command[slot] = "-Wp," + kept.map(\.value).joined(separator: ",")
+            }
+        }
+        removed.remove(integersIn: command.count..<nextSlot)
+        for range in removed.rangeView.reversed() { command.removeSubrange(range) }
+    }
+
     static func swiftAuxiliaryOutputOperands(_ option: String) -> Int? {
         switch option {
         case "-serialize-diagnostics-path", "-dependency-scan-serialize-diagnostics-path", "-supplementary-output-file-map",
@@ -721,7 +802,11 @@ struct NativePreviewBuildInputs {
     }
 
     static func writeResponseArguments(_ values: some Sequence<String>, to file: URL, syntax: ResponseFileSyntax) throws {
-        let flags = values.map { argument in
+        // Staging can combine separate -Wl arguments into a single linker
+        // command, including LLVM options for link-time optimization.
+        var arguments = Array(values)
+        removeLLVMOutputs(from: &arguments)
+        let flags = arguments.map { argument in
             var escaped = argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
             if syntax == .swiftDriver { escaped = escaped.replacingOccurrences(of: "'", with: "\\'") }
             return "\"" + escaped + "\""
