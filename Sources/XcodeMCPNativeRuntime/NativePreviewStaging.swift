@@ -129,7 +129,7 @@ enum NativePreviewStaging {
                 var found = target.objectFiles.contains { objects.contains($0.resolvingSymlinksInPath()) }
                 let files: [URL]
                 do { files = try target.linkDependencies().files }
-                catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                catch let error as NativePipelineRequired {
                     // An unrelated archive can outlive its link file list. Its
                     // contents still identify the objects libtool merged.
                     guard let product, let output = target.outputURL,

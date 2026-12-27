@@ -169,10 +169,16 @@ final class NativePreviewProcess {
         var flags = frontend ? [command[1]] : []
         if syntax == .swiftDriver { flags.append("-driver-force-response-files") }
         flags.append("@" + responseFile.path)
+        // A standalone assembler takes its log path from the environment.
+        var overrides: [String: String] = [:]
+        if environment["AS_SECURE_LOG_FILE"] != nil {
+            overrides["AS_SECURE_LOG_FILE"] = responseFile.appendingPathExtension("as.log").path
+        }
         if let sdk {
-            _ = try await run("/usr/bin/xcrun", ["--sdk", sdk, command[0]] + flags, directory: directory, errorLog: errorLog)
+            _ = try await run("/usr/bin/xcrun", ["--sdk", sdk, command[0]] + flags, environment: overrides,
+                              directory: directory, errorLog: errorLog)
         } else {
-            _ = try await run(command[0], flags, directory: directory, errorLog: errorLog)
+            _ = try await run(command[0], flags, environment: overrides, directory: directory, errorLog: errorLog)
         }
     }
 

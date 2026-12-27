@@ -56,13 +56,14 @@ struct NativePreviewBuildInputs {
     // LLVM sees one stream even when the option and its path came through
     // different forwarding flags. Keep the original slots so other arguments
     // (including the rest of a comma-separated -Wp list) stay in place.
-    static func removeLLVMOutputs(from command: inout [String]) {
+    static func isolateForwardedOutputs(in command: inout [String], assemblerLog: URL? = nil) {
         guard command.contains(where: { $0 == "-Xllvm" || $0 == "-mllvm" || $0.hasPrefix("-mllvm=")
-            || $0.hasPrefix("-Xclang=-mllvm") || ($0.hasPrefix("-Wp,") && $0.contains("mllvm")) }) else { return }
+            || $0.hasPrefix("-Xclang=-mllvm") || ($0.hasPrefix("-Wp,") && $0.contains("mllvm"))
+            || (assemblerLog != nil && $0.hasPrefix("-") && $0.contains("-as-secure-log-file")) }) else { return }
         typealias Argument = (value: String, slots: [Int])
         var removed = IndexSet()
-        var lists: [(slots: [Int], values: [Argument])] = []
-        var nextSlot = command.count
+        var lists: [(slots: [Int], parts: Range<Int>)] = []
+        let originalCount = command.count
         func discardOutputs(_ values: [Argument]) {
             var options = values.makeIterator()
             while let argument = options.next() {
@@ -83,13 +84,19 @@ struct NativePreviewBuildInputs {
             while let argument = iterator.next() {
                 let value = argument.value
                 guard value.hasPrefix("-") else { continue }
+                if value == "-as-secure-log-file", let assemblerLog,
+                   let operand = iterator.next(), let slot = operand.slots.last {
+                    // .secure_log_unique requires a log even for a temporary object.
+                    let prefix = command[slot].dropLast(operand.value.count)
+                    command[slot] = prefix + assemblerLog.path
+                    continue
+                }
                 if value.hasPrefix("-Wp,") {
-                    let parts: [Argument] = value.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map {
-                        defer { nextSlot += 1 }
-                        return (String($0), [nextSlot])
-                    }
+                    let start = command.count
+                    command += value.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+                    let parts = start..<command.count
                     lists.append((argument.slots, parts))
-                    preprocessor += parts
+                    preprocessor += parts.map { (command[$0], [$0]) }
                     continue
                 }
                 let option = value.prefix { $0 != "=" }
@@ -118,13 +125,14 @@ struct NativePreviewBuildInputs {
         }
         discardOutputs(collect(command.enumerated().lazy.map { (value: $0.element, slots: [$0.offset]) }))
         for list in lists.reversed() {
-            let kept = list.values.filter { !removed.contains($0.slots[0]) }
+            let kept = list.parts.filter { !removed.contains($0) }
             if kept.isEmpty { removed.formUnion(IndexSet(list.slots)) }
-            else if kept.count != list.values.count, let slot = list.slots.last {
-                command[slot] = "-Wp," + kept.map(\.value).joined(separator: ",")
+            else if let slot = list.slots.last {
+                command[slot] = "-Wp," + kept.map { command[$0] }.joined(separator: ",")
             }
         }
-        removed.remove(integersIn: command.count..<nextSlot)
+        removed.remove(integersIn: originalCount..<command.count)
+        command.removeSubrange(originalCount...)
         for range in removed.rangeView.reversed() { command.removeSubrange(range) }
     }
 
@@ -805,7 +813,7 @@ struct NativePreviewBuildInputs {
         // Staging can combine separate -Wl arguments into a single linker
         // command, including LLVM options for link-time optimization.
         var arguments = Array(values)
-        removeLLVMOutputs(from: &arguments)
+        isolateForwardedOutputs(in: &arguments, assemblerLog: file.appendingPathExtension("as.log"))
         let flags = arguments.map { argument in
             var escaped = argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
             if syntax == .swiftDriver { escaped = escaped.replacingOccurrences(of: "'", with: "\\'") }

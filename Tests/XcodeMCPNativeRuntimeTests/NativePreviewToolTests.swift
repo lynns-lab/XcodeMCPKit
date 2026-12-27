@@ -218,7 +218,7 @@ struct NativePreviewToolTests {
             let literal = root.appendingPathComponent("Libraries.LinkFileList")
             try Data("\(vendor.path)/libFirst.a\n".utf8).write(to: literal)
             try """
-            -u _OBJC_CLASS_$_SnippetRegistration "\(archive.path)" -needed_framework Marker
+            "\(archive.path)" -needed_framework Marker
             -possible_library "\(root.path)/Absent.a"
             -image_suffix _debug -L "\(vendor.path)" -filelist "\(literal.path)" -lSecond
             -alias _sourceValue _aliasedValue -dead_strip -unexported_symbol _privateEntry
@@ -229,6 +229,7 @@ struct NativePreviewToolTests {
             try """
             #include <mach-o/getsect.h>
             #include <mach-o/ldsyms.h>
+            __asm__(".secure_log_unique \\"fixture\\"");
             __attribute__((used,section("__VALUES,__input"))) int value;
             extern "C" void registerValue() { value = LINK_SETTING; }
             extern "C" int linkedValue() {
@@ -236,7 +237,9 @@ struct NativePreviewToolTests {
                 return getsectiondata(&_mh_execute_header, "__APP", "__table", &size) ? value : -1;
             }
             """.write(to: generated, atomically: true, encoding: .utf8)
-            link += ["-iframework", vendor.path, "-Wp,-dependency-file," + dependenciesFile.path + ",-MT,Link",
+            link += ["-u_OBJC_CLASS_$_SnippetRegistration", "-iframework", vendor.path,
+                     "-Xclang", "-as-secure-log-file", "-Xclang", records.appendingPathComponent("Assembly.log").path,
+                     "-Wp,-dependency-file," + dependenciesFile.path + ",-MT,Link",
                      "--emit-source-metadata=" + records.appendingPathComponent("Source.json").path,
                      "-Xclang", "-emit-symbol-graph", "-Xclang", "--symbol-graph-dir=" + records.path,
                      "-gen-cdb-fragment-path", records.path,
@@ -283,7 +286,9 @@ struct NativePreviewToolTests {
             print(#filePath, base + (\(expression)), URL.self, "import NotAModule", Bundle.main.bundleIdentifier ?? "missing", NSApplication.self)
             """, purpose: "Read a file-private value", timeout: nil)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
-            let process = NativePreviewProcess(installation: installation, artifacts: directory)
+            var environment = ProcessInfo.processInfo.environment
+            environment["AS_SECURE_LOG_FILE"] = records.appendingPathComponent("Driver.log").path
+            let process = NativePreviewProcess(installation: installation, artifacts: directory, baseEnvironment: environment)
             let program = try await snippet.build(source: source, selection: .init(source: target, host: target),
                 platform: .macOS, directory: directory, process: process)
             if !script {
@@ -627,7 +632,8 @@ struct NativePreviewToolTests {
             other.buildManifest = manifest
             let recovered = try NativePreviewStaging.selectTarget([other, hosts[1], package], source: source, platform: .iOS, forSnippet: true)
             #expect(recovered.host.outputURL == hosts[1].outputURL)
-            #expect(throws: CocoaError.self) { try other.linkedInputs() }
+            let missingList = #expect(throws: NativePipelineRequired.self) { try other.linkedInputs() }
+            #expect(missingList?.reason?.contains(list.lastPathComponent) == true)
             other.linkCommandLine.append(product.path)
             let ambiguous = #expect(throws: NativePipelineRequired.self) {
                 try NativePreviewStaging.selectTarget([other, hosts[1], package], source: source, platform: .iOS, forSnippet: true)

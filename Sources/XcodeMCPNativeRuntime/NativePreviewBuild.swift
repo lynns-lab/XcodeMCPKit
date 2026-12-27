@@ -260,7 +260,7 @@ final class NativePreviewBuild {
                 "-assert-weak-l", "-delay-l", "-merge-l", "-possible-l"].first { argument.hasPrefix($0) }
         }
 
-        func fileListEntries(_ operand: String) throws -> [String] {
+        func fileListEntries(_ operand: String, recoverMembership: () -> [String]? = { nil }) throws -> [String] {
             var file = url(for: operand) ?? URL(filePath: operand)
             var prefix = ""
             // ld prefers an existing filename containing a comma over file[,dirname].
@@ -269,7 +269,11 @@ final class NativePreviewBuild {
                 file = url(for: path) ?? URL(filePath: path)
                 prefix = String(operand[operand.index(after: comma)...]) + "/"
             }
-            return try String(contentsOf: file, encoding: .utf8).split(whereSeparator: \.isNewline).map { prefix + $0 }
+            do { return try String(contentsOf: file, encoding: .utf8).split(whereSeparator: \.isNewline).map { prefix + $0 } }
+            catch CocoaError.fileReadNoSuchFile {
+                if let entries = recoverMembership() { return entries }
+                throw NativePipelineRequired(reason: "The build did not retain the link file list \(file.path) for \(buildableName).")
+            }
         }
 
         struct LinkInputs {
@@ -427,12 +431,7 @@ final class NativePreviewBuild {
                 } else if operands > 0 {
                     index += operands
                 } else if argument == "-filelist", let next {
-                    let entries: [String]
-                    do { entries = try fileListEntries(next) }
-                    catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                        guard let recovered = recoverMembership(next, command) else { throw error }
-                        entries = recovered
-                    }
+                    let entries = try fileListEntries(next) { recoverMembership(next, command) }
                     for entry in entries {
                         if let file = url(for: entry) {
                             let literal = Self.imageVariant(of: file, libraryOption: false, suffixes: suffixes) != nil
@@ -530,7 +529,7 @@ final class NativePreviewBuild {
         private func linkArguments(in raw: [String]) throws
             -> (arguments: [LinkArgument], swiftDirectory: URL?, clangDirectory: URL?, swiftCompilerArguments: [String]) {
             var command = try expandedCommand(raw, in: driverDirectory)
-            NativePreviewBuildInputs.removeLLVMOutputs(from: &command)
+            NativePreviewBuildInputs.isolateForwardedOutputs(in: &command)
             guard let executable = command.first else { return ([], nil, nil, []) }
             if Self.linkTools.contains(URL(filePath: executable).lastPathComponent) { return (command.map { LinkArgument($0, .driver) }, nil, nil, []) }
             let driver = LinkArgument(executable, .driver)
@@ -695,6 +694,12 @@ final class NativePreviewBuild {
                     if option == "-Xpreprocessor" ? preprocessor.keep(operand) : frontend.keep(operand) {
                         result += [.init(option, compiler), .init(operand, compiler)]
                     }
+                } else if argument.hasPrefix("-u"), argument != "-u",
+                          !["-undef", "-undefined", "-unexported_symbols_list", "-umbrella"].contains(argument),
+                          !argument.hasPrefix("-unwindlib=") {
+                    // Clang splits a joined undefined symbol before invoking
+                    // ld. Options forwarded directly to ld keep their spelling.
+                    result += [.init("-u", linker), .init(String(argument.dropFirst(2)), linker)]
                 } else if Self.clangCompilerOptions.contains(argument) || Self.driverOptions.contains(argument) {
                     guard let operand = arguments.next() else {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
