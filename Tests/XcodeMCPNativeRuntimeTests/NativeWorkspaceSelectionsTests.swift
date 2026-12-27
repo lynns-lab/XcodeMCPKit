@@ -328,6 +328,26 @@ struct NativeWorkspaceSelectionsTests {
         }
     }
 
+    @Test func aReportedSchemeDestinationCanBecomeEligibleAfterTheDeadline() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections(destinationTimeout: .milliseconds(50))
+        let selected = await selections.finish("XcodeSwitchScheme", changesWorkspace: true, output: [
+            "activeSchemeName": .string("App"), "activeDestinationDisplayTitle": .string("My Mac"),
+        ], reportsSelection: true, in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations" { return ["destinations": .array([])] }
+            return try await workspace.run(tool, arguments)
+        }
+
+        workspace.destination = "My Mac (Mac Catalyst)"
+        workspace.unavailableDestination = "My Mac"
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "BuildProject", requested: selected, in: "w1", run: workspace.run)
+        }
+        workspace.unavailableDestination = nil
+        #expect(try await selections.prepare(for: "BuildProject", requested: selected, in: "w1", run: workspace.run))
+        #expect(workspace.destination == "My Mac")
+    }
+
     @Test(arguments: [false, true])
     func switchingTestPlansRetainsTheSessionsDestination(replacedScheme: Bool) async throws {
         let workspace = Workspace()

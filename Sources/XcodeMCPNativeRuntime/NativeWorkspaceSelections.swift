@@ -383,7 +383,12 @@ final class NativeWorkspaceSelections {
                     if let plan = NativeWorkspaceSelection.string(output["activeTestPlanName"]),
                        plan != active?.testPlanName { return .unknown }
                     if let destination = NativeWorkspaceSelection.string(output["activeDestinationDisplayTitle"]),
-                       destination != selected.destination { return .unknown }
+                       destination != selected.destination {
+                        // A reload may have started after Xcode reported the destination.
+                        // Keep that choice for restore() to verify before the next operation.
+                        guard selected.pendingDestination != nil else { return .unknown }
+                        return NativeWorkspaceSelection(scheme: selected.scheme, destination: destination, testPlan: selected.testPlan)
+                    }
                 }
                 return selected
             } catch { return .unknown }
