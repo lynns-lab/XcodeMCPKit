@@ -165,7 +165,8 @@ struct NativePreviewBuildInputs {
              "-stats-output-dir", "-scanner-output-dir", "-save-optimization-record-path", "-save-optimization-record-passes",
              "-dump-api-path", "-dump-migration-states-dir", "-pch-output-dir":
             return operands
-        case "-emit-localized-strings", "-save-optimization-record", "-save-temps", "-emit-dependencies",
+        // Verification can write fixes to the input path even through a Swift VFS overlay.
+        case "-verify-apply-fixes", "-emit-localized-strings", "-save-optimization-record", "-save-temps", "-emit-dependencies",
              "-emit-reference-dependencies", "-serialize-diagnostics", "-emit-symbol-graph", "-emit-module",
              "-emit-objc-header", "-emit-module-interface", "-emit-tbd", "-emit-module-summary",
              "-emit-api-descriptor", "-emit-digester-baseline", "-emit-loaded-module-trace":
@@ -184,11 +185,11 @@ struct NativePreviewBuildInputs {
              "-diagnostic-log-file", "-header-include-file", "-stack-usage-file", "-dumpdir", "-dsym-dir",
              "-MJ", "-MF", "-MT", "-MQ", "-serialize-diagnostics", "--serialize-diagnostics", "-gen-cdb-fragment-path":
             return 1
-        case "-MMD", "-MD", "-MP", "-MV", "-save-temps", "--save-temps", "-fsave-optimization-record",
+        case "-fixit", "-fixit-recompile", "-MMD", "-MD", "-MP", "-MV", "-save-temps", "--save-temps", "-fsave-optimization-record",
              "-ftime-trace", "-save-stats", "-fmodule-output", "-emit-symbol-graph", "--emit-extension-symbol-graphs":
             return 0
         default:
-            if ["-MJ", "-MF", "-MT", "-MQ", "-dsym-dir", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
+            if ["-fixit=", "-MJ", "-MF", "-MT", "-MQ", "-dsym-dir", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
                 "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-",
                 "-fdiagnostics-add-output=", "-dump-minimization-hints=", "-fthin-link-bitcode=", "-fmodule-output=", "-fmodules-cache-path=",
                 "-fverify-debuginfo-preserve-export=", "--emit-source-metadata=", "--source-metadata-list=", "--symbol-graph-dir=",

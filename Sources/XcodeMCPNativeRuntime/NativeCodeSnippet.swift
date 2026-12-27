@@ -453,25 +453,28 @@ struct NativeCodeSnippet: Decodable {
     private func importAutolinks(_ generated: SourceText, command: [String], primary: Int, output: Int,
                                  sources: Set<URL>, paths: CompilerPaths, directory: URL, workingDirectory: URL?,
                                  process: NativePreviewProcess) async throws -> URL? {
-        guard let parsed = generated.parsed, !generated.importSource.isEmpty else { return nil }
-        let modules = Set(parsed.items.filter { $0.start >= generated.prefixLength }.compactMap(\.module))
-        var exclusions = IndexSet()
-        for index in command.indices {
-            switch command[index] {
-            case "-disable-autolink-frameworks", "-disable-all-autolinking": exclusions.insert(index)
-            case "-disable-autolink-framework" where command.indices.contains(index + 1) && modules.contains(command[index + 1]):
-                exclusions.insert(integersIn: index..<(index + 2))
-            default: continue
-            }
-        }
-        guard !exclusions.isEmpty else { return nil }
+        guard !generated.importSource.isEmpty,
+              command.contains(where: { $0 == "-disable-all-autolinking" || $0.hasPrefix("-disable-autolink-") }) else { return nil }
         let file = directory.appendingPathComponent("Imports.swift")
         let object = directory.appendingPathComponent("Imports.o")
         try generated.importSource.write(to: file, atomically: true, encoding: .utf8)
         var invocation = command
         invocation[primary + 1] = file.path
         invocation[output + 1] = object.path
-        for range in exclusions.rangeView.reversed() { invocation.removeSubrange(range) }
+        // Modules can name different libraries in their module maps. Let Swift
+        // resolve those names without reimporting the target's bridging header.
+        for index in invocation.indices.reversed() {
+            if index > 0, invocation[index - 1] == "-Xcc" || invocation[index - 1] == "-Xllvm" { continue }
+            switch invocation[index] {
+            case "-disable-autolink-frameworks", "-disable-all-autolinking", "-import-underlying-module":
+                invocation.remove(at: index)
+            case "-disable-autolink-framework", "-disable-autolink-library", "-import-module",
+                 "-import-objc-header", "-import-bridging-header", "-internal-import-bridging-header",
+                 "-import-pch", "-internal-import-pch", "-bridging-header-pch-key":
+                if invocation.indices.contains(index + 1) { invocation.removeSubrange(index...index + 1) }
+            default: continue
+            }
+        }
         if let list = invocation.firstIndex(of: "-filelist"), invocation.indices.contains(list + 1) {
             invocation.removeSubrange(list...list + 1)
         } else {

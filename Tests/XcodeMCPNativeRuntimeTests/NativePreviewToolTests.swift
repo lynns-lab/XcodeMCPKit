@@ -96,6 +96,8 @@ struct NativePreviewToolTests {
         let expression: String
         let support = root.appendingPathComponent("Private/libSupport.dylib")
         let neighbor = root.appendingPathComponent("Additional Libraries/libNeighbor.dylib")
+        let implementation = root.appendingPathComponent("Link Bridge.c")
+        let bridgeSource = Data("int bridgeValue() { return 42; }".utf8)
         if script {
             try await compilePreviewLibrary(at: neighbor, platform: .macOS,
                 installName: "@executable_path/Additional Libraries/libNeighbor.dylib")
@@ -109,9 +111,8 @@ struct NativePreviewToolTests {
             let generated = root.appendingPathComponent("Client's Generated.swift")
             let extra = root.appendingPathComponent("Extra.swift")
             let bridge = root.appendingPathComponent("Link Bridge.h")
-            let implementation = root.appendingPathComponent("Link Bridge.c")
             try Data("int bridgeValue(void);".utf8).write(to: bridge)
-            try Data("int bridgeValue(void) { return 42; }".utf8).write(to: implementation)
+            try bridgeSource.write(to: implementation)
             try """
             @_cdecl("generated_value") public func linkedValue() -> Int32 {
             #if LINK_SETTING
@@ -127,6 +128,7 @@ struct NativePreviewToolTests {
                 "-explicit-module-build", "-module-cache-path", records.path, "-driver-force-response-files", "-explicit-auto-linking",
                 "-Xfrontend", "-Xllvm", "-Xfrontend", "-save-ir=" + records.appendingPathComponent("Link.ll").path,
                 "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path, "-l", "stdc++",
+                "-Xclang-linker", "-Wstrict-prototypes", "-Xclang-linker", "-Xclang=-fixit-recompile",
                 "-Xclang-linker", "-fsanitize-coverage=trace-pc-guard",
                 "-Xclang-linker", "-flto=thin", "-Xclang-linker", "-fthin-link-bitcode=" + thinLink.path,
                 "-Xcc", "-Xclang=-header-include-file", "-Xcc", "-Xclang=" + strings.path,
@@ -160,7 +162,8 @@ struct NativePreviewToolTests {
             try object.path.write(to: compilerDirectory.appendingPathComponent("Outputs"), atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-require-explicit-availability=error", "-warnings-as-errors",
                 "-disable-implicit-concurrency-module-import", "-disable-autolink-framework", "AppKit",
-                "-F", root.path, "-disable-autolink-framework", "Excluded",
+                "-F", root.path, "-import-module", "Excluded", "-disable-autolink-framework", "Excluded",
+                "-disable-autolink-library", "sqlite3",
                 "-enable-upcoming-feature", "InternalImportsByDefault", "-filelist", fileList.lastPathComponent,
                 "-primary-filelist", "Primary", "-output-filelist", "Outputs"]
             let base = root.appendingPathComponent("Base.c")
@@ -328,6 +331,7 @@ struct NativePreviewToolTests {
             import Dispatch
             #sourceLocation()
             import CoreFoundation
+            import SQLite3
             import struct Foundation.URL; await _Concurrency.Task.yield()
             CFRunLoopStop(CFRunLoopGetMain())
             try await _Concurrency.Task.sleep(for: .milliseconds(10))
@@ -335,7 +339,8 @@ struct NativePreviewToolTests {
             import Excluded
             import UIKit
             #endif
-            print(#filePath, base + (\(expression)), URL.self, "import NotAModule", Bundle.main.bundleIdentifier ?? "missing", NSApplication.self)
+            print(#filePath, base + (\(expression)), URL.self, "import NotAModule", Bundle.main.bundleIdentifier ?? "missing",
+                  NSApplication.self, sqlite3_libversion_number() > 0)
             """, purpose: "Read a file-private value", timeout: nil)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             var environment = ProcessInfo.processInfo.environment
@@ -350,8 +355,9 @@ struct NativePreviewToolTests {
             }
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
-        #expect(output == "\(primary) 42 URL import NotAModule dev.lynnswap.App NSApplication\n")
+        #expect(output == "\(primary) 42 URL import NotAModule dev.lynnswap.App NSApplication true\n")
         #expect(try String(contentsOf: source, encoding: .utf8) == original)
+        if script { #expect(try Data(contentsOf: implementation) == bridgeSource) }
         #expect(try Data(contentsOf: overlay) == overlayData)
         #expect(!FileManager.default.fileExists(atPath: counts.path))
         #expect(try FileManager.default.contentsOfDirectory(atPath: records.path).isEmpty)
@@ -408,6 +414,7 @@ struct NativePreviewToolTests {
         @_silgen_name("preview_fixture_value") func increment() -> Int32
         public func value() -> Int32 { loaded() + increment() }
         """.utf8).write(to: source)
+        let original = try Data(contentsOf: source)
         let plugin = try executable("Plugin", wrapper: "bundle", marker: "payload")
         let loaderPath = explicitClient ? root.appendingPathComponent("LoaderLink") : loader
         if explicitClient { try FileManager.default.createSymbolicLink(at: loaderPath, withDestinationURL: loader) }
@@ -427,7 +434,7 @@ struct NativePreviewToolTests {
         let target = NativePreviewBuild.Target(moduleName: "Plugin", buildableName: "Plugin", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: bundle, linkerWorkingDirectory: root.path,
             objects: [(member, [source])], debugDylibEnabled: false, isRunnable: false,
-            compilerCommand: .init(arguments: compile, workingDirectory: root))
+            compilerCommand: .init(arguments: compile + ["-verify-apply-fixes"], workingDirectory: root))
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: source.lastPathComponent,
             codeSnippet: """
             for bundle in [Bundle(for: Token.self), Bundle.main] {
@@ -435,7 +442,7 @@ struct NativePreviewToolTests {
                     print(bundle.bundleIdentifier ?? "missing", try String(contentsOf: url, encoding: .utf8))
                 }
             }
-            print(value())
+            print(value()) // expected-warning {{do not rewrite the saved source}}
             """, purpose: "Read a plugin resource and call its loader", timeout: nil)
         let required = await #expect(throws: NativePipelineRequired.self) {
             try await NativePreviewTool.withStagedDirectory(in: root) { directory in
@@ -450,6 +457,7 @@ struct NativePreviewToolTests {
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
         #expect(output == (explicitClient ? "example.Plugin payload\nexample.Loader host\n42\n" : "42\n"))
+        #expect(try Data(contentsOf: source) == original)
     }
 
     @Test func previewResultMatchesTheAdvertisedOutputContract() {
