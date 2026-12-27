@@ -998,9 +998,23 @@ enum NativePreviewStaging {
         return signing
     }
 
+    static func signRenderer(in app: URL, product: URL, platform: NativePreviewPlatform, signing: [String],
+                             process: NativePreviewProcess) async throws {
+        if !platform.isSimulator {
+            let directory = platform.executableDirectory(in: app)
+            let renderer = directory.appendingPathComponent("XcodeMCPPreviewRenderer")
+            // The copied launcher can still seal the original Info.plist.
+            // prepareApp changed CFBundleExecutable to point to the renderer.
+            let launcher = Bundle(url: product)?.executableURL.map { directory.appendingPathComponent($0.lastPathComponent) }
+            try await signNestedCode(in: app, excluding: renderer, previousLauncher: launcher, process: process)
+        }
+        _ = try await process.run("/usr/bin/codesign", signing + [app.path])
+    }
+
     // Signing an executable inside Contents/MacOS seals the other code in
     // the staged bundle too. Sign missing slices before sealing their owner.
-    static func signNestedCode(in app: URL, excluding executable: URL, process: NativePreviewProcess) async throws {
+    private static func signNestedCode(in app: URL, excluding executable: URL, previousLauncher: URL? = nil,
+                                       process: NativePreviewProcess) async throws {
         let contents = app.appendingPathComponent("Contents")
         guard executable.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path == contents.standardizedFileURL.path else { return }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isExecutableKey]
@@ -1016,7 +1030,8 @@ enum NativePreviewStaging {
                       url.standardizedFileURL.path != executable.standardizedFileURL.path,
                       let image = try NativePreviewBinary.file(at: url) ?? NativePreviewBinary.file(at: url, architecture: "x86_64"),
                       [.execute, .dylib, .bundle].contains(image.header.fileType),
-                      try NativePreviewEntitlements.isUnsigned(url) else { continue }
+                      try NativePreviewEntitlements.needsSigning(url,
+                          infoPlistChanged: url.standardizedFileURL.path == previousLauncher?.standardizedFileURL.path) else { continue }
                 _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-",
                     "--preserve-metadata=identifier,entitlements,flags", url.path])
             }

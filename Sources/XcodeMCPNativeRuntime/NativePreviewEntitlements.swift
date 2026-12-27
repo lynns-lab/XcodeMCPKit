@@ -30,10 +30,11 @@ struct NativePreviewEntitlements {
         return code
     }
 
-    static func isUnsigned(_ file: URL) throws -> Bool {
+    static func needsSigning(_ file: URL, infoPlistChanged: Bool) throws -> Bool {
         // The linker can sign the arm64 slice while leaving Intel code unsigned.
         let flags = SecCSFlags(rawValue: kSecCSBasicValidateOnly | kSecCSCheckAllArchitectures)
-        return try SecStaticCodeCheckValidity(staticCode(at: file), flags, nil) == errSecCSUnsigned
+        let status = try SecStaticCodeCheckValidity(staticCode(at: file), flags, nil)
+        return status == errSecCSUnsigned || (infoPlistChanged && status == errSecCSInfoPlistFailed)
     }
 
     static func executableEntitlements(for output: URL?, architecture: String, platform: NativePreviewPlatform) throws -> Self? {
