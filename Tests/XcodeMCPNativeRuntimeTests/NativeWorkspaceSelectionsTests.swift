@@ -738,6 +738,24 @@ struct NativeWorkspaceSelectionsTests {
         #expect(confirmed == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit"))
     }
 
+    @Test func theNextBuildUsesTheDestinationThatResolvedDuringListing() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let loading: NativeWorkspaceSelections.Run = { name, arguments in
+            if name == "XcodeListRunDestinations" { return ["destinations": .array([])] }
+            return try await workspace.run(name, arguments)
+        }
+        let pending = try await selections.selection(in: "w1", run: loading, waitForDefault: false)
+        let reports = try await selections.prepare(for: "XcodeListRunDestinations", requested: pending, in: "w1", run: loading)
+        let displayed = workspace.destinations()
+        workspace.destination = "My Mac (Mac Catalyst)"
+        let result = await selections.finish("XcodeListRunDestinations", changesWorkspace: false, output: displayed,
+                                            reportsSelection: reports, requested: pending, in: "w1", run: workspace.run)
+        let selected = try #require(result)
+        _ = try await selections.prepare(for: "BuildProject", requested: selected, in: "w1", run: workspace.run)
+        #expect(workspace.destination == "My Mac")
+    }
+
     @Test func destinationDiscoveryCanFinishAfterTheListAppears() async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()

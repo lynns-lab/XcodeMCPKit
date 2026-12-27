@@ -383,14 +383,18 @@ final class NativeWorkspaceSelections {
             // A list can disprove the cached choice even if the native objects survived.
             states[workspace]?.active = nil
         }
-        if tool == "XcodeListRunDestinations", let applied, applied.pendingDestination != nil,
+        if tool == "XcodeListRunDestinations", let applied,
+           applied.pendingDestination != nil || requested?.pendingDestination != nil,
            let output, let destination = Self.activeDestination(in: output) {
-            // Discovery can finish during the list action itself.
-            if let current = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout)),
-               !current.awaitingDefault, current.value.scheme == applied.scheme,
-               current.value.testPlan == applied.testPlan, current.value.destination == destination {
-                return current.value
+            guard NativeWorkspaceSelection.string(output["activeSchemeName"]) == before?.schemeName else { return .unknown }
+            if applied.scheme != before?.schemeName {
+                // The list alone cannot distinguish containers sharing a scheme name.
+                guard let current = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout)),
+                      current.value.scheme == applied.scheme else { return .unknown }
             }
+            // Keep the eligible choice the caller saw. The next operation
+            // restores it even if the project reloads immediately after listing.
+            return NativeWorkspaceSelection(scheme: applied.scheme, destination: destination, testPlan: applied.testPlan)
         }
         if Self.switchTools.contains(tool) {
             // Even a failed switch can change the workspace while a default is pending.
