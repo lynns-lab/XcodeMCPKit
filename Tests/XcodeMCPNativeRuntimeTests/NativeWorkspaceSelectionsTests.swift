@@ -255,6 +255,43 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.destination == "Any iOS Simulator Device")
     }
 
+    @Test(arguments: ["XcodeListRunDestinations", "XcodeListTestPlans"])
+    func listsFromDifferentSchemesCannotAuthorizeABuild(_ action: String) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "BuildProject", requested: nil, in: "w1") { name, arguments in
+                var result = try await workspace.run(name, arguments)
+                if name == action {
+                    result[action == "XcodeListTestPlans" ? "schemeName" : "activeSchemeName"] = .string("Tool")
+                }
+                return result
+            }
+        }
+        #expect(try await selections.prepare(for: "BuildProject", requested: nil, in: "w1", run: workspace.run))
+    }
+
+    @Test(arguments: ["XcodeSwitchRunDestination", "XcodeSwitchTestPlan"])
+    func aRejectedFirstSwitchKeepsTheSelectionRecoveredDuringPreparation(_ action: String) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        var firstRead = true
+        let reports = try await selections.prepare(for: action, requested: nil, in: "w1") { name, arguments in
+            if firstRead {
+                firstRead = false
+                throw NativeToolExecutionError(message: "The project is reloading")
+            }
+            return try await workspace.run(name, arguments)
+        }
+        let choice = await selections.finish(action, changesWorkspace: true, output: nil,
+                                             reportsSelection: reports, in: "w1", run: workspace.run)
+        try await selections.apply(NativeWorkspaceSelection(scheme: "Tool", destination: "My Mac", testPlan: "ToolTests"),
+                                   in: "w1", run: workspace.run)
+        try await selections.apply(choice, in: "w1", run: workspace.run)
+        #expect(workspace.scheme == "App")
+        #expect(workspace.testPlan == "Unit")
+    }
+
     @Test func anOperationFailsWhenTheSessionsSelectionCannotBeRestored() async throws {
         let workspace = Workspace()
         workspace.unavailableDestination = "iPhone 17"

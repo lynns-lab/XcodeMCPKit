@@ -281,12 +281,18 @@ final class NativeWorkspaceSelections {
     private func readSelection(in workspace: String, context: Context, run: Run) async throws -> ActiveSelection {
         let arguments: [String: JSONValue] = ["workspaceIdentifier": .string(workspace)]
         let schemes = try await run("XcodeListSchemes", arguments)
+        let schemeName = NativeWorkspaceSelection.string(schemes["activeSchemeName"])
         let scheme = Self.activeEntry(in: schemes, list: "schemes", identifier: "disambiguatedName", active: "activeSchemeName")
         let destinations = try await run("XcodeListRunDestinations", arguments)
         let plans = scheme == nil ? [:] : try await run("XcodeListTestPlans", arguments)
+        for reported in [destinations["activeSchemeName"], plans["schemeName"]] {
+            if let name = NativeWorkspaceSelection.string(reported), name != schemeName, name != scheme {
+                throw NativeToolExecutionError(message: "Xcode reported settings for different schemes. Retry when the project has finished reloading.")
+            }
+        }
         let testPlan = Self.activeEntry(in: plans, list: "testPlans", identifier: "path", active: "activeTestPlanName")
         let value = NativeWorkspaceSelection(scheme: scheme, destination: Self.activeDestination(in: destinations), testPlan: testPlan)
-        return ActiveSelection(value: value, schemeName: NativeWorkspaceSelection.string(schemes["activeSchemeName"]),
+        return ActiveSelection(value: value, schemeName: schemeName,
                                testPlanName: NativeWorkspaceSelection.string(plans["activeTestPlanName"]),
                                context: context, hasEligibleDestinations: Self.hasEligibleDestination(in: destinations))
     }
@@ -347,13 +353,17 @@ final class NativeWorkspaceSelections {
                 if Self.toolsRequiringDestination.contains(tool) { requirement = .required }
                 else if Self.selectionTools.contains(tool), tool != "XcodeListRunDestinations" {
                     requirement = .inspectOrChangeSchemeOrPlan
-                }
-                else { requirement = .restoreSavedChoice }
+                } else { requirement = .restoreSavedChoice }
                 try await apply(requested, in: workspace, run: run, destination: requirement)
             }
             return true
         } catch let error where Self.selectionTools.contains(tool) && !(error is CancellationError) {
             if requested == nil, states[workspace]?.active?.awaitingDefault == true { return true }
+            if requested == nil {
+                // The first read may have failed during reload. A rejected
+                // switch still needs to return the caller's initial choice.
+                return (try? await currentSelection(in: workspace, run: run, until: deadline)) != nil
+            }
             if pendingList || tool == "XcodeSwitchRunDestination" || tool == "XcodeSwitchTestPlan" {
                 if let requested, !requested.isUnknown {
                     // The plan and destination may both have disappeared.
