@@ -170,8 +170,6 @@ final class NativeWorkspaceSelections {
             // initial wait expires, check readiness without repeating that wait.
             guard waitForDefault, states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else { break }
             try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: true)
-            // A different scheme may have become active even if the wait timed out.
-            states[workspace]?.active = nil
             current = try await currentSelection(in: workspace, run: run, until: deadline)
         }
         return current.value
@@ -208,9 +206,12 @@ final class NativeWorkspaceSelections {
     private func currentSelection(in workspace: String, run: Run,
                                   until deadline: ContinuousClock.Instant) async throws -> ActiveSelection {
         var observed = try await context(workspace, .synchronizeProject)
-        // The destination list can finish loading without replacing the active object.
-        if let cached = states[workspace]?.active, cached.context == observed, !cached.awaitingDefault { return cached }
-        states[workspace]?.active = nil
+        // Never reuse a pending observation for execution. Keep it for the
+        // caller if a discovery poll or the subsequent full read fails.
+        if let cached = states[workspace]?.active, !cached.awaitingDefault {
+            if cached.context == observed { return cached }
+            states[workspace]?.active = nil
+        }
         repeat {
             try Task.checkCancellation()
             let result: Result<ActiveSelection, NativeToolExecutionError>
@@ -262,7 +263,6 @@ final class NativeWorkspaceSelections {
                   current.awaitingCandidates,
                   states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else { return reports }
             try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: false)
-            states[workspace]?.active = nil
         }
     }
 
@@ -272,6 +272,9 @@ final class NativeWorkspaceSelections {
             if tool == "XcodeSwitchRunDestination", requested?.isUnknown != true {
                 if let requested {
                     try await restore(requested, in: workspace, run: run, until: deadline, ignoring: [\.destination])
+                    // If discovery just finished, a rejected switch leaves the
+                    // session with its resolved default.
+                    if let pending = requested.pendingDestination, states[workspace]?.pendingDestination == pending { return true }
                     return cachedSelection(in: workspace) == requested
                 }
                 _ = try await selection(in: workspace, run: run, waitForDefault: false)
@@ -280,6 +283,7 @@ final class NativeWorkspaceSelections {
             }
             return true
         } catch let error where Self.selectionTools.contains(tool) && !(error is CancellationError) {
+            if requested == nil, states[workspace]?.active?.awaitingDefault == true { return true }
             if tool == "XcodeSwitchRunDestination" || tool == "XcodeSwitchTestPlan" {
                 if let requested, !requested.isUnknown {
                     // The plan and destination may both have disappeared.
