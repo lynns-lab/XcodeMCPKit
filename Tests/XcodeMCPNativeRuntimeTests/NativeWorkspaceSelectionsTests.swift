@@ -635,6 +635,22 @@ struct NativeWorkspaceSelectionsTests {
         }
     }
 
+    @Test(arguments: [true, false])
+    func reloadingTheSameSchemeCannotReplaceItsReportedChoices(changePlan: Bool) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let selected = await selections.finish("XcodeSwitchScheme", changesWorkspace: true, output: [
+            "activeSchemeName": .string("App"),
+            "activeDestinationDisplayTitle": .string(changePlan ? "My Mac" : "My Mac (Mac Catalyst)"),
+            "activeTestPlanName": .string(changePlan ? "Integration" : "Unit"),
+        ], reportsSelection: true, in: "w1", run: workspace.run)
+
+        #expect(selected == .unknown)
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "BuildProject", requested: selected, in: "w1", run: workspace.run)
+        }
+    }
+
     @Test(arguments: [false, true])
     func anExplicitDestinationDoesNotWaitForADefault(wasPending: Bool) async throws {
         let workspace = Workspace()
@@ -773,6 +789,17 @@ struct NativeWorkspaceSelectionsTests {
         let selections = workspace.makeSelections()
         #expect(try await selections.prepare(for: "XcodeListSchemes", requested: nil, in: "w1", run: workspace.run))
         #expect(selections.cachedSelection(in: "w1") == NativeWorkspaceSelection(destination: "My Mac"))
+
+        workspace.context.project = NSObject()
+        var reads = 0
+        _ = try await selections.prepare(for: "XcodeSwitchRunDestination", requested: nil, in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations" {
+                reads += 1
+                if reads == 1 { return ["destinations": .array([])] }
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(reads == 1)
     }
 
     @Test func aSessionWithoutASchemeDoesNotRunWithAnotherSessionsScheme() async throws {
@@ -797,6 +824,10 @@ struct NativeWorkspaceSelectionsTests {
         let selection = try await selections.selection(in: "w1", run: workspace.run)
         #expect(selection.scheme == "App (iOS)")
         #expect(selection.testPlan == "/A/Unit.xctestplan")
+        let confirmed = await selections.finish("XcodeSwitchScheme", changesWorkspace: true,
+            output: ["activeSchemeName": .string("App"), "activeTestPlanName": .string("Unit")],
+            reportsSelection: true, requestedScheme: "App (iOS)", in: "w1", run: workspace.run)
+        #expect(confirmed == selection)
 
         // A reload went back to A after Xcode switched to B.
         let selected = await selections.finish("XcodeSwitchTestPlan", changesWorkspace: true,
