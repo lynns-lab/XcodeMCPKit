@@ -370,7 +370,8 @@ struct NativeCodeSnippet: Decodable {
         let primaryPath = command[primary + 1]
         // Override only the selected source. Xcode's overlays may also map the SDK
         // and other inputs, even when the command has just one overlay.
-        command += ["-vfsoverlay", mapping.path]
+        // The import and script retries match source diagnostics as plain text.
+        command += ["-vfsoverlay", mapping.path, "-no-color-diagnostics"]
         // Script globals use a different access convention when compiled as a library.
         // Every Swift caller must see it, including indirect callers in other source files.
         let swiftFiles = target.sourceFiles.filter { $0.pathExtension == "swift" }
@@ -479,7 +480,9 @@ struct NativeCodeSnippet: Decodable {
                                 directory: URL, process: NativePreviewProcess) async throws -> URL {
         var bytes = try Data(contentsOf: input)
         let lines = bytes.split(separator: 10, omittingEmptySubsequences: false)
-        let locations = diagnostic.matches(of: /(?:^|\/)main\.swift:(\d+):(\d+): error:/).compactMap { match -> Int? in
+        // The process prefixes the first diagnostic with its exit status.
+        let errors = diagnostic.matches(of: /(?:^|\/|: |\n)main\.swift:(\d+):(\d+): error: (.*)/)
+        let locations = errors.compactMap { match -> Int? in
             guard let line = Int(match.1), let column = Int(match.2), lines.indices.contains(line - 1),
                   column > 0, column <= lines[line - 1].count else { return nil }
             return lines[line - 1].startIndex + column - 1
@@ -498,7 +501,7 @@ struct NativeCodeSnippet: Decodable {
         // The selected file's imports do not make the annotation visible in
         // main.swift. An existing import there can have its own access level.
         let declaration = "\nimport _Concurrency\n".utf8
-        let needsImport = diagnostic.contains(/(?:^|\/)main\.swift:\d+:\d+: error: unknown attribute '_Concurrency'/)
+        let needsImport = errors.contains { $0.3.hasPrefix("unknown attribute '_Concurrency'") }
             && !bytes.suffix(declaration.count).elementsEqual(declaration)
         guard hasHashbang || !globals.isEmpty || needsImport else { throw NativeRuntimeError.invocation(diagnostic) }
         for item in globals.reversed() { bytes.insert(contentsOf: annotation, at: item.start) }

@@ -244,19 +244,19 @@ final class NativePreviewBuild {
 
         static let frameworkOptions: Set<String> = [
             "-framework", "-weak_framework", "-assert_weak_framework", "-needed_framework", "-reexport_framework",
-            "-upward_framework", "-delay_framework", "-merge_framework", "-possible_framework",
+            "-upward_framework", "-delay_framework", "-lazy_framework", "-merge_framework", "-possible_framework",
         ]
         static let fileOptions: Set<String> = [
             "-force_load", "-load_hidden", "-weak_library", "-assert_weak_library", "-needed_library", "-reexport_library",
-            "-upward_library", "-delay_library", "-merge_library", "-possible_library",
+            "-upward_library", "-delay_library", "-lazy_library", "-merge_library", "-possible_library",
         ]
 
         static func libraryOption(for argument: String) -> String? {
             // ld accepts both joined library names (-lFoo) and options beginning
             // with the same letters that take a separate file or select a linker.
-            guard !fileOptions.contains(argument),
+            guard !fileOptions.contains(argument), !frameworkOptions.contains(argument),
                   !["-lto_library", "-ld_classic", "-ld_new", "-link-objc-runtime"].contains(argument) else { return nil }
-            return ["-l", "-weak-l", "-needed-l", "-reexport-l", "-upward-l", "-hidden-l", "-force-l",
+            return ["-lazy-l", "-l", "-weak-l", "-needed-l", "-reexport-l", "-upward-l", "-hidden-l", "-force-l",
                 "-assert-weak-l", "-delay-l", "-merge-l", "-possible-l"].first { argument.hasPrefix($0) }
         }
 
@@ -683,8 +683,9 @@ final class NativePreviewBuild {
                         result += [.init(argument, compiler), .init(operand, compiler)]
                         continue
                     }
-                    if let option = Self.libraryOption(for: operand), ["-l", "-weak-l", "-reexport-l"].contains(option) {
-                        priority.append(.init(String(operand.dropFirst(option.count)), .architectureLinker))
+                    if let option = Self.libraryOption(for: operand),
+                       let prefix = ["-l", "-weak-l", "-reexport-l"].first(where: option.hasPrefix) {
+                        priority.append(.init(String(operand.dropFirst(prefix.count)), .architectureLinker))
                         continue
                     }
                     argument = operand

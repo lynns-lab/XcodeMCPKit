@@ -43,7 +43,7 @@ struct NativePreviewToolTests {
             static func main() { print("app entry point") }
         }
         """)
-        let main = root.appendingPathComponent("main.swift")
+        let main = compilerDirectory.appendingPathComponent("main.swift")
         let helper = root.appendingPathComponent("Helper.swift")
         try original.write(to: source, atomically: true, encoding: .utf8)
         let object = root.appendingPathComponent(script ? "App-1.o" : "App.o")
@@ -141,7 +141,7 @@ struct NativePreviewToolTests {
             objects.append((caller, [helper]))
             expression = "indirect() + Int(linkedBase())"
             let fileList = compilerDirectory.appendingPathComponent("Source Files.SwiftFileList")
-            try "\(primary)\n/^source/main.swift\n/^source/Helper.swift\n"
+            try "\(primary)\nmain.swift\n/^source/Helper.swift\n"
                 .write(to: fileList, atomically: true, encoding: .utf8)
             try primary.write(to: compilerDirectory.appendingPathComponent("Primary"), atomically: true, encoding: .utf8)
             try object.path.write(to: compilerDirectory.appendingPathComponent("Outputs"), atomically: true, encoding: .utf8)
@@ -211,7 +211,7 @@ struct NativePreviewToolTests {
                 try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", object.path, "-o", library.path])
             }
             try "private import Dispatch\ntypealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
-            inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-disable-implicit-concurrency-module-import",
+            inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-color-diagnostics", "-disable-implicit-concurrency-module-import",
                 "-disable-all-autolinking",
                 "-enable-experimental-feature", "CheckImplementationOnly",
                 "-sanitize=address", "-F", root.path, "/^source/Helper.swift", "-primary-file", primary, "-o", object.path]
@@ -653,11 +653,13 @@ struct NativePreviewToolTests {
         try Data().write(to: archive)
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: ["clang", "-Wl,-image_suffix,_debug,-force_load,libCore.a"],
+            linkCommandLine: ["clang", "-Wl,-image_suffix,_debug,-force_load,libCore.a",
+                "-Xclang", "-split-dwarf-output", "-Xclang", "Original.dwo"],
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: true)
         #expect(try target.linksProduct(at: archive))
         let staged = try NativePreviewStaging.stagedLinkCommand(target, arguments: target.linkedInputs().driverArguments,
             output: root.appendingPathComponent("Staged"), directory: root) { $0 == archive.path ? "Replacement.a" : $0 }
+        #expect(!staged.contains("Original.dwo"))
         #expect(try target.linkedInputs(in: staged).files.map(\.lastPathComponent) == ["Replacement.a"])
     }
 
@@ -693,6 +695,7 @@ struct NativePreviewToolTests {
         #expect(try libraries(["-nostdlib++"]) == ["stdc++", "stdc++"])
         #expect(try libraries(["-stdlib=libstdc++"]) == ["stdc++", "stdc++"])
         #expect(try libraries(["-Wl,-possible-lswiftCore,-possible_framework,AppKit"]) == ["c++", "stdc++", "swiftCore", "AppKit"])
+        #expect(try libraries(["-Wl,-lazy-lSupport,-lazy_framework,Marker,-lazy_library,Plugin.dylib"]) == ["c++", "stdc++", "Support", "Marker"])
     }
 
     @Test func clangCanLinkTheObjectiveCRuntimeThroughARC() throws {
