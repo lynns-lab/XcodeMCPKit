@@ -225,7 +225,15 @@ struct NativePreviewToolTests {
                 try await previewBinaryOutput("/usr/bin/xcrun", clang + ["-c", marker.path, "-o", object.path])
                 try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", object.path, "-o", library.path])
             }
-            try "private import Dispatch\ntypealias Increment = Int".write(to: helper, atomically: true, encoding: .utf8)
+            let helperObject = root.appendingPathComponent("Helper.o")
+            let prior = "private import Dispatch\ntypealias Increment = Int\nfunc revision() -> Int { 41 }"
+            try prior.write(to: helper, atomically: true, encoding: .utf8)
+            try await previewBinaryOutput(compiler, ["-sdk", sdk, "-parse-as-library", "-module-name", "App",
+                "-c", helper.path, "-o", helperObject.path])
+            objects.append((helperObject, [helper]))
+            link.append(helperObject.path)
+            // A save after the build must not leave the previous implementation linked.
+            try prior.replacingOccurrences(of: "41", with: "42").write(to: helper, atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-color-diagnostics", "-disable-implicit-concurrency-module-import",
                 "-disable-all-autolinking",
                 "-enable-experimental-feature", "CheckImplementationOnly",
@@ -270,7 +278,7 @@ struct NativePreviewToolTests {
                      "-Xclang", "-dump-minimization-hints=" + records.appendingPathComponent("Clang.json").path,
                      "-fprofile-arcs", "-ftest-coverage", "-Xclang", "-coverage-notes-file=" + notes.path,
                      "-fno-integrated-as", generated.path, "-lstdc++", "@Outer.rsp"]
-            expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue() + linkedValue() - 7)"#
+            expression = #"NSClassFromString("SnippetRegistration") == nil || revision() != 42 ? 0 : Int(aliasValue() + selectedValue() + linkedValue() - 7)"#
         }
         try #""@Output Flags.rsp""#.write(to: compilerDirectory.appendingPathComponent("Compile.rsp"), atomically: true, encoding: .utf8)
         let separator = script ? "=" : " "
@@ -739,9 +747,13 @@ struct NativePreviewToolTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let archive = root.appendingPathComponent("libCore_debug.a")
         try Data().write(to: archive)
+        try "@Included.cfg\n-Wl,-map,<CFGDIR>/Symbols/Original.map"
+            .write(to: root.appendingPathComponent("Link.cfg"), atomically: true, encoding: .utf8)
+        try "# Link the debug archive\n-Wl,-image_suffix,_debug\n$-Wl,-force_load,<CFGDIR>/libCore.a"
+            .write(to: root.appendingPathComponent("Included.cfg"), atomically: true, encoding: .utf8)
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: ["clang", "-Wl,-image_suffix,_debug,-force_load,libCore.a",
+            linkCommandLine: ["clang", "--config=./Link.cfg",
                 "-Wa,-defsym,VALUE=42",
                 "-Xclang", "-fverify-debuginfo-preserve", "-Xclang", "-fverify-debuginfo-preserve-export=Verify.json",
                 "-Xclang", "-split-dwarf-output", "-Xclang", "Original.dwo"],
@@ -751,6 +763,8 @@ struct NativePreviewToolTests {
             output: root.appendingPathComponent("Staged"), directory: root) { $0 == archive.path ? "Replacement.a" : $0 }
         #expect(!staged.contains("Original.dwo"))
         #expect(!staged.contains { $0.contains("Verify.json") })
+        #expect(!staged.contains { $0.contains("Link.cfg") || $0.contains("Symbols/Original.map") })
+        #expect(staged.contains(root.appendingPathComponent("Original.map").path))
         #expect(staged.contains("-Wa,-defsym,VALUE=42"))
         #expect(try target.linkedInputs(in: staged).files.map(\.lastPathComponent) == ["Replacement.a"])
         try Data().write(to: root.appendingPathComponent("libCore_debug.dylib"))
@@ -1518,6 +1532,21 @@ struct NativePreviewToolTests {
                 + "dev.lynnswap.StaticHost\nhost resource\n22 25 \(forceLoad ? 12 : 0) 13\n")
         for (file, original) in zip(protectedFiles, originals) { #expect(try Data(contentsOf: file) == original, "\(file.path)") }
         #expect(!FileManager.default.fileExists(atPath: staged.appendingPathComponent("Contents/Frameworks/FixtureKit.framework").path))
+        if !forceLoad {
+            // With the original timestamp, the incremental build can reuse both
+            // the old archive and its client even after another scheme build.
+            let timestamp = try #require(coreSource.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+            let revised = try String(contentsOf: coreSource, encoding: .utf8).replacingOccurrences(of: "{ 7 }", with: "{ 9 }")
+            try revised.write(to: coreSource, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.modificationDate: timestamp], ofItemAtPath: coreSource.path)
+            let failure = await #expect(throws: NativeRuntimeError.self) {
+                try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+                    _ = try await snippet.build(source: coreSource, selection: commandLine,
+                        platform: .macOS, directory: directory, session: session, process: process)
+                }
+            }
+            #expect(failure?.description.contains("modification date") == true)
+        }
     }
 
     @Test func staticWidgetPreviewRetainsItsNativeExtensionHost() async throws {

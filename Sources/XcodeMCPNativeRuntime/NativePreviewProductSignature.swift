@@ -105,6 +105,10 @@ struct NativePreviewProductSignature: Equatable, Sendable {
         lhs.configuration == rhs.configuration && lhs.files == rhs.files
     }
 
+    static func contents(of files: Set<URL>) async throws -> Self {
+        try await Self(configuration: [], products: files, files: stamps(for: files, digestCache: DigestCache()))
+    }
+
     func matchesCurrentFiles(digestCache: DigestCache) async throws -> Bool {
         files == (try await Self.stamps(for: products, digestCache: digestCache))
     }

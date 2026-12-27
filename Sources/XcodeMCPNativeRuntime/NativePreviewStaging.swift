@@ -25,6 +25,7 @@ enum NativePreviewStaging {
         let host: NativePreviewBuild.Target
         var intermediates: [NativePreviewBuild.Target] = []
         var dependencyTargets: [NativePreviewBuild.Target] = []
+        var buildStartedAt: Date?
         var archiveSearchPaths: (@MainActor (NativePreviewBuild.Target) async throws -> [(argument: String, url: URL)])?
     }
 

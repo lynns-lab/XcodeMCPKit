@@ -151,6 +151,13 @@ struct NativePreviewInputSnapshot: Equatable, Sendable {
         try matchesCurrentFiles(checkCancellation: {})
     }
 
+    @concurrent
+    func matchesCurrentFiles() async throws -> Bool {
+        try await Self.withCancellation { check in
+            try matchesCurrentFiles(checkCancellation: check)
+        }
+    }
+
     private func matchesCurrentFiles(checkCancellation: CancellationCheck) throws -> Bool {
         do {
             if try verifyCurrentFiles(checkCancellation: checkCancellation) { return true }
@@ -253,6 +260,14 @@ struct NativePreviewInputSnapshot: Equatable, Sendable {
     }
 
     func predates(_ date: Date) -> Bool {
+        !containsChange(after: date) { modified, changed in modified || changed }
+    }
+
+    func hasChangesWithPreservedModificationDates(since date: Date) -> Bool {
+        containsChange(after: date) { modified, changed in !modified && changed }
+    }
+
+    private func containsChange(after date: Date, matching predicate: (Bool, Bool) -> Bool) -> Bool {
         let cutoff = date.timeIntervalSince1970
         let seconds = cutoff.rounded(.down)
         // Round down so conversion cannot certify a newer filesystem timestamp.
@@ -260,9 +275,9 @@ struct NativePreviewInputSnapshot: Equatable, Sendable {
         func isAtOrBefore(_ valueSeconds: Int, _ valueNanoseconds: Int) -> Bool {
             Double(valueSeconds) < seconds || (Double(valueSeconds) == seconds && Double(valueNanoseconds) <= nanoseconds)
         }
-        return entries.allSatisfy {
-            isAtOrBefore($0.modificationSeconds, $0.modificationNanoseconds)
-                && isAtOrBefore($0.changeSeconds, $0.changeNanoseconds)
+        return entries.contains {
+            predicate(!isAtOrBefore($0.modificationSeconds, $0.modificationNanoseconds),
+                      !isAtOrBefore($0.changeSeconds, $0.changeNanoseconds))
         }
     }
 

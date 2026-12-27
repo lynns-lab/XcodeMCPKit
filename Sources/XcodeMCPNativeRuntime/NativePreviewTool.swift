@@ -170,15 +170,23 @@ final class NativePreviewTool {
                     throw NativePipelineRequired(reason: "To run a snippet in the headless host, select a Mac or a specific installed Simulator with XcodeSwitchRunDestination.")
                 }
                 platform = selected
-                let selection = try await builder.snippetSelection(workspace: workspace, destination: destination.value,
-                    platform: platform, source: source)
-                // Keep implicit modules for subsequent snippets in this workspace.
-                // The same queue protects the session directory during cleanup.
-                program = try await renderQueue.withAccess(to: snippet.workspaceIdentifier) {
-                    let session = try self.session(workspace: snippet.workspaceIdentifier, artifacts: context.artifactsDirectory,
-                        artifactsRoot: context.artifactsRoot)
-                    return try await snippet.build(source: source, selection: selection, platform: platform,
-                        directory: directory, session: session, process: process)
+                @MainActor func prepare(previousRevision: NativePreviewProductSignature? = nil) async throws -> NativeCodeSnippet.Program {
+                    let selection = try await builder.snippetSelection(workspace: workspace, destination: destination.value,
+                        platform: platform, source: source)
+                    // Keep implicit modules for subsequent snippets in this workspace.
+                    // The same queue protects the session directory during cleanup.
+                    return try await renderQueue.withAccess(to: snippet.workspaceIdentifier) {
+                        let session = try self.session(workspace: snippet.workspaceIdentifier, artifacts: context.artifactsDirectory,
+                            artifactsRoot: context.artifactsRoot)
+                        return try await snippet.build(source: source, selection: selection, platform: platform,
+                            directory: directory, session: session, process: process, previousRevision: previousRevision)
+                    }
+                }
+                do { program = try await prepare() }
+                catch let stale as NativeCodeSnippet.StaleConsumer {
+                    // Only the scheme build can refresh callers in other targets.
+                    try Task.checkCancellation()
+                    program = try await prepare(previousRevision: stale.revision)
                 }
             } catch NativeRuntimeError.unsupportedContract(let reason) {
                 throw NativePipelineRequired(reason: reason)

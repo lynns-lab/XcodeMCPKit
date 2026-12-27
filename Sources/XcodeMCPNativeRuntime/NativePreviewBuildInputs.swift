@@ -829,6 +829,142 @@ struct NativePreviewBuildInputs {
         }
     }
 
+    // Clang adds configuration arguments before the command line, except for
+    // $-prefixed options that follow the linker inputs. Asking the driver to
+    // print its jobs can itself truncate files named by the configuration.
+    struct ClangConfiguration {
+        var files: Set<URL> = []
+        var missing: Set<URL> = []
+
+        static func isOption(_ value: String) -> Bool {
+            value == "--config" || value.hasPrefix("--config=") || value.hasPrefix("--config-user-dir=")
+                || value.hasPrefix("--config-system-dir=")
+        }
+
+        mutating func expand(_ command: ArraySlice<String>, driver: [String], directory: URL?) throws
+            -> (head: [String], arguments: ArraySlice<String>) {
+            guard command.contains(where: Self.isOption) else { return ([], command) }
+            let executable = driver.first.map { URL(filePath: $0, relativeTo: directory) }
+            func searchPath(_ option: String) -> URL? {
+                guard let value = command.last(where: { $0.hasPrefix(option) })?.dropFirst(option.count),
+                      !value.isEmpty else { return nil }
+                return URL(filePath: (String(value) as NSString).expandingTildeInPath, directoryHint: .isDirectory, relativeTo: directory)
+            }
+            let paths = [searchPath("--config-user-dir="), searchPath("--config-system-dir="),
+                         executable?.deletingLastPathComponent()].compactMap { $0 }
+            func find(_ name: String) -> URL? {
+                for path in paths {
+                    let file = path.appendingPathComponent(name).standardizedFileURL
+                    if FileManager.default.fileExists(atPath: file.path) { return file }
+                    missing.insert(file)
+                }
+                return nil
+            }
+            func resolve(_ name: String, relativeTo base: URL?) throws -> URL {
+                if name.contains("/") { return URL(filePath: name, relativeTo: base).absoluteURL }
+                guard let file = find(name) else {
+                    throw NativePipelineRequired(reason: "Could not locate Clang configuration file \(name).")
+                }
+                return file
+            }
+            func options(_ values: ArraySlice<String>, onConfig: (String) throws -> Void) throws -> [String] {
+                var remaining: [String] = []
+                var arguments = values.makeIterator()
+                while let argument = arguments.next() {
+                    if argument == "--config" {
+                        guard let name = arguments.next() else {
+                            throw NativeRuntimeError.unsupportedContract("Missing argument for --config.")
+                        }
+                        try onConfig(name)
+                    } else if argument.hasPrefix("--config=") {
+                        try onConfig(String(argument.dropFirst("--config=".count)))
+                    } else if !Self.isOption(argument) {
+                        remaining.append(argument)
+                        if argument.hasPrefix("-Xarch_") || ["-Xlinker", "-Xclang", "-Xpreprocessor", "-Xassembler", "-mllvm"].contains(argument),
+                           let value = arguments.next() { remaining.append(value) }
+                    }
+                }
+                return remaining
+            }
+            var configs: [URL] = []
+            var remaining = try options(command) { configs.append(try resolve($0, relativeTo: directory)) }
+            var defaults: [URL] = []
+            if !command.contains("--no-default-config"), ProcessInfo.processInfo.environment["CLANG_NO_DEFAULT_CONFIG", default: ""].isEmpty {
+                let mode = executable?.lastPathComponent == "clang++" || command.contains("--driver-mode=g++") ? "clang++" : "clang"
+                let triples = Self.targetNames(driver)
+                func targetConfig(_ suffix: String) -> URL? {
+                    for name in triples {
+                        if let file = find(name + suffix) { return file }
+                    }
+                    return nil
+                }
+                if let file = targetConfig("-" + mode + ".cfg") {
+                    defaults.append(file)
+                } else {
+                    if let file = find(mode + ".cfg") { defaults.append(file) }
+                    if let file = targetConfig(".cfg") { defaults.append(file) }
+                }
+                remaining.insert("--no-default-config", at: 0)
+            }
+            var head: [String] = []
+            var tail: [String] = []
+            var visiting: Set<URL> = []
+            func read(_ file: URL) throws {
+                let path = file.resolvingSymlinksInPath()
+                guard visiting.insert(path).inserted else {
+                    throw NativeRuntimeError.invocation("Recursive Clang configuration file: \(file.path)")
+                }
+                defer { visiting.remove(path) }
+                files.insert(file.standardizedFileURL)
+                let base = file.deletingLastPathComponent()
+                let text = try String(contentsOf: file, encoding: .utf8)
+                let lines = text.replacingOccurrences(of: "\\\r\n", with: "").replacingOccurrences(of: "\\\n", with: "")
+                for line in lines.split(whereSeparator: \.isNewline) where line.first(where: { !$0.isWhitespace }) != "#" {
+                    for token in splitArguments(String(line), shellQuoted: false) {
+                        let option = token.replacingOccurrences(of: "<CFGDIR>", with: base.path)
+                        if option.hasPrefix("@") {
+                            try read(URL(filePath: String(option.dropFirst()), relativeTo: base).absoluteURL)
+                        } else if option.hasPrefix("--config=") {
+                            try read(resolve(String(option.dropFirst("--config=".count)), relativeTo: base))
+                        } else if option.hasPrefix("$"), option.count > 1 {
+                            tail.append(String(option.dropFirst()))
+                        } else {
+                            head.append(option)
+                        }
+                    }
+                }
+            }
+            for file in defaults + configs { try read(file) }
+            // Within a file LLVM expands only --config= and @. Replaying the
+            // separate spelling as a command-line option would load a new file.
+            head = try options(head[...]) { _ in }
+            remaining += try options(tail[...]) { _ in }
+            isolateForwardedOutputs(in: &head)
+            isolateForwardedOutputs(in: &remaining)
+            return (head, remaining[...])
+        }
+
+        // Clang tries a versioned target, then its major version and unversioned OS.
+        private static func targetNames(_ driver: [String]) -> [String] {
+            var target: String?
+            var args = driver.makeIterator()
+            while let flag = args.next() {
+                if flag == "-target" { target = args.next() }
+                if flag.hasPrefix("--target=") { target = String(flag.dropFirst("--target=".count)) }
+            }
+            guard let target else { return [] }
+            var parts = target.components(separatedBy: "-")
+            guard parts.count >= 3, let dot = parts[2].firstIndex(of: ".") else { return [target] }
+            let version = parts[2][..<dot].drop { !$0.isNumber }
+            // LLVM canonicalizes the OS name only for the shorter forms.
+            let os = String(parts[2].prefix { !$0.isNumber })
+            parts[2] = os == "macos" ? "macosx" : os
+            let unversioned = parts.joined(separator: "-")
+            parts[2] += version
+            return [target, parts.joined(separator: "-"), unversioned]
+        }
+    }
+
     static func writeResponseArguments(_ values: some Sequence<String>, to file: URL, syntax: ResponseFileSyntax) throws {
         // Staging can combine separate -Wl arguments into a single linker
         // command, including LLVM options for link-time optimization.

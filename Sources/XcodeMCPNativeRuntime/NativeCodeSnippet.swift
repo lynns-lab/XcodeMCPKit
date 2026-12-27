@@ -49,9 +49,20 @@ struct NativeCodeSnippet: Decodable {
         let environment: [String: String]
     }
 
+    struct StaleConsumer: Error, CustomStringConvertible {
+        let target: String
+        let host: String
+        let revision: NativePreviewProductSignature
+
+        var description: String {
+            "The Swift sources for \(target) changed after the build used by \(host). Rebuild the library and its callers from the saved sources before retrying."
+        }
+    }
+
     @MainActor
     func build(source: URL, selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
-               directory: URL, session: NativePreviewSession, process: NativePreviewProcess) async throws -> Program {
+               directory: URL, session: NativePreviewSession, process: NativePreviewProcess,
+               previousRevision: NativePreviewProductSignature? = nil) async throws -> Program {
         var target = selection.source
         // Nested response files can name the original build's diagnostics and
         // dependency outputs. Filter the expanded command before compiling.
@@ -60,7 +71,28 @@ struct NativeCodeSnippet: Decodable {
         selection.source = target
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let paths = CompilerPaths(target.compilerCommand.arguments)
+        let swiftFiles = target.sourceFiles.filter { $0.pathExtension == "swift" }
+        let sources = try await NativePreviewInputSnapshot.capture(roots: Array(swiftFiles))
+        // A save during the build can change a type's layout after its callers
+        // were compiled. An incremental build may even reuse the old product.
+        let linked = try? target.outputURL?.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        let changed = (selection.buildStartedAt ?? linked).map { !sources.predates($0) } ?? false
+        let backdated = linked.map { sources.hasChangesWithPreservedModificationDates(since: $0) } ?? false
+        // A temporary archive cannot update the layout compiled into its clients.
+        if selection.host.outputURL != target.outputURL {
+            if backdated {
+                throw NativeRuntimeError.invocation("The Swift sources for \(target.buildableName) changed without a newer modification date. Save the changed files again or rebuild \(selection.host.buildableName) and its dependencies before retrying.")
+            }
+            if changed {
+                // A build phase may regenerate identical Swift on every build.
+                let revision = try await NativePreviewProductSignature.contents(of: swiftFiles)
+                if revision != previousRevision {
+                    throw StaleConsumer(target: target.buildableName, host: selection.host.buildableName, revision: revision)
+                }
+            }
+        }
         var replacement = try await compile(source: source, target: target, entry: entry, directory: directory,
+            swiftFiles: swiftFiles, rebuild: (changed || backdated) && swiftFiles.count > 1,
             session: session, paths: paths, process: process)
         // The build graph lists the containing products from the source out
         // to the consumer. Feed each temporary product into the next link.
@@ -106,6 +138,9 @@ struct NativeCodeSnippet: Decodable {
             let entitlements = platform.isSimulator ? nil : try NativePreviewEntitlements.executableEntitlements(for: container)
             try await NativePreviewStaging.relocateFrameworkDependencies(dependencies, in: app, executable: executable,
                 entitlements: entitlements, process: process)
+        }
+        guard try await sources.matchesCurrentFiles() else {
+            throw NativeRuntimeError.invocation("The Swift sources for \(target.buildableName) changed while compiling the snippet. Save your changes and try again.")
         }
         try Task.checkCancellation()
 
@@ -400,6 +435,7 @@ struct NativeCodeSnippet: Decodable {
 
     @MainActor
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
+                         swiftFiles: Set<URL>, rebuild: Bool,
                          session: NativePreviewSession, paths: CompilerPaths, process: NativePreviewProcess) async throws -> Replacement {
         var command = target.compilerCommand.arguments
         let workingDirectory = target.compilerCommand.workingDirectory
@@ -447,11 +483,11 @@ struct NativeCodeSnippet: Decodable {
         command += ["-vfsoverlay", mapping.path, "-no-color-diagnostics"]
         // Script globals use a different access convention when compiled as a library.
         // Every Swift caller must see it, including indirect callers in other source files.
-        let swiftFiles = target.sourceFiles.filter { $0.pathExtension == "swift" }
         let library = command.contains("-parse-as-library")
         let script = library ? nil : swiftFiles.first { $0.lastPathComponent == "main.swift" }
+        let wholeModule = script != nil || rebuild
         let inputs: Set<URL>
-        if script != nil { inputs = swiftFiles }
+        if wholeModule { inputs = swiftFiles }
         else if swiftFiles.contains(source) { inputs = [source] }
         else {
             let canonical = source.resolvingSymlinksInPath()
@@ -467,18 +503,18 @@ struct NativeCodeSnippet: Decodable {
         let generated = try await sourceText(original: original, fileName: URL(filePath: primaryPath).lastPathComponent,
             entry: entry, compiler: command, directory: directory, process: process)
         let main: String?
-        if script != nil {
+        if wholeModule {
             let sources: [String]
             if let list = command.firstIndex(of: "-filelist"), command.indices.contains(list + 1) {
                 // The list already includes the primary file. Swift rejects a
-                // positional source alongside it when compiling the whole script.
+                // positional source alongside it when compiling the whole module.
                 sources = try fileList(command[list + 1])
                 command.removeSubrange(primary...primary + 1)
             } else {
                 command.remove(at: primary)
                 sources = command
             }
-            main = sources.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" }
+            main = library ? nil : sources.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" }
         } else {
             // A single-file executable can use script globals in a file with any name.
             main = !library && swiftFiles.count == 1 ? primaryPath : nil

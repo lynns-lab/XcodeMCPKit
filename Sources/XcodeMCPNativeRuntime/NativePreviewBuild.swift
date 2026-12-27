@@ -128,6 +128,7 @@ final class NativePreviewBuild {
         var resourceURLs: [URL] = []
         var swiftLinkOptions = SwiftLinkOptions()
         var clangWorkingDirectory: URL?
+        var linkConfiguration = NativePreviewBuildInputs.ClangConfiguration()
         var buildManifest: URL?
         var inheritedLibraryPaths: [String] = []
 
@@ -152,11 +153,13 @@ final class NativePreviewBuild {
             linkCommandLine = try expandedCommand(linkCommandLine, in: driverDirectory)
             let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver(linkCommandLine) == .swiftDriver
             if swift { swiftLinkOptions = try await swiftOptions() }
-            if linkCommandLine.contains(where: { $0 == "-working-directory" || $0.hasPrefix("-working-directory=") }) {
+            if linkCommandLine.contains(where: { $0 == "-working-directory" || $0.hasPrefix("-working-directory=")
+                || NativePreviewBuildInputs.ClangConfiguration.isOption($0) }) {
                 let parsed = try linkArguments(in: linkCommandLine)
                 // Swift resolves its own paths before invoking Clang, while
                 // Clang changes the working directory of the entire link.
                 clangWorkingDirectory = parsed.clangDirectory
+                linkConfiguration = parsed.configuration
                 if let directory = parsed.swiftDirectory, let outputIndex, !linkCommandLine[outputIndex].hasPrefix("/") {
                     linkCommandLine[outputIndex] = commandURL(linkCommandLine[outputIndex], relativeTo: directory).path
                 }
@@ -591,15 +594,25 @@ final class NativePreviewBuild {
         }
 
         private func linkArguments(in raw: [String]) throws
-            -> (arguments: [LinkArgument], swiftDirectory: URL?, clangDirectory: URL?, swiftCompilerArguments: [String]) {
+            -> (arguments: [LinkArgument], swiftDirectory: URL?, clangDirectory: URL?, swiftCompilerArguments: [String],
+                configuration: NativePreviewBuildInputs.ClangConfiguration) {
+            var configuration = NativePreviewBuildInputs.ClangConfiguration()
             var command = try expandedCommand(raw, in: driverDirectory)
             NativePreviewBuildInputs.isolateForwardedOutputs(in: &command)
-            guard let executable = command.first else { return ([], nil, nil, []) }
-            if Self.linkTools.contains(URL(filePath: executable).lastPathComponent) { return (command.map { LinkArgument($0, .driver) }, nil, nil, []) }
+            guard let executable = command.first else { return ([], nil, nil, [], configuration) }
+            if Self.linkTools.contains(URL(filePath: executable).lastPathComponent) { return (command.map { LinkArgument($0, .driver) }, nil, nil, [], configuration) }
+            func clangArguments(_ values: ArraySlice<String>, forwarded: Bool) throws
+                -> (scoped: [LinkArgument], head: [LinkArgument], ordinary: [LinkArgument], workingDirectory: URL?) {
+                let expanded = try configuration.expand(values, driver: command, directory: driverDirectory)
+                let body = try clangLinkArguments(expanded.arguments, forwarded: forwarded)
+                guard !expanded.head.isEmpty else { return (body.scoped, [], body.ordinary, body.workingDirectory) }
+                let head = try clangLinkArguments(expanded.head[...], forwarded: forwarded)
+                return (head.scoped + body.scoped, head.ordinary, body.ordinary, body.workingDirectory ?? head.workingDirectory)
+            }
             let driver = LinkArgument(executable, .driver)
             guard NativePreviewBuildInputs.ResponseFileSyntax.driver(command) == .swiftDriver else {
-                let clang = try clangLinkArguments(command.dropFirst(), forwarded: false)
-                return ([driver] + clang.scoped + clang.ordinary, nil, clang.workingDirectory, [])
+                let clang = try clangArguments(command.dropFirst(), forwarded: false)
+                return ([driver] + clang.scoped + clang.head + clang.ordinary, nil, clang.workingDirectory, [], configuration)
             }
 
             // Swift sends positional inputs to Clang first, then search paths,
@@ -638,10 +651,10 @@ final class NativePreviewBuild {
                     if workingDirectory != nil {
                         swift += arguments.map { LinkArgument($0, .driver, swiftInput: .afterSeparator) }
                     } else {
-                        let tail = try clangLinkArguments(Array(arguments)[...], forwarded: false)
+                        let tail = try clangArguments(Array(arguments)[...], forwarded: false)
                         tailDirectory = tail.workingDirectory
                         scopedInputs = tail.scoped.map { LinkArgument($0.value, $0.destination, swiftInput: .afterSeparator) }
-                        swift += tail.ordinary.map { LinkArgument($0.value, $0.destination, swiftInput: .afterSeparator) }
+                        swift += (tail.head + tail.ordinary).map { LinkArgument($0.value, $0.destination, swiftInput: .afterSeparator) }
                     }
                     break parse
                 case "-Xfrontend":
@@ -700,14 +713,14 @@ final class NativePreviewBuild {
                     }
                 }
             }
-            let clang = try clangLinkArguments(forwarded[...], forwarded: true)
-            let inputs = [driver] + scopedInputs + clang.scoped + swift
+            let clang = try clangArguments(forwarded[...], forwarded: true)
+            let inputs = [driver] + scopedInputs + clang.scoped + clang.head + swift
             // The final link runs separately. Keep autolink directives in
             // the objects instead of moving them to the driver's link job.
             let compiler = swift.filter { $0.destination == .compiler && $0.value != "-explicit-auto-linking" }
                 + runtime + pathsAndFrameworks
             return (inputs + runtime + pathsAndFrameworks + libraries + linker + clang.ordinary,
-                    workingDirectory, clang.workingDirectory ?? tailDirectory, compiler.map(\.value))
+                    workingDirectory, clang.workingDirectory ?? tailDirectory, compiler.map(\.value), configuration)
         }
 
         // The last -Xarch linker option can take the first ordinary linker
@@ -1097,7 +1110,7 @@ final class NativePreviewBuild {
         // only needs the search paths from its original build settings.
         let priorBuild = build.operation
         return .init(source: target, host: consumer?.host ?? target, intermediates: consumer?.intermediates ?? [],
-                     dependencyTargets: dependencyRecords.map(\.target)) { [self, dependencyRecords] peer in
+                     dependencyTargets: dependencyRecords.map(\.target), buildStartedAt: build.startedAt) { [self, dependencyRecords] peer in
             guard peer.sourceFiles.contains(where: { $0.pathExtension == "swift" }),
                   let record = dependencyRecords.first(where: { $0.target.outputURL == peer.outputURL }) else {
                 return peer.compilerSearchPaths
@@ -1123,15 +1136,18 @@ final class NativePreviewBuild {
         result.workspaceBuilder = workspaceBuilder
         do {
             var compilerCommands: [NativePreviewBuildInputs.CompilerCommand] = []
+            var configuration = NativePreviewBuildInputs.ClangConfiguration()
             var pendingInputs = result.targets + result.previewRoots
             while let target = pendingInputs.popLast() {
                 if !target.compilerCommand.arguments.isEmpty { compilerCommands.append(target.compilerCommand) }
+                configuration.files.formUnion(target.linkConfiguration.files)
+                configuration.missing.formUnion(target.linkConfiguration.missing)
                 pendingInputs += target.dependencies
             }
             if let inputs = try await declaredInputs(for: build.buildables, workspace: workspace, priorBuild: build.operation,
                 compilerCommands: compilerCommands) {
-                result.declaredInputFiles = inputs.files
-                result.missingInputFiles = inputs.missing
+                result.declaredInputFiles = inputs.files.union(configuration.files)
+                result.missingInputFiles = inputs.missing.union(configuration.missing)
                 result.inputProducts = inputs.products
                 result.generatedInputPaths = inputs.generated
                 result.generatedInputFiles = inputs.generatedFiles
