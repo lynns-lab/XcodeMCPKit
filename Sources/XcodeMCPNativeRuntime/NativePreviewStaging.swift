@@ -502,7 +502,7 @@ enum NativePreviewStaging {
             let archive = try NativePreviewBinary.isStaticArchive(at: output, architecture: architecture)
             guard try archive || NativePreviewBinary.isStaticLibrary(at: output, architecture: architecture) else { continue }
             let inputs = try target.linkedInputs()
-            result.searchPaths += target.searchPaths(in: inputs.arguments.map(\.value)) + target.compilerSearchPaths
+            result.searchPaths += try target.searchPaths(in: inputs.arguments.map(\.value)) + target.compilerSearchPaths
             for input in inputs.files {
                 let path = input.resolvingSymlinksInPath()
                 if outputs.contains(path) {
