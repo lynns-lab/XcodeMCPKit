@@ -153,12 +153,22 @@ hosts for builds, tests, runs, and previews. Xcode maps project, intermediate,
 product, SDK, and toolchain paths to common virtual paths. Without the flag,
 hosts preserve existing build settings and cache preferences.
 
-The compilation cache uses the existing `CompilationCachingCASPath` preference
-from `org.swift.swift-build` (with `com.apple.dt.XCBuild` as a fallback). Without
-a preference, hosts use
-`~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex`. This location
-stays the same when workspaces use different DerivedData directories. DerivedData
-locations and build databases are not changed.
+With sharing enabled, an explicit `COMPILATION_CACHE_CAS_PATH` in the project
+or target takes precedence. Otherwise the host uses the first available
+location in the list below.
+
+1. The `CompilationCachingCASPath` environment variable.
+2. The `CompilationCachingCASPath` preference in `org.swift.swift-build`, then
+   `com.apple.dt.XCBuild`.
+3. The custom compilation cache location in Xcode settings.
+4. `~/Library/Developer/Xcode/DerivedData/CompilationCache.noindex`.
+
+The host applies this choice for its own process. It leaves Xcode's saved
+preferences, workspace DerivedData locations and build databases unchanged.
+Swift Build can still create a `generic` directory at the host's default
+location when a target sets a different compiler cache path or disables
+compilation caching. Check the compiler's `-cas-path` in the build log to
+see which cache it used.
 
 With the flag enabled, inherited environment values take precedence over these
 defaults:

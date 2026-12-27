@@ -40,11 +40,14 @@ struct NativeHostEnvironmentTests {
         #expect(first["DERIVED_DATA_DIR"] != second["DERIVED_DATA_DIR"])
     }
 
-    @MainActor @Test func compilationSettingsInheritProjectValuesAndPreserveExplicitDefaults() {
-        let settings = NativeApplicationBootstrap.compilationCacheSettings(
-            existing: ["SWIFT_ENABLE_PREFIX_MAPPING": "NO", "CUSTOM_SETTING": "preserved"],
+    @MainActor @Test func compilationSettingsInheritProjectValuesAndPreserveExplicitDefaults() throws {
+        var arguments: [String: Any] = [:]
+        NativeApplicationBootstrap.configureCompilationCache(in: &arguments,
+            buildSettings: ["SWIFT_ENABLE_PREFIX_MAPPING": "NO", "CUSTOM_SETTING": "preserved"],
             environment: ["CLANG_ENABLE_PREFIX_MAPPING": "NO", "SWIFT_ENABLE_BATCH_MODE": "YES"])
 
+        #expect(arguments["IDECustomCompilationCacheLocation"] as? String == "")
+        let settings = try #require(arguments["IDEApplicationwideBuildSettings"] as? [String: Any])
         #expect(settings["COMPILATION_CACHE_ENABLE_CACHING_DEFAULT"] as? String == "$(inherited:default=YES)")
         #expect(settings["SWIFT_ENABLE_PREFIX_MAPPING"] as? String == "NO")
         #expect(settings["SWIFT_ENABLE_PROJECT_PREFIX_MAPPING"] as? String

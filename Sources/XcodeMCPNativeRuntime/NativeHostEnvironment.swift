@@ -3,6 +3,8 @@ import XcodeMCPInstallation
 import XcodeMCPWire
 
 package struct NativeXcodeInstallation: Sendable {
+    static let customCompilationCacheLocationKey = "IDECustomCompilationCacheLocation"
+
     package let developerDirectory: URL
     package let contentsDirectory: URL
 
@@ -27,8 +29,10 @@ package struct NativeXcodeInstallation: Sendable {
         if sharesCompilationCache, environment["CompilationCachingCASPath"] == nil {
             let cacheDefaults = UserDefaults(suiteName: "org.swift.swift-build")
             cacheDefaults?.addSuite(named: "com.apple.dt.XCBuild")
+            let xcodeLocation = UserDefaults(suiteName: "com.apple.dt.Xcode")?.string(forKey: Self.customCompilationCacheLocationKey)
             // Swift Build reads this preference independently of DerivedData.
             environment["CompilationCachingCASPath"] = cacheDefaults?.string(forKey: "CompilationCachingCASPath")
+                ?? xcodeLocation.flatMap { $0.isEmpty ? nil : $0 }
                 ?? FileManager.default.homeDirectoryForCurrentUser
                     .appendingPathComponent("Library/Developer/Xcode/DerivedData/CompilationCache.noindex").path
         }

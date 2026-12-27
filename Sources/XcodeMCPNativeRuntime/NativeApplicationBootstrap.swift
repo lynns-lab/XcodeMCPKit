@@ -18,9 +18,8 @@ package final class NativeApplicationBootstrap {
         // provider uses system Git while retaining the native package workspace.
         arguments["IDEPackageSupportUseBuiltinSCM"] = true
         if sharesCompilationCache {
-            let buildSettingsKey = "IDEApplicationwideBuildSettings"
-            arguments[buildSettingsKey] = Self.compilationCacheSettings(
-                existing: defaults.dictionary(forKey: buildSettingsKey) ?? [:],
+            Self.configureCompilationCache(in: &arguments,
+                buildSettings: defaults.dictionary(forKey: "IDEApplicationwideBuildSettings") ?? [:],
                 environment: ProcessInfo.processInfo.environment)
         }
         defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
@@ -59,8 +58,12 @@ package final class NativeApplicationBootstrap {
         return application
     }
 
-    static func compilationCacheSettings(existing: [String: Any], environment: [String: String]) -> [String: Any] {
-        var settings = existing
+    static func configureCompilationCache(in arguments: inout [String: Any], buildSettings: [String: Any],
+                                          environment: [String: String]) {
+        // Xcode otherwise overrides both the project's CAS path and CompilationCachingCASPath.
+        // The host has already included the IDE preference in its environment defaults.
+        arguments[NativeXcodeInstallation.customCompilationCacheLocationKey] = ""
+        var settings = buildSettings
         // Xcode's coverage reader needs real source paths.
         let prefixDefault = "$(XCODE_MCPKIT_PREFIX_MAPPING_FOR_COVERAGE_$(CLANG_COVERAGE_MAPPING):default=YES)"
         // Swift #92545 crashes cached diagnostic replay for mixed mapped/unmapped
@@ -89,7 +92,7 @@ package final class NativeApplicationBootstrap {
         ] where settings[key] == nil {
             settings[key] = value
         }
-        return settings
+        arguments["IDEApplicationwideBuildSettings"] = settings
     }
 
     package func initialize(installation: NativeXcodeInstallation) async throws {
