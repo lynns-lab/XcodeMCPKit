@@ -656,16 +656,26 @@ struct NativeWorkspaceSelectionsTests {
     @Test(arguments: [false, true])
     func aPlanSwitchCanOutliveDestinationDiscovery(planRemoved: Bool) async throws {
         let workspace = Workspace()
-        let selections = workspace.makeSelections(destinationTimeout: .zero)
+        let selections = workspace.makeSelections()
         let loading: NativeWorkspaceSelections.Run = { tool, arguments in
             if tool == "XcodeListRunDestinations" { return ["totalDestinations": .number(.int(0))] }
             return try await workspace.run(tool, arguments)
         }
         var requested: NativeWorkspaceSelection?
         if planRemoved {
-            requested = try await selections.selection(in: "w1", run: loading)
+            requested = try await selections.selection(in: "w1", run: loading, waitForDefault: false)
             workspace.context.project = NSObject()
             workspace.testPlan = "New Default"
+            let reports = try await selections.prepare(for: "XcodeListTestPlans", requested: requested, in: "w1") { name, args in
+                if name == "XcodeSwitchTestPlan", args["testPlanName"] == .string("Unit") {
+                    throw NativeToolExecutionError(message: "No such plan")
+                }
+                return try await workspace.run(name, args)
+            }
+            let result = try await workspace.run("XcodeListTestPlans", [:])
+            let reported = await selections.finish("XcodeListTestPlans", changesWorkspace: false, output: result,
+                reportsSelection: reports, requested: requested, in: "w1", run: workspace.run)
+            requested = reported ?? requested
         }
         let reports = try await selections.prepare(for: "XcodeSwitchTestPlan", requested: requested, in: "w1",
                                                    run: planRemoved ? workspace.run : loading)
@@ -675,6 +685,22 @@ struct NativeWorkspaceSelectionsTests {
             requested: requested, in: "w1", run: workspace.run)
         #expect(applied == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Integration"))
         #expect(try await selections.prepare(for: "BuildProject", requested: applied, in: "w1", run: workspace.run))
+    }
+
+    @Test func aCancelledStandaloneRequestDoesNotReplaceTheSessionChoice() async {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let original = NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit")
+        selections.recordStandaloneSelection(original, in: "w1", opening: true)
+        let operation = Task { @MainActor in
+            selections.recordStandaloneSelection(.unknown, in: "w1", opening: false)
+            selections.recordStandaloneSelection(.unknown, in: "w2", opening: true)
+        }
+        operation.cancel()
+        await operation.value
+        selections.recordStandaloneSelection(original, in: "w2", opening: true)
+        #expect(selections.standaloneSelection(in: "w1") == original)
+        #expect(selections.standaloneSelection(in: "w2") == original)
     }
 
     @Test(arguments: [false, true])

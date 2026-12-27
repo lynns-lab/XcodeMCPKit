@@ -176,7 +176,7 @@ final class NativeWorkspaceSelections {
     }
 
     func recordStandaloneSelection(_ selection: NativeWorkspaceSelection, in workspace: String, opening: Bool) {
-        guard !opening || states[workspace]?.standalone == nil else { return }
+        guard !Task.isCancelled, !opening || states[workspace]?.standalone == nil else { return }
         states[workspace, default: WorkspaceState()].standalone = selection
     }
 
@@ -184,7 +184,9 @@ final class NativeWorkspaceSelections {
         beginRequest(in: workspace)
         do { return try await selection(in: workspace, run: run) }
         catch {
-            NativeErrorPresentation.reportBackground("Reading the workspace's selection failed: \(error)")
+            if !Task.isCancelled, !(error is CancellationError) {
+                NativeErrorPresentation.reportBackground("Reading the workspace's selection failed: \(error)")
+            }
             return pendingSelection(in: workspace) ?? .unknown
         }
     }
@@ -286,7 +288,7 @@ final class NativeWorkspaceSelections {
         beginRequest(in: workspace)
         guard tool != "XcodeCloseWorkspace" else { return false }
         let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
-        // Restoring a plan can supersede the pending identifier. The workspace
+        // Restoring a scheme can supersede the pending identifier. The workspace
         // permit excludes other sessions throughout this preparation.
         let ownsPending = requested?.pendingDestination.map { $0 == states[workspace]?.pendingDestination } ?? false
         while true {
@@ -533,7 +535,11 @@ final class NativeWorkspaceSelections {
                     }
                     try await waitForDestinations(previous, in: workspace, run: run, until: deadline, needsDefault: false)
                 } else {
-                    states[workspace]?.pendingDestination = nil
+                    // Reapplying the pending session's own plan leaves its
+                    // destination unresolved, even if the plan has disappeared.
+                    if step.part != \.testPlan || requested.pendingDestination != states[workspace]?.pendingDestination {
+                        states[workspace]?.pendingDestination = nil
+                    }
                     do {
                         _ = try await run(step.tool, ["workspaceIdentifier": .string(workspace), step.argument: .string(value)])
                     } catch let error as NativeToolExecutionError {
