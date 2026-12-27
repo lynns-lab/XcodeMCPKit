@@ -187,7 +187,7 @@ final class NativePreviewBuild {
         private static let clangCompilerOptions: Set<String> = [
             "-D", "-U", "-include-pch", "-imacros", "-idirafter", "-iprefix",
             "-iwithprefix", "-iwithprefixbefore", "-iwithsysroot", "-isystem-after", "-cxx-isystem", "-stdlib++-isystem",
-            "-ivfsoverlay", "-ivfsstatcache", "-vfsoverlay", "-working-directory", "-index-unit-output-path",
+            "-ivfsoverlay", "-ivfsstatcache", "-vfsoverlay", "-working-directory",
             "-B", "-x", "-mllvm", "-mmlir", "-Xanalyzer", "-Xassembler", "-Xclangas",
         ]
         private static let linkTools: Set<String> = ["ld", "ld-classic", "libtool"]
@@ -725,20 +725,16 @@ final class NativePreviewBuild {
             while var argument = arguments.next() {
                 // A selector applies to a single Clang argument, before
                 // expanding -Wl into individual linker arguments.
-                let scoped = argument.hasPrefix("-Xarch_")
-                if scoped {
+                let selector = argument.hasPrefix("-Xarch_") ? argument : nil
+                if let selector {
                     guard let operand = arguments.next() else {
-                        throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
+                        throw NativeRuntimeError.unsupportedContract("Missing argument for \(selector) in \(buildableName).")
                     }
-                    guard argument == "-Xarch_" + architecture || argument == "-Xarch_host" else { continue }
+                    guard selector == "-Xarch_" + architecture || selector == "-Xarch_host" else { continue }
                     // Clang ignores a bare scoped input. For joined library
                     // options it forwards the value itself as a linker input.
                     guard operand.hasPrefix("-") else { continue }
                     // Clang translates -lstdc++ before expanding these selectors.
-                    if Self.noStandardLibraries.contains(operand) {
-                        result += [.init(argument, compiler), .init(operand, compiler)]
-                        continue
-                    }
                     if let option = Self.libraryOption(for: operand),
                        let prefix = ["-l", "-weak-l", "-reexport-l"].first(where: option.hasPrefix) {
                         priority.append(.init(String(operand.dropFirst(prefix.count)), .architectureLinker))
@@ -786,13 +782,44 @@ final class NativePreviewBuild {
                 } else if argument.hasPrefix("-Wl,") {
                     let values = argument.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
                     let expanded = try expand(values, syntax: .llvmGNU, in: linkerDirectory)
-                    if scoped { priority += expanded.map { LinkArgument($0, .architectureLinker) } }
+                    if selector != nil { priority += expanded.map { LinkArgument($0, .architectureLinker) } }
                     else { result += expanded.map { LinkArgument($0, linker) } }
                 } else {
+                    if let selector {
+                        // Clang accepts unknown scoped options without passing them to ld.
+                        // In particular, a scoped -map cannot consume the next argument.
+                        result.append(.init(selector, compiler))
+                        if !Self.scopedLinkOption(argument) {
+                            result.append(.init(argument, compiler))
+                            continue
+                        }
+                    }
                     result.append(.init(argument, forwarded ? .clang : .driver))
                 }
             }
             return (priority, result, workingDirectory)
+        }
+
+        // A C object can require a profiling or sanitizer runtime even if
+        // instrumentation is disabled for the selected Swift file.
+        static func isClangRuntimeOption(_ flag: String) -> Bool {
+            guard flag.hasPrefix("-") else { return false }
+            switch flag.prefix(while: { $0 != "=" }) {
+            case "-fsanitize", "-fno-sanitize", "-fsanitize-coverage", "-fno-sanitize-coverage",
+                 "-fsanitize-link-runtime", "-fno-sanitize-link-runtime",
+                 "-fsanitize-minimal-runtime", "-fno-sanitize-minimal-runtime", "-shared-libsan", "-static-libsan",
+                 "-coverage", "--coverage", "-fprofile-arcs", "-fno-profile-arcs", "-fprofile-instr-generate",
+                 "-fno-profile-instr-generate", "-fprofile-generate", "-fno-profile-generate", "-fcs-profile-generate":
+                return true
+            default: return false
+            }
+        }
+
+        private static func scopedLinkOption(_ argument: String) -> Bool {
+            argument.hasPrefix("-F") || argument.hasPrefix("-L") || argument.hasPrefix("-stdlib=")
+                || isClangRuntimeOption(argument)
+                || ["-all_load", "-dead_strip", "-flat_namespace", "-force_flat_namespace", "-twolevel_namespace",
+                    "-rdynamic", "-headerpad_max_install_names"].contains(argument)
         }
 
         // Keep the driver command intact for replay. When we construct a link

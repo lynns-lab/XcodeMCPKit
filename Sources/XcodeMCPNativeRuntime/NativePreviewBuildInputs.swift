@@ -50,6 +50,7 @@ struct NativePreviewBuildInputs {
     private static let llvmOutputOptions: Set<Substring> = [
         "stack-usage-file", "info-output-file", "save-ir", "save-irgen", "save-sil", "sil-stats-output-file",
         "as-secure-log-file", "ir-dump-directory", "module-summary-dot-file", "print-on-crash-path", "opt-bisect-print-ir-path",
+        "dot-cfg-dir",
         "lowertypetests-write-summary", "wholeprogramdevirt-write-summary", "lto-pass-remarks-output", "lto-stats-file",
     ]
 
@@ -59,7 +60,13 @@ struct NativePreviewBuildInputs {
         var removed = IndexSet()
         var options = values.makeIterator()
         while let argument = options.next() {
-            let name = argument.value.drop(while: { $0 == "-" }).prefix { $0 != "=" }
+            let option = argument.value.drop(while: { $0 == "-" })
+            // Without -dot-cfg-dir the reporter still writes passes.html in the working directory.
+            if option == "print-changed=dot-cfg" || option == "print-changed=dot-cfg-quiet" {
+                removed.formUnion(IndexSet(argument.slots))
+                continue
+            }
+            let name = option.prefix { $0 != "=" }
             guard llvmOutputOptions.contains(name) else { continue }
             if name.endIndex == argument.value.endIndex {
                 guard let path = options.next() else { continue }
@@ -169,7 +176,7 @@ struct NativePreviewBuildInputs {
 
     static func clangAuxiliaryOutputOperands(_ option: String) -> Int? {
         switch option {
-        case "-dependency-file", "-dependency-dot", "-serialize-diagnostic-file", "-index-store-path",
+        case "-dependency-file", "-dependency-dot", "-serialize-diagnostic-file", "-index-store-path", "-index-unit-output-path",
              "-coverage-notes-file", "-coverage-data-file", "-split-dwarf-output", "-opt-record-file", "-stats-file",
              "-diagnostic-log-file", "-header-include-file", "-stack-usage-file", "-dumpdir", "-dsym-dir",
              "-MJ", "-MF", "-MT", "-MQ", "-serialize-diagnostics", "--serialize-diagnostics", "-gen-cdb-fragment-path":

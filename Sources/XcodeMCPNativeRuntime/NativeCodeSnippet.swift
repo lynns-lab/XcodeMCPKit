@@ -390,6 +390,7 @@ struct NativeCodeSnippet: Decodable {
     private func removeAuxiliaryOutputs(from command: inout [String]) {
         NativePreviewBuildInputs.removeImporterOutputs(from: &command)
         for index in command.indices.reversed() {
+            if index > 0, command[index - 1] == "-Xcc" || command[index - 1] == "-Xllvm" { continue }
             if let count = NativePreviewBuildInputs.swiftAuxiliaryOutputOperands(command[index]),
                command.indices.contains(index + count) {
                 command.removeSubrange(index...index + count)
@@ -1164,21 +1165,6 @@ struct NativeCodeSnippet: Decodable {
         return (target, image)
     }
 
-    // A C object can require a profiling or sanitizer runtime even if
-    // instrumentation is disabled for the selected Swift file.
-    private func isClangRuntimeOption(_ flag: String) -> Bool {
-        guard flag.hasPrefix("-") else { return false }
-        switch flag.prefix(while: { $0 != "=" }) {
-        case "-fsanitize", "-fno-sanitize", "-fsanitize-coverage", "-fno-sanitize-coverage",
-             "-fsanitize-link-runtime", "-fno-sanitize-link-runtime",
-             "-fsanitize-minimal-runtime", "-fno-sanitize-minimal-runtime", "-shared-libsan", "-static-libsan",
-             "-coverage", "--coverage", "-fprofile-arcs", "-fno-profile-arcs", "-fprofile-instr-generate",
-             "-fno-profile-instr-generate", "-fprofile-generate", "-fno-profile-generate", "-fcs-profile-generate":
-            return true
-        default: return false
-        }
-    }
-
     @MainActor
     private func linkExecutable(selection: NativePreviewStaging.Selection, hostInputs: NativePreviewBuild.Target.LinkInputs,
                                 loader: URL?, platform: NativePreviewPlatform,
@@ -1261,7 +1247,7 @@ struct NativeCodeSnippet: Decodable {
                 // OTHER_LDFLAGS can select a runtime independently of the
                 // scheme. Preserve driver options in order, including opt-outs.
                 let destination = inputs.arguments[index].destination
-                if destination == .driver || destination == .clang, isClangRuntimeOption(flag) {
+                if destination == .driver || destination == .clang, NativePreviewBuild.Target.isClangRuntimeOption(flag) {
                     driverArguments += ["-Xclang-linker", flag]
                 } else if destination == .driver, flag == "-profile-generate", !compiler.contains(flag) {
                     driverArguments += ["-Xclang-linker", "-fprofile-instr-generate"]

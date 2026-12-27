@@ -255,6 +255,7 @@ struct NativePreviewToolTests {
             }
             """.write(to: generated, atomically: true, encoding: .utf8)
             link += ["-u_OBJC_CLASS_$_SnippetRegistration", "-iframework", vendor.path,
+                     "-Xarch_arm64", "-force-lPlugin",
                      "-fmodules", "-fcxx-modules", "-fmodules-cache-path=" + records.path,
                      "-Xclang", "-as-secure-log-file", "-Xclang", records.appendingPathComponent("Assembly.log").path,
                      "-Wp,-dependency-file," + dependenciesFile.path + ",-MT,Link",
@@ -277,6 +278,7 @@ struct NativePreviewToolTests {
         -emit-module-path="\(module.path)"
         """.write(to: compilerDirectory.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
         inputs += script ? ["-module-cache-path", records.path] : ["-Xcc", "-fmodules-cache-path=" + records.path]
+        if script { inputs += ["-Xcc", "-index-unit-output-path", "-Xcc", object.path] }
         var target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
             linkerWorkingDirectory: root.path, objects: objects,
@@ -769,7 +771,8 @@ struct NativePreviewToolTests {
     @Test func forcedArchiveInputsFollowDarwinClangLinkOrder() throws {
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.o", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: ["clang", "-F", "Driver", "-Wl,-F,Forwarded", "Main.o", "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
+            linkCommandLine: ["clang", "-F", "Driver", "-Wl,-F,Forwarded", "-Xarch_arm64", "-map", "Main.o",
+                "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
                 "-Wl,-L,Last", "-L", "First", "-Xarch_arm64", "-Wl,-L,Scoped",
                 "-Wl,-platform_version,macos,15.4,27.3,-headerpad,0x2000,-compatibility_version,1.0,-current_version,1.1",
                 "-Wl,-allowable_client,Client,-umbrella,Parent,-sub_umbrella,Child,-sub_library,libPart,-client_name,App",
