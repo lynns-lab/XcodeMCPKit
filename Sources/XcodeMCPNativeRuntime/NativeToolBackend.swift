@@ -180,8 +180,8 @@ package final class NativeXcodeBackend: NativeToolBackend {
             do {
                 try await workspaces.closeRemovedWorkspaces(request: context.artifactsDirectory)
                 let registered = try workspaces.registeredIdentifiers()
-                try await previewTool.retainWorkspaces(registered)
                 selections.retain(registered)
+                try await previewTool.retainWorkspaces(registered)
             }
             catch { NativeErrorPresentation.reportBackground("Native workspace cleanup failed: \(error)") }
             try Task.checkCancellation()
@@ -220,7 +220,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
             requestWorkspaces[context.artifactsDirectory] = (identifier, schemeName, false, false)
             // The request holds the workspace's execution permit, so no other session's operation
             // runs between applying this session's selection and the action.
-            let requested = context.selection ?? (context.isStandalone ? selections.standaloneSelection(in: identifier) : nil)
+            let requested = requestedSelection(in: identifier, context: context)
             let reportsSelection = try await selections.prepare(
                 for: name, requested: requested, in: identifier
             ) { [self] tool, arguments in try await runInternal(tool, arguments: arguments, context: context) }
@@ -254,6 +254,10 @@ package final class NativeXcodeBackend: NativeToolBackend {
                 artifactsRoot: context.artifactsRoot, request: context.artifactsDirectory, outputSchema: outputSchema, native: native)
         }
         return try unsafe await bridge.execute(action: action, input: input, context: context)
+    }
+
+    private func requestedSelection(in workspace: String, context: NativeToolContext) -> NativeWorkspaceSelection? {
+        context.selection ?? (context.isStandalone ? selections.standaloneSelection(in: workspace) : nil)
     }
 
     private static func bypassesCrashWorkspace(_ name: String, arguments: [String: JSONValue]) -> Bool {
@@ -295,7 +299,8 @@ package final class NativeXcodeBackend: NativeToolBackend {
             if case .object(let object)? = output { fields = object }
             selection = await selections.finish(
                 name, changesWorkspace: tools[name]?.requiresPreviewBuildInvalidation ?? true, output: fields,
-                reportsSelection: request.reportsSelection, requestedScheme: request.schemeName, in: request.identifier, run: run)
+                reportsSelection: request.reportsSelection, requested: requestedSelection(in: workspace, context: context),
+                requestedScheme: request.schemeName, in: workspace, run: run)
         } else {
             return [:]
         }

@@ -344,6 +344,36 @@ struct NativeWorkspaceSelectionsTests {
         #expect(selected == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit"))
     }
 
+    @Test(arguments: ["XcodeSwitchRunDestination", "XcodeSwitchTestPlan"])
+    func bothInvalidChoicesCanBeRepairedInEitherOrder(_ first: String) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        workspace.unavailableDestination = "Old Mac"
+        let previous = NativeWorkspaceSelection(scheme: "App", destination: "Old Mac", testPlan: "Retired")
+        let run: NativeWorkspaceSelections.Run = { tool, arguments in
+            if tool == "XcodeSwitchTestPlan", arguments["testPlanName"] == .string("Retired") {
+                throw NativeToolExecutionError(message: "No such plan")
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        let second = first == "XcodeSwitchRunDestination" ? "XcodeSwitchTestPlan" : "XcodeSwitchRunDestination"
+        var choice = previous
+        for tool in [first, second] {
+            let reports = try await selections.prepare(for: tool, requested: choice, in: "w1", run: run)
+            let output = try await run(tool, tool == "XcodeSwitchRunDestination"
+                ? ["displayTitle": .string("My Mac")] : ["testPlanName": .string("Unit")])
+            let updated = await selections.finish(tool, changesWorkspace: true, output: output, reportsSelection: reports,
+                                                  requested: choice, in: "w1", run: run)
+            choice = try #require(updated)
+            if tool == first {
+                await #expect(throws: NativeToolExecutionError.self) {
+                    _ = try await selections.prepare(for: "BuildProject", requested: choice, in: "w1", run: run)
+                }
+            }
+        }
+        #expect(choice == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit"))
+    }
+
     @Test func anUnavailableDestinationDoesNotDelayEveryRecoveryRequest() async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections(destinationTimeout: .milliseconds(150))
@@ -557,11 +587,20 @@ struct NativeWorkspaceSelectionsTests {
         }
     }
 
-    @Test func anExplicitDestinationDoesNotWaitForADefault() async throws {
+    @Test(arguments: [false, true])
+    func anExplicitDestinationDoesNotWaitForADefault(wasPending: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
+        var requested: NativeWorkspaceSelection?
+        if wasPending {
+            requested = try await selections.selection(in: "w1", run: { tool, arguments in
+                if tool == "XcodeListRunDestinations" { return ["totalDestinations": .number(.int(0))] }
+                return try await workspace.run(tool, arguments)
+            }, waitForDefault: false)
+            workspace.context.project = NSObject()
+        }
         var readsDuringPreparation = 0
-        let reports = try await selections.prepare(for: "XcodeSwitchRunDestination", requested: nil, in: "w1") { tool, arguments in
+        let reports = try await selections.prepare(for: "XcodeSwitchRunDestination", requested: requested, in: "w1") { tool, arguments in
             if tool == "XcodeListRunDestinations" {
                 readsDuringPreparation += 1
                 if readsDuringPreparation == 1 { return ["totalDestinations": .number(.int(2))] }
@@ -573,7 +612,7 @@ struct NativeWorkspaceSelectionsTests {
         var readsBeforeSwitch = 0
         let selected = await selections.finish("XcodeSwitchRunDestination", changesWorkspace: true,
             output: ["activeSchemeName": .string("App"), "activeDestinationDisplayTitle": .string(expected)],
-            reportsSelection: reports, in: "w1") { tool, arguments in
+            reportsSelection: reports, requested: requested, in: "w1") { tool, arguments in
                 if tool == "XcodeListRunDestinations", workspace.destination != expected {
                     readsBeforeSwitch += 1
                     if readsBeforeSwitch == 1 { return ["totalDestinations": .number(.int(2))] }
