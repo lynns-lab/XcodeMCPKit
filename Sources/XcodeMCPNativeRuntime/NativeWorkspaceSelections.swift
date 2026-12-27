@@ -215,6 +215,12 @@ final class NativeWorkspaceSelections {
             try await apply(requested, in: workspace, run: run, needsDestination: Self.toolsRequiringDestination.contains(tool))
             return true
         } catch let error where Self.selectionTools.contains(tool) && !(error is CancellationError) {
+            if tool == "XcodeSwitchRunDestination" || tool == "XcodeSwitchTestPlan" {
+                // A recovery action runs on the current scheme. Its output
+                // omits the container needed to distinguish duplicate names.
+                states[workspace]?.active = nil
+                _ = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout))
+            }
             return false
         }
     }
@@ -223,10 +229,21 @@ final class NativeWorkspaceSelections {
     /// with `output`, or `nil` when it failed. Returns the selection its result reports.
     func finish(_ tool: String, changesWorkspace: Bool, output: [String: JSONValue]?, reportsSelection: Bool,
                 requestedScheme: String? = nil, in workspace: String, run: Run) async -> NativeWorkspaceSelection? {
-        let applied = reportsSelection ? cachedSelection(in: workspace) : nil
+        let before = states[workspace]?.active
+        let applied = reportsSelection ? before?.value : nil
         // An action that changes the workspace can change the selection even when it fails.
         if tool == "XcodeCloseWorkspace" { states[workspace] = nil }
         else if changesWorkspace || Self.switchTools.contains(tool) { states[workspace]?.active = nil }
+        if tool == "XcodeListRunDestinations", let applied, applied.pendingDestination != nil,
+           let output, output["totalDestinations"] != .number(.int(0)),
+           let destination = NativeWorkspaceSelection.string(output["activeDestinationDisplayTitle"]) {
+            // Discovery can finish during the list action itself.
+            if let current = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout)),
+               !current.awaitingDefault, current.value.scheme == applied.scheme,
+               current.value.testPlan == applied.testPlan, current.value.destination == destination {
+                return current.value
+            }
+        }
         if Self.switchTools.contains(tool) {
             // Even a failed switch can change the workspace while a default is pending.
             states[workspace]?.pendingDestination = nil
@@ -243,9 +260,8 @@ final class NativeWorkspaceSelections {
                         selected = applied
                     } else {
                         let current = try await currentSelection(in: workspace, run: run, until: deadline)
-                        if let name = NativeWorkspaceSelection.string(output["activeSchemeName"]), name != current.schemeName {
-                            return .unknown
-                        }
+                        guard let scheme = before?.value.scheme, current.value.scheme == scheme,
+                              NativeWorkspaceSelection.string(output["activeSchemeName"]) == current.schemeName else { return .unknown }
                         selected = current.value
                     }
                     selected.destination = destination
@@ -266,7 +282,7 @@ final class NativeWorkspaceSelections {
                     if let name = NativeWorkspaceSelection.string(output["schemeName"]), name != states[workspace]?.active?.schemeName {
                         return .unknown
                     }
-                    guard selected.testPlan == plan, applied == nil || selected.scheme == applied?.scheme else { return .unknown }
+                    guard let scheme = before?.value.scheme, selected.scheme == scheme, selected.testPlan == plan else { return .unknown }
                     return selected
                 }
                 let selected = try await selection(in: workspace, run: run)

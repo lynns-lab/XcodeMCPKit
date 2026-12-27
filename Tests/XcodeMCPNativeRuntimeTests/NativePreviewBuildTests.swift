@@ -210,6 +210,19 @@ struct NativePreviewBuildTests {
         #expect(container.synchronizationCount == 1)
         try await inputs.prepareSelection(in: workspace)
         #expect(container.synchronizationCount == 1)
+
+        // The replacement project read the file, but its link broke before
+        // the post-refresh snapshot. The remaining project file predates both.
+        try Data("disabled".utf8).write(to: settings)
+        container.onInvalidate = { try? FileManager.default.removeItem(at: settings) }
+        try await inputs.prepareSelection(in: workspace)
+        container.onInvalidate = nil
+        #expect(!FileManager.default.fileExists(atPath: settings.path))
+        #expect(container.synchronizationCount == 2)
+        try await inputs.prepareSelection(in: workspace)
+        #expect(container.synchronizationCount == 3)
+        try await inputs.prepareSelection(in: workspace)
+        #expect(container.synchronizationCount == 3)
     }
 
     @Test func selectionFollowsProjectsAddedToAnOpenWorkspace() async throws {
@@ -407,11 +420,15 @@ private class PreviewBuildProjectContainer: NSObject {
     @objc let containerEditedByUserInUI = false
     @objc let objectGraph = PreviewBuildObjectGraph()
     private(set) var synchronizationCount = 0
+    var onInvalidate: (() -> Void)?
     private let dataFiles: NSArray
     init(dataFiles: [PreviewBuildFilePath]) { self.dataFiles = dataFiles as NSArray }
     @objc func _containerDataFilePaths() -> NSArray { dataFiles }
     @objc(_invalidateContainerToDiscardInMemoryRepresentation)
-    func invalidateContainer() { synchronizationCount += 1 }
+    func invalidateContainer() {
+        synchronizationCount += 1
+        onInvalidate?()
+    }
 }
 
 private final class LegacyPreviewBuildProjectContainer: PreviewBuildProjectContainer {

@@ -38,14 +38,16 @@ struct NativeWorkspaceSelectionsTests {
             }
             switch tool {
             case "XcodeListSchemes":
+                var activeName: String?
                 let entries: [JSONValue] = schemes.sorted { $0.key < $1.key }.flatMap { name, containers in
                     containers.map { container in
                         let disambiguated = containers.count > 1 ? "\(name) (\(container))" : name
+                        if disambiguated == scheme { activeName = name }
                         return .object(["name": .string(name), "disambiguatedName": .string(disambiguated),
                                         "isActive": .bool(disambiguated == scheme)])
                     }
                 }
-                return ["activeSchemeName": scheme.map(JSONValue.string) ?? .null, "schemes": .array(entries)]
+                return ["activeSchemeName": activeName.map(JSONValue.string) ?? .null, "schemes": .array(entries)]
             case "XcodeListRunDestinations":
                 return ["activeSchemeName": scheme.map(JSONValue.string) ?? .null,
                         "activeDestinationDisplayTitle": .string(destination)]
@@ -290,18 +292,22 @@ struct NativeWorkspaceSelectionsTests {
         #expect(applied == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Integration"))
     }
 
-    @Test func aPopulatedListConfirmsTheSessionEvenWhenTheDestinationObjectDoesNotChange() async throws {
+    @Test(arguments: [false, true])
+    func aPopulatedListConfirmsTheSessionEvenWhenTheDestinationObjectDoesNotChange(late: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections(destinationTimeout: .zero)
-        let session = try await selections.selection(in: "w1") { tool, arguments in
+        let pending: NativeWorkspaceSelections.Run = { tool, arguments in
             if tool == "XcodeListRunDestinations" {
                 return ["totalDestinations": .number(.int(0)), "activeDestinationDisplayTitle": .string("My Mac")]
             }
             return try await workspace.run(tool, arguments)
         }
-        let reports = try await selections.prepare(for: "XcodeListRunDestinations", requested: session, in: "w1", run: workspace.run)
+        let session = try await selections.selection(in: "w1", run: pending)
+        let reports = try await selections.prepare(for: "XcodeListRunDestinations", requested: session, in: "w1",
+                                                   run: late ? pending : workspace.run)
         let confirmed = await selections.finish("XcodeListRunDestinations", changesWorkspace: false,
-            output: ["totalDestinations": .number(.int(1)), "activeDestinationDisplayTitle": .string("My Mac")],
+            output: ["activeSchemeName": .string("App"), "totalDestinations": .number(.int(1)),
+                     "activeDestinationDisplayTitle": .string("My Mac")],
             reportsSelection: reports, in: "w1", run: workspace.run)
         #expect(confirmed == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit"))
     }
@@ -349,12 +355,16 @@ struct NativeWorkspaceSelectionsTests {
         }
     }
 
-    @Test(arguments: ["XcodeSwitchRunDestination", "XcodeSwitchTestPlan"])
-    func aRecoverySwitchDoesNotAdoptAnUnrelatedScheme(_ action: String) async throws {
+    @Test(arguments: ["XcodeSwitchRunDestination", "XcodeSwitchTestPlan"], [false, true])
+    func aRecoverySwitchDoesNotAdoptAnUnrelatedScheme(_ action: String, sameName: Bool) async throws {
         let workspace = Workspace()
+        if sameName {
+            workspace.schemes = ["App": ["iOS", "Mac"]]
+            workspace.scheme = "App (iOS)"
+        }
         let selections = workspace.makeSelections()
         let reports = try await selections.prepare(for: action, requested: .unknown, in: "w1", run: workspace.run)
-        workspace.scheme = "Tool"
+        workspace.scheme = sameName ? "App (Mac)" : "Tool"
         let result: [String: JSONValue] = action == "XcodeSwitchTestPlan"
             ? ["schemeName": .string("App"), "activeTestPlanName": .string("Unit")]
             : ["activeSchemeName": .string("App"), "activeDestinationDisplayTitle": .string("My Mac (Mac Catalyst)")]
@@ -420,10 +430,12 @@ struct NativeWorkspaceSelectionsTests {
     @Test func aSuccessfulDestinationSwitchWaitsForTheReloadedList() async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
+        let reports = try await selections.prepare(for: "XcodeSwitchRunDestination", requested: .unknown, in: "w1", run: workspace.run)
         let expected = "My Mac (Mac Catalyst)"
         var empty = true
         let applied = await selections.finish("XcodeSwitchRunDestination", changesWorkspace: true,
-            output: ["activeDestinationDisplayTitle": .string(expected)], reportsSelection: true, in: "w1") { tool, arguments in
+            output: ["activeSchemeName": .string("App"), "activeDestinationDisplayTitle": .string(expected)],
+            reportsSelection: reports, in: "w1") { tool, arguments in
                 if tool == "XcodeListRunDestinations", empty {
                     empty = false
                     return ["totalDestinations": .number(.int(0))]

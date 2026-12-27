@@ -19,10 +19,11 @@ final class NativePreviewProjectInputs {
 
     private final class ProjectSynchronization {
         weak var workspace: AnyObject?
-        let snapshot: ProjectSnapshot
+        // No snapshot can represent a model whose inputs changed while Xcode read them.
+        let snapshot: ProjectSnapshot?
         let synchronizedForBuild: Bool
 
-        init(workspace: AnyObject, snapshot: ProjectSnapshot, synchronizedForBuild: Bool) {
+        init(workspace: AnyObject, snapshot: ProjectSnapshot?, synchronizedForBuild: Bool) {
             self.workspace = workspace
             self.snapshot = snapshot
             self.synchronizedForBuild = synchronizedForBuild
@@ -58,10 +59,13 @@ final class NativePreviewProjectInputs {
         try Task.checkCancellation()
         synchronizedProjects = synchronizedProjects.filter { $0.value.workspace != nil }
         let identifier = ObjectIdentifier(workspace)
-        if observed == nil, let previous = synchronizedProjects[identifier], previous.workspace === workspace,
-           previous.synchronizedForBuild, let current = try? await projectConfigurationSnapshot(in: workspace),
-           current.complete, current == previous.snapshot {
-            return
+        var before = observed
+        if before == nil {
+            let previous = synchronizedProjects[identifier].flatMap { $0.workspace === workspace ? $0 : nil }
+            before = try? await projectConfigurationSnapshot(in: workspace)
+            if let previous, previous.synchronizedForBuild, let before, before.complete, before == previous.snapshot {
+                return
+            }
         }
         let synchronizationStartedAt = Date()
         guard let containers = try NativeObjCGetters.object(workspace, selector: "referencedContainers") as? NSSet else {
@@ -134,20 +138,14 @@ final class NativePreviewProjectInputs {
         // A request to inspect a workspace must not cancel a running build.
         if observed != nil { try await refresh() }
         else { try await suspendingBuilds(in: workspace, refresh) }
-        // A stable future-dated file may select a destination but cannot certify
-        // a build. Leave files that changed during the refresh for the next read.
-        let previous = synchronizedProjects[identifier]
-        if let current = try? await projectConfigurationSnapshot(in: workspace) {
-            let predatesRefresh = current.inputs.predates(synchronizationStartedAt)
-            if predatesRefresh || current.inputs == observed?.inputs {
-                synchronizedProjects[identifier] = ProjectSynchronization(
-                    workspace: workspace, snapshot: current, synchronizedForBuild: predatesRefresh && current.complete)
-                return
-            }
-        }
-        if let previous, previous.workspace === workspace {
+        // Checking timestamps alone misses files removed during the refresh.
+        // A stable future-dated file can select a destination but cannot certify a build.
+        if let current = try? await projectConfigurationSnapshot(in: workspace), current.inputs == before?.inputs {
             synchronizedProjects[identifier] = ProjectSynchronization(
-                workspace: workspace, snapshot: previous.snapshot, synchronizedForBuild: false)
+                workspace: workspace, snapshot: current,
+                synchronizedForBuild: current.complete && current.inputs.predates(synchronizationStartedAt))
+        } else {
+            synchronizedProjects[identifier] = ProjectSynchronization(workspace: workspace, snapshot: nil, synchronizedForBuild: false)
         }
     }
 
