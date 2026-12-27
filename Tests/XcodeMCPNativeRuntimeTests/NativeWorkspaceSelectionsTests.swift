@@ -255,18 +255,51 @@ struct NativeWorkspaceSelectionsTests {
         }
     }
 
-    @Test func switchingTestPlansRetainsTheSessionsDestination() async throws {
+    @Test(arguments: [false, true])
+    func switchingTestPlansRetainsTheSessionsDestination(replacedScheme: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
         workspace.destination = "My Mac (Mac Catalyst)"
         let original = try await selections.selection(in: "w1", run: workspace.run)
         workspace.destination = "Any iOS Simulator Device"
-        workspace.testPlan = "Integration"
+        if replacedScheme { workspace.scheme = "Tool" }
+        workspace.testPlan = replacedScheme ? "ToolTests" : "Integration"
         let applied = await selections.finish("XcodeSwitchTestPlan", changesWorkspace: true,
             output: ["activeTestPlanName": .string("Integration")], reportsSelection: true, in: "w1", run: workspace.run)
         #expect(applied?.testPlan == "Integration")
         #expect(applied?.destination == original.destination)
         #expect(workspace.destination == original.destination)
+        #expect(workspace.scheme == original.scheme)
+        #expect(workspace.testPlan == "Integration")
+    }
+
+    @Test func aFirstPlanSwitchCanOutliveDestinationDiscovery() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections(destinationTimeout: .zero)
+        let reports = try await selections.prepare(for: "XcodeSwitchTestPlan", requested: nil, in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations" { return ["totalDestinations": .number(.int(0))] }
+            return try await workspace.run(tool, arguments)
+        }
+        workspace.testPlan = "Integration"
+        let applied = await selections.finish("XcodeSwitchTestPlan", changesWorkspace: true,
+            output: ["activeTestPlanName": .string("Integration")], reportsSelection: reports, in: "w1", run: workspace.run)
+        #expect(applied == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Integration"))
+    }
+
+    @Test func aPopulatedListConfirmsTheSessionEvenWhenTheDestinationObjectDoesNotChange() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections(destinationTimeout: .zero)
+        let session = try await selections.selection(in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations" {
+                return ["totalDestinations": .number(.int(0)), "activeDestinationDisplayTitle": .string("My Mac")]
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        let reports = try await selections.prepare(for: "XcodeListRunDestinations", requested: session, in: "w1", run: workspace.run)
+        let confirmed = await selections.finish("XcodeListRunDestinations", changesWorkspace: false,
+            output: ["totalDestinations": .number(.int(1)), "activeDestinationDisplayTitle": .string("My Mac")],
+            reportsSelection: reports, in: "w1", run: workspace.run)
+        #expect(confirmed == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit"))
     }
 
     @Test func destinationDiscoveryCanFinishAfterTheListAppears() async throws {
@@ -292,10 +325,15 @@ struct NativeWorkspaceSelectionsTests {
         }
         let session = try await selections.selection(in: "w1", run: list)
         for tool in ["XcodeRead", "XcodeUpdate", "XcodeListTargets", "GetTargetBuildSettings", "UpdateTargetBuildSetting"] {
-            #expect(try await selections.prepare(for: tool, requested: session, in: "w1", run: list) == false)
+            #expect(try await selections.prepare(for: tool, requested: session, in: "w1", run: list))
+            #expect(selections.cachedSelection(in: "w1") == session)
         }
-        await #expect(throws: NativeToolExecutionError.self) {
-            _ = try await selections.prepare(for: "BuildProject", requested: session, in: "w1", run: list)
+        for tool in ["BuildProject", "DeviceInteractionInstallAndRun"] {
+            for selection in [nil, session] {
+                await #expect(throws: NativeToolExecutionError.self) {
+                    _ = try await selections.prepare(for: tool, requested: selection, in: "w1", run: list)
+                }
+            }
         }
         workspace.context.hasNoBuildables = true
         #expect(try await selections.prepare(for: "XcodeRead", requested: session, in: "w1", run: list))
