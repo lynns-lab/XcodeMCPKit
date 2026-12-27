@@ -439,12 +439,15 @@ struct NativePreviewToolTests {
         let host = NativePreviewBuild.Target(moduleName: "Loader", buildableName: "Loader", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link, linkerWorkingDirectory: root.path,
             objects: [(object, [code])], debugDylibEnabled: false, isRunnable: true)
+        let declarations = root.appendingPathComponent("Declarations.swift")
+        try Data("""
+        @_silgen_name("host_value") func loaded() -> Int32
+        @_silgen_name("preview_fixture_value") func increment() -> Int32
+        """.utf8).write(to: declarations)
         let source = root.appendingPathComponent("Plugin.swift")
         try Data("""
         import Foundation
         @objc(PluginResourceToken) final class Token: NSObject {}
-        @_silgen_name("host_value") func loaded() -> Int32
-        @_silgen_name("preview_fixture_value") func increment() -> Int32
         public func value() -> Int32 { loaded() + increment() }
         """.utf8).write(to: source)
         let original = try Data(contentsOf: source)
@@ -459,15 +462,24 @@ struct NativePreviewToolTests {
         let member = root.appendingPathComponent("Plugin.o")
         let compile = [frontend, "-frontend", "-c", "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk,
                        "-module-name", "Plugin", "-parse-as-library", "-primary-file", source.path, "-o", member.path]
-        _ = try await process.run(frontend, Array(compile.dropFirst()), directory: root)
+        _ = try await process.run(frontend, Array(compile.dropFirst()) + [declarations.path], directory: root)
         let bundle = clang + ["-bundle", "-Wl,-bundle_loader," + loaderPath.path, member.path,
                               "-L", root.path, "-lPlaygrounds", "-o", plugin.path]
             + (explicitClient ? ["-Wl,-client_name," + client, "-Wl,-unexported_symbol,_*,-dead_strip"] : [])
         _ = try await process.xcrun(["--sdk", "macosx"] + bundle)
+        let input = explicitClient ? "/^src/Generated.swift" : "/^src/Declarations.swift"
+        var command = compile + ["-verify-apply-fixes", input, "-cache-replay-prefix-map", "/^src", root.path]
+        if explicitClient {
+            try Data("typealias OldDeclaration = Int32".utf8).write(to: root.appendingPathComponent("Generated.swift"))
+            let overlay = root.appendingPathComponent("Generated.json")
+            let mapping = ["type": "file", "name": input, "external-contents": declarations.path]
+            try JSONSerialization.data(withJSONObject: ["version": 0, "roots": [mapping]]).write(to: overlay)
+            command += ["-vfsoverlay", overlay.path]
+        }
         let target = NativePreviewBuild.Target(moduleName: "Plugin", buildableName: "Plugin", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: bundle, linkerWorkingDirectory: root.path,
             objects: [(member, [source])], debugDylibEnabled: false, isRunnable: false,
-            compilerCommand: .init(arguments: compile + ["-verify-apply-fixes"], workingDirectory: root))
+            compilerCommand: .init(arguments: command, workingDirectory: root))
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: source.lastPathComponent,
             codeSnippet: """
             for bundle in [Bundle(for: Token.self), Bundle.main] {
@@ -884,6 +896,7 @@ struct NativePreviewToolTests {
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.o", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang", "-F", "Driver", "-Wl,-F,Forwarded", "-Xarch_arm64", "-map", "Main.o",
+                "-iframeworkwithsysroot", "SDKFrameworks",
                 "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
                 "-Wl,-L,Last", "-L", "First", "-Xarch_arm64", "-Wl,-L,Scoped",
                 "-Wl,-platform_version,macos,15.4,27.3,-headerpad,0x2000,-compatibility_version,1.0,-current_version,1.1",
@@ -894,6 +907,37 @@ struct NativePreviewToolTests {
                 "-Wl,-filelist", "-u_register", "-u", "_second", "-Xlinker", list.path, "-Fsystem", "-o", "Host.o"],
             linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false,
             inheritedLibraryPaths: ["Env", "Other"])
+        let paths = try target.compilerSearchPaths(in: [
+            "-Xcc", "-Xarch_x86_64", "-F", "Driver", "-Xcc", "-FIntel",
+            "-Xfrontend", "-F", "-working-directory", "/work", "-Xfrontend", "/Vendor",
+            "-Xcc", "-Xarch_arm64", "-Xcc", "-LDevice",
+            "-Xfrontend", "-Xcc", "-Xfrontend", "-Xarch_x86_64",
+            "-Xfrontend", "-Xcc", "-Xfrontend", "-LIntel",
+            "-Xcc", "-Xarch_host", "-Xcc", "-iframeworkSystem",
+            "-Lrelative", "-Xclang-linker", "-working-directory", "-Xclang-linker", "/other",
+            "-Xlinker", "-L/Link", "-Xlinker", "-F/Link", "-Xclang-linker", "-L/Clang",
+            "-Xclang-linker", "-F", "-Xclang-linker", "/Clang",
+            "-Xclang-linker", "-Xlinker", "-Xclang-linker", "-F/Nested",
+        ], relativeTo: directory)
+        #expect(paths.filter { $0.argument == "-L" }.map(\.url.path)
+            == ["/other/relative", "/work/relative", "/work/Device", "/Clang", "/Link"])
+        #expect(paths.filter { $0.argument != "-L" }.map(\.url.path)
+            == ["/Link", "/Nested", "/work/Driver", "/Vendor", "/work/System", "/Clang"])
+        let outer = directory.appendingPathComponent("Outer.rsp")
+        let nested = directory.appendingPathComponent("Inner File.rsp")
+        try Data("@'Inner File.rsp'".utf8).write(to: outer)
+        try Data("-LVendor".utf8).write(to: nested)
+        var files: Set<URL> = []
+        let forwarded = try target.compilerSearchPaths(in: [
+            "-Xclang-linker", "-Xarch_x86_64", "-Xclang-linker", "-Wl,@Missing.rsp",
+            "-Xclang-linker", "-Wl,-rpath,@loader_path/Frameworks,@Outer.rsp",
+            "-Xclang-linker", "-working-directory", "-Xclang-linker", directory.path,
+        ], relativeTo: directory.deletingLastPathComponent()) { file, exists in
+            #expect(exists)
+            files.insert(file)
+        }
+        #expect(files == [outer, nested])
+        #expect(forwarded.map(\.url.path) == [directory.appendingPathComponent("Vendor").path])
         let inputs = try target.linkedInputs()
         #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a", "Registration.o"])
         #expect(inputs.searchPaths.map(\.url.lastPathComponent) == ["First", "Scoped", "Env", "Other", "Forwarded", "Last", "Driver", "system"])

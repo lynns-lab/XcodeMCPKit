@@ -226,44 +226,66 @@ struct NativePreviewBuildInputs {
         selector == "-Xarch_" + architecture || selector == "-Xarch_host"
     }
 
+    // The driver forwards -Xfrontend arguments before ordinary -Xcc pairs.
+    // The two halves of a forwarded pair can have driver options between them.
+    static func importerArguments(in command: [String]) -> (arguments: [(index: Int, slots: IndexSet)], positions: IndexSet) {
+        var frontend: [(Int, IndexSet)] = []
+        var driver: [(Int, IndexSet)] = []
+        var positions = IndexSet()
+        var pending: Range<Int>?
+        var indices = command.indices.makeIterator()
+        while let index = indices.next() {
+            let option = command[index]
+            guard option == "-Xcc" || option == "-Xfrontend", let value = indices.next() else { continue }
+            let pair = index..<(value + 1)
+            var slots = IndexSet(integersIn: pair)
+            if option == "-Xcc" {
+                driver.append((value, slots))
+            } else if let forwarded = pending {
+                pending = nil
+                slots.insert(integersIn: forwarded)
+                frontend.append((value, slots))
+            } else {
+                if command[value] == "-Xcc" { pending = pair }
+                continue
+            }
+            positions.formUnion(slots)
+        }
+        return (frontend + driver, positions)
+    }
+
     // Swift's importer receives the -Xcc values as one Clang command.
     static func removeImporterOutputs(from command: inout [String], directory: URL?, architecture: String,
-                                      tracking configuration: inout ClangConfiguration, allowingImplicitModules: Bool = false) throws {
-        func slots(at index: Int) -> Range<Int>? {
-            let wrapped = index > 0 && command[index - 1] == "-Xfrontend"
-            let value = index + (wrapped ? 2 : 1)
-            guard command.indices.contains(value) else { return nil }
-            return (wrapped ? index - 1 : index)..<(value + 1)
-        }
+                                      tracking configuration: inout ClangConfiguration, allowingImplicitModules: Bool = false,
+                                      driver: [String]? = nil) throws {
+        var importer = importerArguments(in: command)
         if command.contains(where: ClangConfiguration.isOption) {
-            let ranges = command.indices.filter { command[$0] == "-Xcc" }.compactMap(slots)
-            let values = ranges.map { command[$0.upperBound - 1] }
-            if let first = ranges.first, values.contains(where: ClangConfiguration.isOption) {
-                let expanded = try configuration.expand(values[...], driver: command, directory: directory, linking: false)
-                for range in ranges.reversed() { command.removeSubrange(range) }
+            let values = importer.arguments.map { command[$0.index] }
+            if let first = importer.positions.first, values.contains(where: ClangConfiguration.isOption) {
+                let expanded = try configuration.expand(values[...], driver: driver ?? command, directory: directory, linking: false)
+                for range in importer.positions.rangeView.reversed() { command.removeSubrange(range) }
                 let flags = (expanded.head + expanded.arguments).flatMap { ["-Xcc", $0] }
-                command.insert(contentsOf: flags, at: first.lowerBound)
+                command.insert(contentsOf: flags, at: first)
+                importer = importerArguments(in: command)
             }
         }
         var removed = IndexSet()
-        var selector: Range<Int>?
-        var forwarding: (option: String, slots: Range<Int>)?
+        var selector: (name: String, slots: IndexSet)?
+        var forwarding: (option: String, slots: IndexSet)?
         var skipDriverOperand = false
         var frontend = ClangForwardedArguments()
         var preprocessor = ClangForwardedArguments()
-        for i in command.indices where command[i] == "-Xcc" {
-            guard let slots = slots(at: i) else { continue }
-            let value = slots.upperBound - 1
+        for (value, slots) in importer.arguments {
             let argument = command[value]
             // Clang scopes exactly one argument. The two -Xcc pairs can
             // have unrelated Swift options between them.
             if argument.hasPrefix("-Xarch_"), selector == nil, forwarding == nil, !skipDriverOperand {
-                selector = slots
+                selector = (argument, slots)
                 continue
             }
             defer { selector = nil }
             // An inactive -Xclang or -Xpreprocessor does not consume a following option.
-            if let selector, !clangSelector(command[selector.upperBound - 1], appliesTo: architecture) { continue }
+            if let selector, !clangSelector(selector.name, appliesTo: architecture) { continue }
             if argument == "-Xclang" || argument == "-Xpreprocessor" {
                 forwarding = (argument, slots)
                 continue
@@ -273,7 +295,7 @@ struct NativePreviewBuildInputs {
             if forwarding != nil || joined {
                 let option = joined ? String(argument.dropFirst("-Xclang=".count)) : argument
                 if forwarding?.option == "-Xpreprocessor" ? preprocessor.keep(option) : frontend.keep(option) { continue }
-                if let forwarding { removed.insert(integersIn: forwarding.slots) }
+                if let forwarding { removed.formUnion(forwarding.slots) }
             } else if skipDriverOperand { skipDriverOperand = false }
             else if argument.hasPrefix("-Wp,") {
                 if let flags = preprocessor.preprocessorOptions(argument) {
@@ -283,8 +305,8 @@ struct NativePreviewBuildInputs {
             }
             else if let count = clangAuxiliaryOutputOperands(argument) { skipDriverOperand = selector == nil && count > 0 }
             else if !allowingImplicitModules || !["-fno-implicit-modules", "-fno-implicit-module-maps"].contains(argument) { continue }
-            if let selector { removed.insert(integersIn: selector) }
-            removed.insert(integersIn: slots)
+            if let selector { removed.formUnion(selector.slots) }
+            removed.formUnion(slots)
         }
         for range in removed.rangeView.reversed() { command.removeSubrange(range) }
     }
@@ -299,10 +321,65 @@ struct NativePreviewBuildInputs {
         }
     }
 
+    // The overlay must name the compiler's virtual input. File reads and the separate
+    // linker invocation need the physical paths supplied for diagnostic replay.
+    struct CompilerPaths {
+        let prefixes: [(virtual: String, physical: String)]
+
+        init(_ command: [String]) {
+            prefixes = command.indices.compactMap { index -> (String, String)? in
+                guard command[index] == "-cache-replay-prefix-map", command.indices.contains(index + 2) else { return nil }
+                return (command[index + 1], command[index + 2])
+            }.sorted { $0.0.count > $1.0.count }
+        }
+
+        func physical(_ path: String) -> String {
+            for (virtual, physical) in prefixes where path == virtual || path.hasPrefix(virtual + "/") {
+                return physical + path.dropFirst(virtual.count)
+            }
+            return path
+        }
+    }
+
+    // Swift exposes the virtual input paths of cached builds through #filePath.
+    // Keep those names and their mappings without reusing the old module graph.
+    static func restoreSourcePaths(from cached: [String], in command: inout [String]) throws {
+        guard cached.contains("-cache-replay-prefix-map") else { return }
+        let clang = importerArguments(in: cached).positions
+        let swift = cached.indices.filter { !clang.contains($0) }.map { cached[$0] }
+        let paths = CompilerPaths(swift)
+        guard !paths.prefixes.isEmpty else { return }
+        var sources: [String: String] = [:]
+        for file in swift where file.hasSuffix(".swift") {
+            let physical = paths.physical(file)
+            if file != physical { sources[physical] = file }
+        }
+        for index in command.indices {
+            if let file = sources[command[index]] { command[index] = file }
+        }
+        for index in swift.indices {
+            let flag = swift[index]
+            switch flag {
+            case "-primary-file", "-primary-filelist", "-filelist":
+                guard let target = command.firstIndex(of: flag), command.indices.contains(target + 1),
+                      swift.indices.contains(index + 1) else { continue }
+                command[target + 1] = swift[index + 1]
+            case "-cache-replay-prefix-map", "-vfsoverlay":
+                let end = index + (flag == "-vfsoverlay" ? 1 : 2)
+                guard swift.indices.contains(end) else {
+                    throw NativeRuntimeError.unsupportedContract("Missing operand for \(flag) in Xcode's cached compiler command")
+                }
+                command += swift[index...end]
+            default: continue
+            }
+        }
+    }
+
     struct CompilerCommand {
         var arguments: [String]
         let workingDirectory: URL?
         var responseFileSyntax: ResponseFileSyntax? = nil
+        var importerConfiguration = ClangConfiguration()
     }
 
     private struct Manifest: Decodable {
@@ -699,6 +776,8 @@ struct NativePreviewBuildInputs {
                 }
             }
             for command in compilerCommands {
+                inputs.formUnion(command.importerConfiguration.files)
+                missing.formUnion(command.importerConfiguration.missing)
                 try collectResponseFiles(command.arguments, relativeTo: command.workingDirectory,
                     syntax: command.responseFileSyntax, read: readDescription, into: &responseFiles)
             }

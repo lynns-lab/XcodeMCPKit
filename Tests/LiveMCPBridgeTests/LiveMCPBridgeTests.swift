@@ -123,9 +123,19 @@ struct NativeHostLiveTests {
         let settings = project.appendingPathComponent("project.pbxproj")
         let original = try String(contentsOf: settings, encoding: .utf8)
             .replacingOccurrences(of: "SWIFT_ACTIVE_COMPILATION_CONDITIONS =",
-                with: #"SWIFT_INCLUDE_PATHS = "$(SRCROOT)/Headers"; SWIFT_ACTIVE_COMPILATION_CONDITIONS ="#)
+                with: """
+                COMPILATION_CACHE_ENABLE_CACHING = YES;
+                SWIFT_ENABLE_EXPLICIT_MODULES = YES;
+                SWIFT_SYSTEM_INCLUDE_PATHS = "$(SRCROOT)/Headers-$(SWIFT_ENABLE_EXPLICIT_MODULES)";
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS =
+                """)
+            .replacingOccurrences(of: "SWIFT_VERSION = 6.0;", with: """
+                LANGUAGE_YES = 6.0;
+                LANGUAGE_NO = 5.0;
+                SWIFT_VERSION = "$(LANGUAGE_$(SWIFT_ENABLE_EXPLICIT_MODULES))";
+                """)
         try original.write(to: settings, atomically: true, encoding: .utf8)
-        let headers = directory.appendingPathComponent("Headers")
+        let headers = directory.appendingPathComponent("Headers-YES")
         try FileManager.default.createDirectory(at: headers, withIntermediateDirectories: false)
         try Data(#"module Answer { header "Answer.h" export * }"#.utf8).write(to: headers.appendingPathComponent("module.modulemap"))
         let header = headers.appendingPathComponent("Answer.h")
@@ -148,7 +158,9 @@ struct NativeHostLiveTests {
                 "purpose": "Check the saved build conditions in the framework's generated scheme",
                 "codeSnippet": """
                 import Answer
-                #if CHANGED
+                #if swift(<6.0)
+                #error("The framework uses Swift 6")
+                #elseif CHANGED
                 print("changed")
                 #else
                 print(Bundle(for: FrameworkResourceToken.self).bundleIdentifier ?? "missing", answer())

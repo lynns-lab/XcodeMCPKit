@@ -68,7 +68,7 @@ struct NativeCodeSnippet: Decodable {
         var selection = selection
         selection.source = target
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
-        let paths = CompilerPaths(target.compilerCommand.arguments)
+        let paths = NativePreviewBuildInputs.CompilerPaths(target.compilerCommand.arguments)
         let swiftFiles = target.sourceFiles.filter { $0.pathExtension == "swift" }
         let sources = try await NativePreviewInputSnapshot.capture(roots: Array(swiftFiles))
         // A save during the build can change a type's layout after its callers
@@ -383,26 +383,6 @@ struct NativeCodeSnippet: Decodable {
         """
     }
 
-    // The overlay must name the compiler's virtual input. File reads and the separate
-    // linker invocation need the physical paths supplied for diagnostic replay.
-    private struct CompilerPaths {
-        let prefixes: [(virtual: String, physical: String)]
-
-        init(_ command: [String]) {
-            prefixes = command.indices.compactMap { index -> (String, String)? in
-                guard command[index] == "-cache-replay-prefix-map", command.indices.contains(index + 2) else { return nil }
-                return (command[index + 1], command[index + 2])
-            }.sorted { $0.0.count > $1.0.count }
-        }
-
-        func physical(_ path: String) -> String {
-            for (virtual, physical) in prefixes where path == virtual || path.hasPrefix(virtual + "/") {
-                return physical + path.dropFirst(virtual.count)
-            }
-            return path
-        }
-    }
-
     private struct Replacement {
         let object: URL
         let originals: Set<URL>
@@ -477,7 +457,7 @@ struct NativeCodeSnippet: Decodable {
     // so Swift emits link directives only for active conditional branches.
     @MainActor
     private func importAutolinks(_ generated: SourceText, command: [String], primary: Int, output: Int,
-                                 sources: Set<URL>, paths: CompilerPaths, directory: URL, workingDirectory: URL?,
+                                 sources: Set<URL>, paths: NativePreviewBuildInputs.CompilerPaths, directory: URL, workingDirectory: URL?,
                                  process: NativePreviewProcess) async throws -> URL? {
         guard !generated.importSource.isEmpty,
               command.contains(where: { $0 == "-disable-all-autolinking" || $0.hasPrefix("-disable-autolink-") }) else { return nil }
@@ -522,7 +502,7 @@ struct NativeCodeSnippet: Decodable {
     @MainActor
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
                          swiftFiles: Set<URL>, rebuild: Bool,
-                         session: NativePreviewSession, paths: CompilerPaths, process: NativePreviewProcess) async throws -> Replacement {
+                         session: NativePreviewSession, paths: NativePreviewBuildInputs.CompilerPaths, process: NativePreviewProcess) async throws -> Replacement {
         var command = target.compilerCommand.arguments
         let workingDirectory = target.compilerCommand.workingDirectory
         func fileList(_ operand: String) throws -> [String] {
@@ -530,7 +510,7 @@ struct NativeCodeSnippet: Decodable {
             let url = URL(filePath: physical, relativeTo: workingDirectory)
             return try String(contentsOf: url, encoding: .utf8).split(whereSeparator: \.isNewline).map(String.init)
         }
-        var configuration = NativePreviewBuildInputs.ClangConfiguration()
+        var configuration = target.compilerCommand.importerConfiguration
         try NativePreviewBuildInputs.removeImporterOutputs(from: &command, directory: workingDirectory, architecture: target.architecture,
                                                           tracking: &configuration, allowingImplicitModules: true)
         removeAuxiliaryOutputs(from: &command)
@@ -588,22 +568,42 @@ struct NativeCodeSnippet: Decodable {
         moduleInputs.formUnion(configuration.files)
         command += NativePreviewStaging.swiftModuleCaches(in: session.snippetModulesDirectory)
         let importCommand = command
-        // Override only the selected source. Xcode's overlays may also map the SDK
-        // and other inputs, even when the command has just one overlay.
+        // Keep Xcode's overlays for the SDK and other inputs.
         // The import and script retries match source diagnostics as plain text.
         command += ["-vfsoverlay", mapping.path, "-no-color-diagnostics"]
+        let sources: [String]
+        if !wholeModule && paths.prefixes.isEmpty {
+            sources = []
+        } else if let list = command.firstIndex(of: "-filelist"), command.indices.contains(list + 1) {
+            // The list already includes the primary file. Swift rejects a
+            // positional source alongside it when compiling the whole module.
+            sources = try fileList(command[list + 1])
+            if wholeModule { command.removeSubrange(primary...primary + 1) }
+        } else {
+            if wholeModule { command.remove(at: primary) }
+            sources = command
+        }
+        // A per-file compile still reads other files for their declarations.
+        // The cache replay maps alone do not make their virtual paths readable.
+        var otherInputs: [[String: String]] = []
+        for input in sources where input != primaryPath && input.hasSuffix(".swift") {
+            let physical = paths.physical(input)
+            if physical != input {
+                otherInputs.append(["type": "file", "name": input, "external-contents": physical])
+            }
+        }
+        func writeOverlay(_ roots: [[String: String]], to url: URL) throws {
+            try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": roots]).write(to: url)
+        }
+        if !otherInputs.isEmpty {
+            // Later overlays have priority. Keep Xcode's source redirects
+            // above these fallback paths and the snippet replacement last.
+            let fallback = directory.appendingPathComponent("Sources.json")
+            try writeOverlay(otherInputs, to: fallback)
+            command.insert(contentsOf: ["-vfsoverlay", fallback.path], at: command.dropFirst().first == "-frontend" ? 2 : 1)
+        }
         let main: String?
         if wholeModule {
-            let sources: [String]
-            if let list = command.firstIndex(of: "-filelist"), command.indices.contains(list + 1) {
-                // The list already includes the primary file. Swift rejects a
-                // positional source alongside it when compiling the whole module.
-                sources = try fileList(command[list + 1])
-                command.removeSubrange(primary...primary + 1)
-            } else {
-                command.remove(at: primary)
-                sources = command
-            }
             main = library ? nil : sources.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" }
         } else {
             // A single-file executable can use script globals in a file with any name.
@@ -630,7 +630,7 @@ struct NativeCodeSnippet: Decodable {
                 roots = [["type": "file", "name": primaryPath, "external-contents": replacement.path]]
                 scriptInput = main == primaryPath ? replacement : script
             }
-            try JSONSerialization.data(withJSONObject: ["version": 0, "use-external-names": false, "roots": roots]).write(to: mapping)
+            try writeOverlay(roots, to: mapping)
             do {
                 try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Snippet.rsp"),
                     directory: workingDirectory)
@@ -1168,7 +1168,7 @@ struct NativeCodeSnippet: Decodable {
             if let resolve = selection.archiveSearchPaths {
                 paths += try await resolve(target)
             } else {
-                paths += target.compilerSearchPaths
+                paths += try target.compilerSearchPaths
             }
         }
         var cursor = 0
@@ -1370,7 +1370,7 @@ struct NativeCodeSnippet: Decodable {
     private func linkSnippet(selection: NativePreviewStaging.Selection, hostInputs: NativePreviewBuild.Target.LinkInputs,
                              loader: URL?, platform: NativePreviewPlatform, simulatorSections: [String: Data],
                              entry: String, driver: URL, replacement: Replacement, executable: URL, plugin: URL?,
-                             paths: CompilerPaths, process: NativePreviewProcess) async throws -> NativePreviewStaging.LinkedPreviewImage {
+                             paths: NativePreviewBuildInputs.CompilerPaths, process: NativePreviewProcess) async throws -> NativePreviewStaging.LinkedPreviewImage {
         let target = selection.source
         let compiler = target.compilerCommand.arguments
         guard let index = compiler.firstIndex(of: "-target"), compiler.indices.contains(index + 1),
@@ -1589,7 +1589,7 @@ struct NativeCodeSnippet: Decodable {
         }
         if plugin == nil { arguments += sectionArguments }
         for owner in owners {
-            for path in owner.compilerSearchPaths { addSearchPath(path) }
+            for path in try owner.compilerSearchPaths { addSearchPath(path) }
         }
         for path in dependencies.searchPaths { addSearchPath(path) }
         // A standalone archive or relocatable object has no final driver
