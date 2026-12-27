@@ -195,9 +195,9 @@ final class NativeWorkspaceRegistry {
         return selector
     }
 
-    func selectionContext(for identifier: String) async throws -> NativeWorkspaceSelections.Context {
+    func selectionContext(for identifier: String, inspection: NativeWorkspaceSelections.Inspection) async throws -> NativeWorkspaceSelections.Context {
         guard let workspace = try await workspace(with: identifier) else { return .init() }
-        let project = try await projectInputs.prepareSelection(in: workspace)
+        let project = inspection == .synchronizeProject ? try await projectInputs.prepareSelection(in: workspace) : nil
         guard let manager = try NativeObjCGetters.object(workspace, selector: "runContextManager") else { return .init(project: project) }
         let scheme = try NativeObjCGetters.object(manager, selector: "activeRunContext")
         let destination = try NativeObjCGetters.object(manager, selector: "activeRunDestination")

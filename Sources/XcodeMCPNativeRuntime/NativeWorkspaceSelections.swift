@@ -73,6 +73,11 @@ final class NativeWorkspaceSelections {
         "BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "RenderPreview", "RunCodeSnippet", "DeviceInteractionInstallAndRun",
     ]
 
+    enum Inspection {
+        case synchronizeProject
+        case observeDestinations
+    }
+
     struct Context: Equatable {
         var project: AnyObject?
         var scheme: AnyObject?
@@ -81,13 +86,18 @@ final class NativeWorkspaceSelections {
         var nativeDestinationsEmpty = false
 
         static func == (lhs: Self, rhs: Self) -> Bool {
-            lhs.project === rhs.project && lhs.scheme === rhs.scheme && lhs.destination === rhs.destination
-                && lhs.hasNoBuildables == rhs.hasNoBuildables && lhs.nativeDestinationsEmpty == rhs.nativeDestinationsEmpty
+            lhs.project === rhs.project && lhs.hasSameDestinations(as: rhs)
+        }
+
+        func hasSameDestinations(as other: Self) -> Bool {
+            scheme === other.scheme && destination === other.destination
+                && hasNoBuildables == other.hasNoBuildables && nativeDestinationsEmpty == other.nativeDestinationsEmpty
         }
     }
 
     private struct ActiveSelection {
         var value: NativeWorkspaceSelection
+        let schemeName: String?
         let context: Context
         let destinationsEmpty: Bool
 
@@ -103,10 +113,10 @@ final class NativeWorkspaceSelections {
     }
 
     private let destinationTimeout: Duration
-    private let context: @MainActor (String) async throws -> Context
+    private let context: @MainActor (String, Inspection) async throws -> Context
     private var states: [String: WorkspaceState] = [:]
 
-    init(destinationTimeout: Duration = .seconds(10), context: @escaping @MainActor (String) async throws -> Context) {
+    init(destinationTimeout: Duration = .seconds(10), context: @escaping @MainActor (String, Inspection) async throws -> Context) {
         self.destinationTimeout = destinationTimeout
         self.context = context
     }
@@ -124,14 +134,15 @@ final class NativeWorkspaceSelections {
         while current.awaitingDefault {
             // Calls with an absolute path open the workspace each time. Once the
             // initial wait expires, check readiness without repeating that wait.
-            guard states[workspace]?.pendingDestination == nil,
-                  try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: true) else {
+            guard states[workspace]?.pendingDestination == nil, ContinuousClock.now < deadline else {
                 let pending = states[workspace]?.pendingDestination ?? UUID().uuidString
                 states[workspace]?.pendingDestination = pending
                 current.value.pendingDestination = pending
                 states[workspace]?.active = current
                 break
             }
+            try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: true)
+            // A different scheme may have become active even if the wait timed out.
             states[workspace]?.active = nil
             current = try await currentSelection(in: workspace, run: run, until: deadline)
         }
@@ -139,32 +150,32 @@ final class NativeWorkspaceSelections {
     }
 
     private func waitForDestinations(_ current: ActiveSelection, in workspace: String, run: Run,
-                                     until deadline: ContinuousClock.Instant, needsDefault: Bool) async throws -> Bool {
+                                     until deadline: ContinuousClock.Instant, needsDefault: Bool) async throws {
         while ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
-            if current.context.nativeDestinationsEmpty {
-                // Observe the native list without creating artifacts for a new action.
-                if try await context(workspace) != current.context { return true }
-            } else {
+            // Do not reparse project configurations on each poll. The caller
+            // synchronizes them before confirming any choice.
+            let observed = try await context(workspace, .observeDestinations)
+            if !observed.hasSameDestinations(as: current.context) { return }
+            if !observed.nativeDestinationsEmpty {
                 let list = try await run("XcodeListRunDestinations", ["workspaceIdentifier": .string(workspace)])
                 if list["totalDestinations"] != .number(.int(0)),
-                   !needsDefault || NativeWorkspaceSelection.string(list["activeDestinationDisplayTitle"]) != nil { return true }
+                   !needsDefault || NativeWorkspaceSelection.string(list["activeDestinationDisplayTitle"]) != nil { return }
             }
         }
-        return false
     }
 
     private func currentSelection(in workspace: String, run: Run,
                                   until deadline: ContinuousClock.Instant) async throws -> ActiveSelection {
-        var observed = try await context(workspace)
+        var observed = try await context(workspace, .synchronizeProject)
         // The destination list can finish loading without replacing the active object.
         if let cached = states[workspace]?.active, cached.context == observed, !cached.awaitingDefault { return cached }
         states[workspace]?.active = nil
         let arguments: [String: JSONValue] = ["workspaceIdentifier": .string(workspace)]
         repeat {
             try Task.checkCancellation()
-            let scheme = Self.activeEntry(in: try await run("XcodeListSchemes", arguments), list: "schemes",
-                                          identifier: "disambiguatedName", active: "activeSchemeName")
+            let schemes = try await run("XcodeListSchemes", arguments)
+            let scheme = Self.activeEntry(in: schemes, list: "schemes", identifier: "disambiguatedName", active: "activeSchemeName")
             let destinations = try await run("XcodeListRunDestinations", arguments)
             var testPlan: String?
             // Test plans belong to the active scheme; a workspace without one has none.
@@ -173,7 +184,7 @@ final class NativeWorkspaceSelections {
                 testPlan = Self.activeEntry(in: plans, list: "testPlans", identifier: "path", active: "activeTestPlanName")
             }
             // The three actions can straddle a reload even with exclusive access to the workspace.
-            let updated = try await context(workspace)
+            let updated = try await context(workspace, .synchronizeProject)
             if updated != observed {
                 observed = updated
                 continue
@@ -181,7 +192,8 @@ final class NativeWorkspaceSelections {
             let value = NativeWorkspaceSelection(
                 scheme: scheme, destination: NativeWorkspaceSelection.string(destinations["activeDestinationDisplayTitle"]),
                 testPlan: testPlan)
-            let current = ActiveSelection(value: value, context: observed,
+            let current = ActiveSelection(value: value, schemeName: NativeWorkspaceSelection.string(schemes["activeSchemeName"]),
+                                          context: observed,
                                           destinationsEmpty: destinations["totalDestinations"] == .number(.int(0)))
             states[workspace, default: WorkspaceState()].active = current
             return current
@@ -227,8 +239,15 @@ final class NativeWorkspaceSelections {
                     // The explicit choice needs the list, not Xcode's default.
                     let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
                     var selected: NativeWorkspaceSelection
-                    if let applied { selected = applied }
-                    else { selected = try await currentSelection(in: workspace, run: run, until: deadline).value }
+                    if let applied {
+                        selected = applied
+                    } else {
+                        let current = try await currentSelection(in: workspace, run: run, until: deadline)
+                        if let name = NativeWorkspaceSelection.string(output["activeSchemeName"]), name != current.schemeName {
+                            return .unknown
+                        }
+                        selected = current.value
+                    }
                     selected.destination = destination
                     selected.pendingDestination = nil
                     try await restore(selected, in: workspace, run: run, until: deadline)
@@ -244,6 +263,9 @@ final class NativeWorkspaceSelections {
                     }
                     // A switch invalidates the previous pending observation.
                     let selected = try await selection(in: workspace, run: run)
+                    if let name = NativeWorkspaceSelection.string(output["schemeName"]), name != states[workspace]?.active?.schemeName {
+                        return .unknown
+                    }
                     guard selected.testPlan == plan, applied == nil || selected.scheme == applied?.scheme else { return .unknown }
                     return selected
                 }
@@ -273,7 +295,14 @@ final class NativeWorkspaceSelections {
     /// the active selection is only read. The user can inspect and repair a workspace
     /// with no default destination, but cannot start a build with a pending choice.
     func apply(_ requested: NativeWorkspaceSelection?, in workspace: String, run: Run, needsDestination: Bool = true) async throws {
-        guard let requested, requested.pendingDestination == nil else {
+        if let requested, requested.pendingDestination == nil {
+            if requested.isUnknown {
+                throw NativeToolExecutionError(message: "This session's scheme, run destination, and test plan could not "
+                    + "be read. Switch them with XcodeSwitchScheme, XcodeSwitchRunDestination, or XcodeSwitchTestPlan "
+                    + "before retrying.")
+            }
+            try await restore(requested, in: workspace, run: run, until: .now.advanced(by: destinationTimeout))
+        } else {
             // A later switch invalidates the pending observation. Never adopt another
             // session's choice just because the scheme names are the same.
             if let pending = requested?.pendingDestination, states[workspace]?.pendingDestination != pending {
@@ -283,17 +312,10 @@ final class NativeWorkspaceSelections {
             if let requested, resolved.scheme != requested.scheme || resolved.testPlan != requested.testPlan {
                 throw NativeToolExecutionError(message: "The scheme or test plan changed while Xcode was loading destinations. Switch the scheme or test plan again.")
             }
-            if needsDestination, resolved.pendingDestination != nil {
-                throw NativeToolExecutionError(message: "Xcode could not confirm this session's destination. Retry or choose one with XcodeSwitchRunDestination.")
-            }
-            return
         }
-        if requested.isUnknown {
-            throw NativeToolExecutionError(message: "This session's scheme, run destination, and test plan could not "
-                + "be read. Switch them with XcodeSwitchScheme, XcodeSwitchRunDestination, or XcodeSwitchTestPlan "
-                + "before retrying.")
+        if needsDestination, states[workspace]?.active?.awaitingDefault == true {
+            throw NativeToolExecutionError(message: "Xcode could not confirm this session's destination. Retry or choose one with XcodeSwitchRunDestination.")
         }
-        try await restore(requested, in: workspace, run: run, until: .now.advanced(by: destinationTimeout))
     }
 
     private func restore(_ requested: NativeWorkspaceSelection, in workspace: String, run: Run,
@@ -324,9 +346,7 @@ final class NativeWorkspaceSelections {
                 let previous = current
                 var failure: NativeToolExecutionError?
                 if destination && previous.destinationsEmpty && !previous.context.hasNoBuildables {
-                    guard try await waitForDestinations(previous, in: workspace, run: run, until: deadline, needsDefault: false) else {
-                        throw NativeToolExecutionError(message: "Xcode did not finish loading run destinations. Retry or choose a destination with XcodeSwitchRunDestination.")
-                    }
+                    try await waitForDestinations(previous, in: workspace, run: run, until: deadline, needsDefault: false)
                 } else {
                     states[workspace]?.pendingDestination = nil
                     do {

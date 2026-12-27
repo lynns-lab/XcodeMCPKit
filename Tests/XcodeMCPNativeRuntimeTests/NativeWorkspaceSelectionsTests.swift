@@ -23,7 +23,7 @@ struct NativeWorkspaceSelectionsTests {
         var context = NativeWorkspaceSelections.Context()
 
         func makeSelections(destinationTimeout: Duration = .seconds(10)) -> NativeWorkspaceSelections {
-            NativeWorkspaceSelections(destinationTimeout: destinationTimeout) { _ in self.context }
+            NativeWorkspaceSelections(destinationTimeout: destinationTimeout) { _, _ in self.context }
         }
 
         var run: NativeWorkspaceSelections.Run {
@@ -341,7 +341,45 @@ struct NativeWorkspaceSelectionsTests {
         }
         workspace.context.hasNoBuildables = true
         #expect(try await selections.prepare(for: "XcodeRead", requested: session, in: "w1", run: list))
-        #expect(selections.cachedSelection(in: "w1") == NativeWorkspaceSelection(scheme: "App", testPlan: "Unit"))
+        let empty = try #require(selections.cachedSelection(in: "w1"))
+        #expect(empty == NativeWorkspaceSelection(scheme: "App", testPlan: "Unit"))
+        workspace.context.hasNoBuildables = false
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "BuildProject", requested: empty, in: "w1", run: list)
+        }
+    }
+
+    @Test(arguments: ["XcodeSwitchRunDestination", "XcodeSwitchTestPlan"])
+    func aRecoverySwitchDoesNotAdoptAnUnrelatedScheme(_ action: String) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let reports = try await selections.prepare(for: action, requested: .unknown, in: "w1", run: workspace.run)
+        workspace.scheme = "Tool"
+        let result: [String: JSONValue] = action == "XcodeSwitchTestPlan"
+            ? ["schemeName": .string("App"), "activeTestPlanName": .string("Unit")]
+            : ["activeSchemeName": .string("App"), "activeDestinationDisplayTitle": .string("My Mac (Mac Catalyst)")]
+        let selection = await selections.finish(action, changesWorkspace: true, output: result,
+            reportsSelection: reports, in: "w1", run: workspace.run)
+        #expect(selection == .unknown)
+        #expect(workspace.destination == "My Mac")
+    }
+
+    @Test func aSchemeCanLoseItsBuildTargetsWhileWaitingForADefault() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections(destinationTimeout: .milliseconds(200))
+        var reads = 0
+        let session = try await selections.selection(in: "w1") { tool, arguments in
+            if tool == "XcodeListRunDestinations" {
+                reads += 1
+                if reads == 2 {
+                    workspace.scheme = "Tool"
+                    workspace.context.hasNoBuildables = true
+                }
+                return ["totalDestinations": .number(.int(1))]
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(session == NativeWorkspaceSelection(scheme: "Tool", testPlan: "Unit"))
     }
 
     @Test func aSchemeReplacedDuringDiscoveryDoesNotBecomeTheSessionsChoice() async throws {
