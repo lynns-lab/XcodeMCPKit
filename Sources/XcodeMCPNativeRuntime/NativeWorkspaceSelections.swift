@@ -151,16 +151,22 @@ final class NativeWorkspaceSelections {
 
     private func waitForDestinations(_ current: ActiveSelection, in workspace: String, run: Run,
                                      until deadline: ContinuousClock.Instant, needsDefault: Bool) async throws {
+        var nextList = ContinuousClock.now
+        var interval = Duration.milliseconds(25)
         while ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(25))
             // Do not reparse project configurations on each poll. The caller
             // synchronizes them before confirming any choice.
             let observed = try await context(workspace, .observeDestinations)
             if !observed.hasSameDestinations(as: current.context) { return }
-            if !observed.nativeDestinationsEmpty {
+            // Each full list action writes a temporary file. Check the native
+            // objects promptly but back off when only the list might change.
+            if !observed.nativeDestinationsEmpty, ContinuousClock.now >= nextList {
                 let list = try await run("XcodeListRunDestinations", ["workspaceIdentifier": .string(workspace)])
                 if list["totalDestinations"] != .number(.int(0)),
                    !needsDefault || Self.activeDestination(in: list) != nil { return }
+                interval = min(interval * 2, .seconds(1))
+                nextList = ContinuousClock.now.advanced(by: interval)
             }
         }
     }
@@ -236,6 +242,10 @@ final class NativeWorkspaceSelections {
         // An action that changes the workspace can change the selection even when it fails.
         if tool == "XcodeCloseWorkspace" { states[workspace] = nil }
         else if changesWorkspace || Self.switchTools.contains(tool) { states[workspace]?.active = nil }
+        else if let before, let output, !Self.matchesSelection(before, listedBy: tool, output: output) {
+            // A list can disprove the cached choice even if the native objects survived.
+            states[workspace]?.active = nil
+        }
         if tool == "XcodeListRunDestinations", let applied, applied.pendingDestination != nil,
            let output, output["totalDestinations"] != .number(.int(0)),
            let destination = NativeWorkspaceSelection.string(output["activeDestinationDisplayTitle"]) {
@@ -257,10 +267,15 @@ final class NativeWorkspaceSelections {
             // A session whose switch cannot be confirmed must switch again, so that it neither
             // restores what it had before nor runs with another session's selection.
             do {
+                let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
+                if tool != "XcodeSwitchScheme", let before, before.value.scheme != before.schemeName {
+                    // A short name alone cannot prove which container received the action.
+                    let current = try await currentSelection(in: workspace, run: run, until: deadline)
+                    guard current.value.scheme == before.value.scheme else { return .unknown }
+                }
                 if tool == "XcodeSwitchRunDestination",
                    let destination = NativeWorkspaceSelection.string(output["activeDestinationDisplayTitle"]) {
                     // The explicit choice needs the list, not Xcode's default.
-                    let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
                     var selected: NativeWorkspaceSelection
                     if let applied {
                         selected = applied
@@ -392,6 +407,21 @@ final class NativeWorkspaceSelections {
             // A switch that failed partway leaves the selection unknown.
             states[workspace]?.active = nil
             throw error
+        }
+    }
+
+    private static func matchesSelection(_ selection: ActiveSelection, listedBy tool: String, output: [String: JSONValue]) -> Bool {
+        switch tool {
+        case "XcodeListRunDestinations":
+            return NativeWorkspaceSelection.string(output["activeSchemeName"]) == selection.schemeName
+                && activeDestination(in: output) == selection.value.destination
+        case "XcodeListSchemes":
+            return activeEntry(in: output, list: "schemes", identifier: "disambiguatedName", active: "activeSchemeName") == selection.value.scheme
+        case "XcodeListTestPlans":
+            return NativeWorkspaceSelection.string(output["schemeName"]) == selection.schemeName
+                && activeEntry(in: output, list: "testPlans", identifier: "path", active: "activeTestPlanName") == selection.value.testPlan
+        default:
+            return true
         }
     }
 

@@ -398,18 +398,44 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.destination == "My Mac")
     }
 
-    @Test(arguments: ["XcodeSwitchRunDestination", "XcodeSwitchTestPlan"])
-    func aSwitchExecutedOnAnotherSchemeIsNotReplayed(_ action: String) async throws {
+    @Test(arguments: ["XcodeSwitchRunDestination", "XcodeSwitchTestPlan"], [false, true])
+    func aSwitchExecutedOnAnotherSchemeIsNotReplayed(_ action: String, sameName: Bool) async throws {
         let workspace = Workspace()
+        if sameName {
+            workspace.schemes = ["App": ["iOS", "Mac"]]
+            workspace.scheme = "App (iOS)"
+        }
         let selections = workspace.makeSelections()
         let reports = try await selections.prepare(for: action, requested: nil, in: "w1", run: workspace.run)
+        let reported = sameName ? "App" : "Tool"
+        if sameName { workspace.scheme = "App (Mac)" }
         let result: [String: JSONValue] = action == "XcodeSwitchTestPlan"
-            ? ["schemeName": .string("Tool"), "activeTestPlanName": .string("Integration")]
-            : ["activeSchemeName": .string("Tool"), "activeDestinationDisplayTitle": .string("My Mac (Mac Catalyst)")]
+            ? ["schemeName": .string(reported), "activeTestPlanName": .string("Integration")]
+            : ["activeSchemeName": .string(reported), "activeDestinationDisplayTitle": .string("My Mac (Mac Catalyst)")]
         let selected = await selections.finish(action, changesWorkspace: true, output: result,
             reportsSelection: reports, in: "w1", run: workspace.run)
         #expect(selected == .unknown)
         #expect(!workspace.calls.contains(action))
+        #expect(!workspace.calls.contains("XcodeSwitchScheme"))
+    }
+
+    @Test func aListCanRevokeEligibilityWithoutReplacingTheNativeObject() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let previous = try await selections.selection(in: "w1", run: workspace.run)
+        let output: [String: JSONValue] = [
+            "activeSchemeName": .string("App"), "activeDestinationDisplayTitle": .string("My Mac"),
+            "totalDestinations": .number(.int(1)),
+            "destinations": .array([.object(["displayTitle": .string("My Mac"), "isActive": .bool(true), "isEligible": .bool(false)])]),
+        ]
+        let requested = await selections.finish("XcodeListRunDestinations", changesWorkspace: false,
+            output: output, reportsSelection: true, in: "w1", run: workspace.run)
+        #expect(requested == previous)
+        workspace.destination = "Any iOS Simulator Device"
+        workspace.unavailableDestination = "My Mac"
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "BuildProject", requested: requested, in: "w1", run: workspace.run)
+        }
     }
 
     @Test func aSchemeCanLoseItsBuildTargetsWhileWaitingForADefault() async throws {
