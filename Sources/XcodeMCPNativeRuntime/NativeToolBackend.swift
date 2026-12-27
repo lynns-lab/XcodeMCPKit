@@ -71,7 +71,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
     private let workspaces: NativeWorkspaceRegistry
     private let crashTools: NativeCrashTools
     private let previewTool: NativePreviewTool
-    private let selections = NativeWorkspaceSelections()
+    private let selections: NativeWorkspaceSelections
     /// The headless workspace of each running request, by its artifacts directory.
     private var requestWorkspaces: [URL: (identifier: String, reportsSelection: Bool, finished: Bool)] = [:]
     private var actions: [String: NativeActionClass] = unsafe [:]
@@ -87,8 +87,9 @@ package final class NativeXcodeBackend: NativeToolBackend {
         selection = try await NativeToolSelection(installation: installation)
         scope = try await NativeWorkspaceScope(installation: installation)
         workspaces = try await NativeWorkspaceRegistry(installation: installation)
+        selections = NativeWorkspaceSelections(context: workspaces.selectionContext)
         crashTools = NativeCrashTools(installation: installation)
-        previewTool = NativePreviewTool(installation: installation)
+        previewTool = NativePreviewTool(installation: installation, projectInputs: workspaces.projectInputs)
         try testableStateNoticeGuard.checkFailure()
     }
 

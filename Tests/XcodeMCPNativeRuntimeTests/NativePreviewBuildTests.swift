@@ -143,23 +143,34 @@ struct NativePreviewBuildTests {
             ? LegacyPreviewBuildProjectContainer(dataFiles: files) : PreviewBuildProjectContainer(dataFiles: files)
         let workspace = PreviewBuildWorkspace(url: root.appendingPathComponent("Fixture.xcworkspace"), containers: [container])
 
+        try await inputs.prepareSelection(in: workspace)
+        #expect(container.synchronizationCount == 0)
         try await inputs.synchronizeProjectContainers(in: workspace)
         #expect(container.synchronizationCount == 1)
         try Data("edited view".utf8).write(to: source)
+        try await inputs.prepareSelection(in: workspace)
         try await inputs.synchronizeProjectContainers(in: workspace)
         #expect(container.synchronizationCount == 1)
 
-        try Data("edited project".utf8).write(to: projectFile)
-        try await inputs.synchronizeProjectContainers(in: workspace)
-        #expect(container.synchronizationCount == 2)
+        // Two saves can change destination eligibility within the same second.
+        for (offset, text) in ["enabled", "disabled"].enumerated() {
+            try Data(text.utf8).write(to: projectFile, options: .atomic)
+            let date = Date(timeIntervalSinceReferenceDate: Double(offset) / 2)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: projectFile.path)
+            try await inputs.prepareSelection(in: workspace)
+            #expect(container.synchronizationCount == offset + 2)
+        }
         try Data("alternate project".utf8).write(to: alternate)
+        try await inputs.prepareSelection(in: workspace)
+        #expect(container.synchronizationCount == 4)
+        #expect(workspace.cancellationRequests == 1)
         try await inputs.synchronizeProjectContainers(in: workspace)
-        #expect(container.synchronizationCount == 3)
+        #expect(container.synchronizationCount == 4)
 
         // A new workspace must refresh even when it opens the same files.
         let replacement = PreviewBuildWorkspace(url: workspace.representingFilePath.fileURL, containers: [container])
         try await inputs.synchronizeProjectContainers(in: replacement)
-        #expect(container.synchronizationCount == 4)
+        #expect(container.synchronizationCount == 5)
     }
 
     @Test func untrackableProjectSettingsContinueRefreshing() async throws {
@@ -172,9 +183,62 @@ struct NativePreviewBuildTests {
         let workspace = PreviewBuildWorkspace(url: root.appendingPathComponent("Fixture.xcworkspace"), containers: [container])
 
         try await inputs.synchronizeProjectContainers(in: workspace)
-        try await inputs.synchronizeProjectContainers(in: workspace)
-
+        try await inputs.prepareSelection(in: workspace)
+        #expect(container.synchronizationCount == 1)
+        try Data("changed".utf8).write(to: projectFile)
+        try await inputs.prepareSelection(in: workspace)
         #expect(container.synchronizationCount == 2)
+        try await inputs.synchronizeProjectContainers(in: workspace)
+        #expect(container.synchronizationCount == 3)
+    }
+
+    @Test func selectionRediscoversProjectInputsAndToleratesBrokenLinks() async throws {
+        let (inputs, root) = try projectInputs()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("project.pbxproj")
+        let link = root.appendingPathComponent("Options.xcconfig")
+        let settings = root.appendingPathComponent("Settings.xcconfig")
+        try Data("project".utf8).write(to: project)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: settings)
+        let container = PreviewBuildProjectContainer(dataFiles: [PreviewBuildFilePath(url: project), PreviewBuildFilePath(url: link)])
+        container.pbxProject.targets = nil
+        let workspace = PreviewBuildWorkspace(url: root.appendingPathComponent("Fixture.xcworkspace"), containers: [container])
+
+        try await inputs.prepareSelection(in: workspace)
+        try Data("enabled".utf8).write(to: settings)
+        try await inputs.prepareSelection(in: workspace)
+        #expect(container.synchronizationCount == 1)
+        try await inputs.prepareSelection(in: workspace)
+        #expect(container.synchronizationCount == 1)
+    }
+
+    @Test func selectionFollowsProjectsAddedToAnOpenWorkspace() async throws {
+        let (inputs, root) = try projectInputs()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let project = root.appendingPathComponent("project.pbxproj")
+        try Data("project".utf8).write(to: project)
+        let container = PreviewBuildProjectContainer(dataFiles: [PreviewBuildFilePath(url: project)])
+        let workspace = PreviewBuildWorkspace(url: root.appendingPathComponent("Fixture.xcworkspace"), containers: [])
+
+        try await inputs.prepareSelection(in: workspace)
+        workspace.referencedContainers = NSSet(object: container)
+        try await inputs.prepareSelection(in: workspace)
+        let attached = container.synchronizationCount
+        try Data("edited".utf8).write(to: project)
+        try await inputs.prepareSelection(in: workspace)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(3600)], ofItemAtPath: project.path)
+        try await inputs.prepareSelection(in: workspace)
+        try await inputs.prepareSelection(in: workspace)
+        #expect(container.synchronizationCount == attached + 2)
+        try await inputs.synchronizeProjectContainers(in: workspace)
+        #expect(container.synchronizationCount == attached + 3)
+
+        let populated = try await inputs.prepareSelection(in: workspace)
+        workspace.referencedContainers = NSSet()
+        let empty = try await inputs.prepareSelection(in: workspace)
+        #expect(populated !== empty)
+        let repeated = try await inputs.prepareSelection(in: workspace)
+        #expect(empty === repeated)
     }
 
     @Test func resolvesRunnableAndUsesNativeBuildableEquality() throws {
@@ -323,14 +387,18 @@ private final class PreviewBuildFilePath: NSObject {
 
 private final class PreviewBuildWorkspace: NSObject {
     @objc let representingFilePath: PreviewBuildFilePath
-    @objc let referencedContainers: NSSet
+    @objc var referencedContainers: NSSet
     @objc let executionEnvironment = PreviewBuildExecutionEnvironment()
+    private(set) var cancellationRequests = 0
     init(url: URL, containers: [PreviewBuildProjectContainer]) {
         representingFilePath = PreviewBuildFilePath(url: url)
         referencedContainers = NSSet(array: containers)
     }
     @objc(_cancelOngoingBuildWithCompletionBlockIfNeeded:)
-    func cancelOngoingBuild(_ completion: (@convention(block) () -> Void)?) -> Bool { false }
+    func cancelOngoingBuild(_ completion: (@convention(block) () -> Void)?) -> Bool {
+        cancellationRequests += 1
+        return false
+    }
 }
 
 private class PreviewBuildProjectContainer: NSObject {

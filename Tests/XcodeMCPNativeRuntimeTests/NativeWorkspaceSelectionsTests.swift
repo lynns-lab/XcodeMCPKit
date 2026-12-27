@@ -1,10 +1,11 @@
+import Foundation
 import Testing
 @testable import XcodeMCPNativeRuntime
 import XcodeMCPWire
 
 @MainActor
 struct NativeWorkspaceSelectionsTests {
-    /// A workspace whose selection changes only through the switch actions run against it.
+    /// A headless workspace with switch actions and a replaceable native selection.
     @MainActor
     private final class Workspace {
         var scheme: String? = "App"
@@ -18,6 +19,12 @@ struct NativeWorkspaceSelectionsTests {
         var unavailableDestination: String?
         var listsFail = false
         var calls: [String] = []
+
+        var context = NativeWorkspaceSelections.Context()
+
+        func makeSelections(destinationTimeout: Duration = .seconds(10)) -> NativeWorkspaceSelections {
+            NativeWorkspaceSelections(destinationTimeout: destinationTimeout) { _ in self.context }
+        }
 
         var run: NativeWorkspaceSelections.Run {
             { tool, arguments in try self.perform(tool, arguments) }
@@ -70,7 +77,7 @@ struct NativeWorkspaceSelectionsTests {
 
     @Test func aSessionsSelectionIsAppliedOnlyWhereItDiffersFromTheWorkspace() async throws {
         let workspace = Workspace()
-        let selections = NativeWorkspaceSelections()
+        let selections = workspace.makeSelections()
 
         try await selections.apply(nil, in: "w1", run: workspace.run)
         let first = NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit")
@@ -94,10 +101,84 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.calls.isEmpty)
     }
 
+    @Test(arguments: [true, false])
+    func aReloadCanClearDestinationsWhileSwitching(switchFails: Bool) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let session = NativeWorkspaceSelection(scheme: "App", destination: "My Mac (Mac Catalyst)", testPlan: "Unit")
+        var switching = true
+        var reloading = false
+        try await selections.apply(session, in: "w1") { tool, arguments in
+            if tool == "XcodeSwitchRunDestination", switching {
+                switching = false
+                reloading = true
+                if switchFails { throw NativeToolExecutionError(message: "No eligible destinations") }
+                return ["activeDestinationDisplayTitle": .string("My Mac (Mac Catalyst)")]
+            }
+            if tool == "XcodeListRunDestinations", reloading {
+                reloading = false
+                return ["totalDestinations": .number(.int(0)),
+                        "activeDestinationDisplayTitle": switchFails ? .null : .string("My Mac (Mac Catalyst)")]
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(workspace.destination == "My Mac (Mac Catalyst)")
+        #expect(selections.cachedSelection(in: "w1") == session)
+    }
+
+    @Test func aReplacedSchemeCanRestoreItsDefaultBeforeReadback() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let session = NativeWorkspaceSelection(scheme: "App", destination: "My Mac (Mac Catalyst)", testPlan: "Unit")
+        try await selections.apply(session, in: "w1") { tool, arguments in
+            if tool == "XcodeSwitchRunDestination", workspace.context.scheme == nil {
+                workspace.context.scheme = NSObject()
+                throw NativeToolExecutionError(message: "No eligible destinations")
+            }
+            return try await workspace.run(tool, arguments)
+        }
+        #expect(workspace.destination == "My Mac (Mac Catalyst)")
+        #expect(selections.cachedSelection(in: "w1") == session)
+    }
+
+    @Test(arguments: ["XcodeListTestPlans", "XcodeSwitchTestPlan"])
+    func aReloadDuringPlanSelectionRestoresTheDestinationBeforeBuilding(_ action: String) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let session = NativeWorkspaceSelection(scheme: "App", destination: "My Mac (Mac Catalyst)", testPlan: "Unit")
+        workspace.destination = "My Mac (Mac Catalyst)"
+        if action == "XcodeSwitchTestPlan" { workspace.testPlan = "Integration" }
+        _ = try await selections.prepare(for: "BuildProject", requested: session, in: "w1") { tool, arguments in
+            let output = try await workspace.run(tool, arguments)
+            if tool == action, workspace.context.destination == nil {
+                workspace.context.destination = NSObject()
+                workspace.destination = "Any iOS Simulator Device"
+            }
+            return output
+        }
+        #expect(workspace.destination == session.destination)
+        #expect(selections.cachedSelection(in: "w1") == session)
+    }
+
+    @Test func aDisappearingDestinationInvalidatesThePreviousSelection() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let session = try await selections.selection(in: "w1", run: workspace.run)
+        workspace.context.destination = NSObject()
+        workspace.destination = "Any iOS Simulator Device"
+        workspace.unavailableDestination = session.destination
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "XcodeListTargets", requested: session, in: "w1", run: workspace.run)
+        }
+        #expect(try await selections.prepare(for: "XcodeSwitchRunDestination", requested: session, in: "w1",
+                                             run: workspace.run) == false)
+        #expect(workspace.destination == "Any iOS Simulator Device")
+    }
+
     @Test func anOperationFailsWhenTheSessionsSelectionCannotBeRestored() async throws {
         let workspace = Workspace()
         workspace.unavailableDestination = "iPhone 17"
-        let selections = NativeWorkspaceSelections()
+        let selections = workspace.makeSelections()
         let requested = NativeWorkspaceSelection(scheme: "App", destination: "iPhone 17", testPlan: "Unit")
         await #expect(throws: NativeToolExecutionError.self) {
             _ = try await selections.prepare(for: "BuildProject", requested: requested, in: "w1", run: workspace.run)
@@ -109,9 +190,91 @@ struct NativeWorkspaceSelectionsTests {
                                              run: workspace.run) == false)
     }
 
+    @Test func projectReloadsCanChangeTheActivePlanWithoutReplacingTheScheme() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let session = try await selections.selection(in: "w1", run: workspace.run)
+        workspace.context.project = NSObject()
+        workspace.testPlan = "Integration"
+        try await selections.apply(session, in: "w1", run: workspace.run)
+        #expect(workspace.testPlan == session.testPlan)
+    }
+
+    @Test(arguments: [true, false])
+    func aSchemeSwitchWaitsForItsDefaultDestination(hasNoBuildables: Bool) async throws {
+        let workspace = Workspace()
+        workspace.context.hasNoBuildables = hasNoBuildables
+        let selections = workspace.makeSelections()
+        var remaining = 3
+        let applied = await selections.finish("XcodeSwitchScheme", changesWorkspace: true,
+            output: ["activeSchemeName": .string("App")], reportsSelection: true, in: "w1") { tool, arguments in
+                if tool == "XcodeListRunDestinations", remaining > 0 {
+                    remaining -= 1
+                    return ["totalDestinations": .number(.int(0))]
+                }
+                return try await workspace.run(tool, arguments)
+            }
+        #expect(applied?.scheme == "App")
+        #expect(applied?.destination == (hasNoBuildables ? nil : "My Mac"))
+        #expect(workspace.calls.filter { $0 == "XcodeListTestPlans" }.count == (hasNoBuildables ? 1 : 2))
+    }
+
+    @Test func anUnresolvedDestinationCanRecoverOnlyBeforeAnotherSwitch() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections(destinationTimeout: .zero)
+        let pending = await selections.finish("XcodeSwitchScheme", changesWorkspace: true,
+            output: ["activeSchemeName": .string("App")], reportsSelection: true, in: "w1") { tool, arguments in
+                if tool == "XcodeListRunDestinations" {
+                    return ["totalDestinations": .number(.int(0))]
+                }
+                return try await workspace.run(tool, arguments)
+            }
+        let recorded = try #require(NativeWorkspaceSelection(json: pending?.json))
+        workspace.context.destination = NSObject()
+        await #expect(throws: NativeToolExecutionError.self) {
+            try await selections.apply(recorded, in: "w1") { tool, arguments in
+                if tool == "XcodeListRunDestinations" {
+                    return ["totalDestinations": .number(.int(0)), "activeDestinationDisplayTitle": .string("My Mac")]
+                }
+                return try await workspace.run(tool, arguments)
+            }
+        }
+        selections.abandon("BuildProject", changesWorkspace: true, in: "w1")
+
+        // The broker keeps the session's original selection when reopening.
+        _ = try await selections.selection(in: "w1", run: workspace.run)
+        #expect(try await selections.prepare(for: "BuildProject", requested: recorded, in: "w1", run: workspace.run))
+        #expect(selections.cachedSelection(in: "w1")?.destination == "My Mac")
+
+        workspace.destination = "Any iOS Simulator Device"
+        _ = await selections.finish("XcodeSwitchRunDestination", changesWorkspace: true, output: [:],
+            reportsSelection: true, in: "w1", run: workspace.run)
+        await #expect(throws: NativeToolExecutionError.self) {
+            try await selections.apply(recorded, in: "w1", run: workspace.run)
+        }
+    }
+
+    @Test func aSuccessfulDestinationSwitchWaitsForTheReloadedList() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let expected = "My Mac (Mac Catalyst)"
+        var empty = true
+        let applied = await selections.finish("XcodeSwitchRunDestination", changesWorkspace: true,
+            output: ["activeDestinationDisplayTitle": .string(expected)], reportsSelection: true, in: "w1") { tool, arguments in
+                if tool == "XcodeListRunDestinations", empty {
+                    empty = false
+                    return ["totalDestinations": .number(.int(0))]
+                }
+                return try await workspace.run(tool, arguments)
+            }
+        #expect(applied?.destination == expected)
+        #expect(try await selections.prepare(for: "BuildProject", requested: applied, in: "w1", run: workspace.run))
+        #expect(workspace.destination == expected)
+    }
+
     @Test func aSwitchIsReadBackWhenItCompletesAndForgottenWhenItDoesNot() async throws {
         let workspace = Workspace()
-        let selections = NativeWorkspaceSelections()
+        let selections = workspace.makeSelections()
         _ = try await selections.selection(in: "w1", run: workspace.run)
 
         workspace.destination = "iPhone 17"
@@ -145,7 +308,7 @@ struct NativeWorkspaceSelectionsTests {
 
     @Test func anActionThatChangesTheWorkspaceReadsTheSelectionAgainBeforeTheNextOperation() async throws {
         let workspace = Workspace()
-        let selections = NativeWorkspaceSelections()
+        let selections = workspace.makeSelections()
         let session = NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit")
         #expect(try await selections.prepare(for: "XcodeNewTarget", requested: session, in: "w1", run: workspace.run))
         // The new target's scheme becomes active, as with automatically created schemes.
@@ -168,7 +331,7 @@ struct NativeWorkspaceSelectionsTests {
     @Test func aWorkspaceWithoutAnActiveSchemeCanBeUsed() async throws {
         let workspace = Workspace()
         workspace.scheme = nil
-        let selections = NativeWorkspaceSelections()
+        let selections = workspace.makeSelections()
         #expect(try await selections.prepare(for: "XcodeListSchemes", requested: nil, in: "w1", run: workspace.run))
         #expect(selections.cachedSelection(in: "w1") == NativeWorkspaceSelection(destination: "My Mac"))
     }
@@ -176,7 +339,7 @@ struct NativeWorkspaceSelectionsTests {
     @Test func aSessionWithoutASchemeDoesNotRunWithAnotherSessionsScheme() async throws {
         let workspace = Workspace()
         workspace.scheme = nil
-        let selections = NativeWorkspaceSelections()
+        let selections = workspace.makeSelections()
         let recorded = try await selections.selection(in: "w1", run: workspace.run)
         // Another session selects a scheme.
         try await selections.apply(NativeWorkspaceSelection(scheme: "Tool", destination: "My Mac", testPlan: "ToolTests"),
@@ -191,7 +354,7 @@ struct NativeWorkspaceSelectionsTests {
         workspace.schemes = ["App": ["Mac", "iOS"]]
         workspace.scheme = "App (iOS)"
         workspace.duplicatePlanPaths = ["/A/Unit.xctestplan", "/B/Unit.xctestplan"]
-        let selections = NativeWorkspaceSelections()
+        let selections = workspace.makeSelections()
         let selection = try await selections.selection(in: "w1", run: workspace.run)
         #expect(selection.scheme == "App (iOS)")
         #expect(selection.testPlan == "/A/Unit.xctestplan")
@@ -205,7 +368,7 @@ struct NativeWorkspaceSelectionsTests {
 
     @Test func aClosedWorkspaceIsReadAgainWhenReopened() async throws {
         let workspace = Workspace()
-        let selections = NativeWorkspaceSelections()
+        let selections = workspace.makeSelections()
         try await selections.apply(nil, in: "w1", run: workspace.run)
         selections.retain([])
         #expect(selections.cachedSelection(in: "w1") == nil)
