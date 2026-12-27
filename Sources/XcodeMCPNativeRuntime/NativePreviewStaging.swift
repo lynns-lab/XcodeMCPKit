@@ -1156,7 +1156,10 @@ enum NativePreviewStaging {
             for subpath in try FileManager.default.subpathsOfDirectory(atPath: directory.path) {
                 let item = directory.appendingPathComponent(subpath)
                 if item.pathExtension == "framework" {
-                    if let executable = Bundle(url: item)?.executableURL { libraries.append(executable) }
+                    // Static frameworks keep their resources here, but their code lives in a linked image.
+                    if let executable = Bundle(url: item)?.executableURL, try !NativePreviewBinary.isStaticLibrary(at: executable) {
+                        libraries.append(executable)
+                    }
                 } else if item.pathExtension == "dylib" {
                     libraries.append(item)
                 }
