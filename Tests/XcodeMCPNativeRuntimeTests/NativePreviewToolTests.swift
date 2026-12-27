@@ -337,6 +337,18 @@ struct NativePreviewToolTests {
                 "-vfsoverlay", overlay.path], workingDirectory: compilerDirectory),
             enableAddressSanitizer: !script, dependencies: dependencies)
         try await target.resolveLinkCommand(swiftOptions: { try SwiftLinkOptions.read(from: installation) }) { nil }
+        if script {
+            let invalid = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
+                codeSnippet: "import Foundation; import struct Foundation.Missing", purpose: "Locate an invalid import", timeout: nil)
+            let failure = await #expect(throws: NativeRuntimeError.self) {
+                try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+                    let process = NativePreviewProcess(installation: installation, artifacts: directory)
+                    _ = try await invalid.build(source: source, selection: .init(source: target, host: target),
+                        platform: .macOS, directory: directory, session: session, process: process)
+                }
+            }
+            #expect(String(describing: try #require(failure)).hasPrefix("codeSnippet:1:34: error:"))
+        }
         let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: "App.swift",
             codeSnippet: """
             #if os(macOS)
@@ -443,7 +455,7 @@ struct NativePreviewToolTests {
         _ = try await process.run(frontend, Array(compile.dropFirst()), directory: root)
         let bundle = clang + ["-bundle", "-Wl,-bundle_loader," + loaderPath.path, member.path,
                               "-L", root.path, "-lPlaygrounds", "-o", plugin.path]
-            + (explicitClient ? ["-Wl,-client_name," + client] : [])
+            + (explicitClient ? ["-Wl,-client_name," + client, "-Wl,-unexported_symbol,_*,-dead_strip"] : [])
         _ = try await process.xcrun(["--sdk", "macosx"] + bundle)
         let target = NativePreviewBuild.Target(moduleName: "Plugin", buildableName: "Plugin", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: bundle, linkerWorkingDirectory: root.path,

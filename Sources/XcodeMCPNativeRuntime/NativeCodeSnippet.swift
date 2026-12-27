@@ -125,7 +125,7 @@ struct NativeCodeSnippet: Decodable {
         let executable = try stageResources(source: target, hostOutput: hostOutput, platform: platform, directory: directory)
         let plugin = try stagePlugin(for: selection.host, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
-        try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
+        try driverSource(entry: entry, plugin: plugin != nil).write(to: driver, atomically: true, encoding: .utf8)
         let image = try await linkSnippet(selection: selection, hostInputs: inputs, loader: loader,
             platform: platform, simulatorSections: entitlements?.simulatorSections ?? [:], entry: entry, driver: driver,
             replacement: replacement, executable: executable, plugin: plugin, paths: paths, process: process)
@@ -260,9 +260,10 @@ struct NativeCodeSnippet: Decodable {
 
         // Keep the original diagnostic for the details file. A #sourceLocation
         // directive in the wrapper would change #filePath and import diagnostics.
-        func failure(_ diagnostic: String, primary: String, snippet: String, origin: ParsedSource?) -> NativeRuntimeError {
+        func failure(_ diagnostic: String, primary: String, snippet: String, origin: ParsedSource?,
+                     modifiers: [(offset: Int, prefix: String)]) -> NativeRuntimeError {
             guard let error = diagnostic.firstMatch(of: /(?:^|\n)([^\n]+):(\d+):(\d+): error: ([^\n]*)/),
-                  let line = Int(error.2) else { return .invocation(diagnostic) }
+                  let line = Int(error.2), var column = Int(error.3) else { return .invocation(diagnostic) }
             func names(_ path: String) -> Bool { error.1 == path || error.1.hasSuffix(": " + path) }
             let first: Int
             if let origin, names(origin.file) {
@@ -275,7 +276,21 @@ struct NativeCodeSnippet: Decodable {
             let relative = line - first
             let offset = relative >= bodyOffset ? bodyOffset : importsOffset
             guard relative >= offset, relative - offset <= snippet.count(where: \.isNewline) else { return .invocation(diagnostic) }
-            return .invocation("codeSnippet:\(relative - offset + 1):\(error.3): error: \(error.4)\n\n\(diagnostic)")
+            if relative < bodyOffset, !modifiers.isEmpty {
+                // Swift's columns and SwiftSyntax's offsets count UTF-8 bytes. Only
+                // the import copy has added prefixes, even for a mixed statement line.
+                let lines = importSource.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+                if lines.indices.contains(relative) {
+                    let row = lines[relative]
+                    let start = prefixLength + importSource.utf8.distance(from: importSource.startIndex, to: row.startIndex)
+                    let range = start..<(start + row.utf8.count)
+                    for modifier in modifiers where range.contains(modifier.offset) {
+                        let position = modifier.offset - start + 1
+                        if column > position { column = max(position, column - modifier.prefix.utf8.count) }
+                    }
+                }
+            }
+            return .invocation("codeSnippet:\(relative - offset + 1):\(column): error: \(error.4)\n\n\(diagnostic)")
         }
     }
 
@@ -329,17 +344,31 @@ struct NativeCodeSnippet: Decodable {
 
     // Compile the launcher in its own module so the selected file can declare names
     // like Task, Swift or Darwin. Both sides of the async call use the same Swift ABI.
-    private func driverSource(entry: String) -> String {
+    private func driverSource(entry: String, plugin: Bool) -> String {
+        // A bundle may hide every symbol from dlsym. A registered class lets the
+        // launcher call the driver without changing the bundle's export policy.
+        let entryPoint = plugin ? """
+        import Foundation
+
+        \(Self.concurrencyAvailability)
+        @objc(\(entry)) final class SnippetDriver: NSObject {
+            @objc static func startSnippet() { run() }
+        }
+        """ : """
+        \(Self.concurrencyAvailability)
+        @c(\(entry)) public func startSnippet() { run() }
         """
+        return """
         import CoreFoundation
         import Darwin
+
+        \(entryPoint)
 
         \(Self.concurrencyAvailability)
         @_silgen_name("\(entry)_body") @MainActor func snippet() async throws
 
         \(Self.concurrencyAvailability)
-        @c(\(entry))
-        public func run() {
+        private func run() {
             Task { @MainActor in
                 do { try await snippet() }
                 catch {
@@ -589,13 +618,15 @@ struct NativeCodeSnippet: Decodable {
         var scriptInput: URL?
         var roots = [[String: String]]()
         while true {
+            let modifiers = generated.imports.compactMap { item -> (offset: Int, prefix: String)? in
+                guard let module = item.module, let access = explicitImports[module],
+                      let keyword = item.keyword, (item.start..<item.end).contains(keyword) else { return nil }
+                return (keyword, access + " ")
+            }
             if scriptInput == nil {
                 var text = generated.text
-                for item in generated.imports.reversed() {
-                    if let module = item.module, let access = explicitImports[module],
-                       let keyword = item.keyword, (item.start..<item.end).contains(keyword) {
-                        text.insert(contentsOf: (access + " ").utf8, at: keyword)
-                    }
+                for modifier in modifiers.reversed() {
+                    text.insert(contentsOf: modifier.prefix.utf8, at: modifier.offset)
                 }
                 try text.write(to: replacement)
                 roots = [["type": "file", "name": primaryPath, "external-contents": replacement.path]]
@@ -634,7 +665,7 @@ struct NativeCodeSnippet: Decodable {
                             directory: directory, process: process, offset: generated.prefixLength)
                     }
                     try Task.checkCancellation()
-                    throw generated.failure(diagnostic, primary: primaryPath, snippet: codeSnippet, origin: origin)
+                    throw generated.failure(diagnostic, primary: primaryPath, snippet: codeSnippet, origin: origin, modifiers: modifiers)
                 }
                 scriptInput = copy
                 roots.removeAll { $0["name"] == main }
@@ -785,27 +816,34 @@ struct NativeCodeSnippet: Decodable {
     private func buildPluginLauncher(entry: String, plugin: URL, executable: URL, directory: URL,
                                      target: String, sdk: String, sdkRoot: String, linkerArguments: [String],
                                      process: NativePreviewProcess) async throws {
-        let launcher = directory.appendingPathComponent("Launcher.c")
+        let launcher = directory.appendingPathComponent("Launcher.m")
         // Treat the path as bytes, including quotes and backslashes in product names.
         let bytes = plugin.path.utf8.map { String(Int8(bitPattern: $0)) }.joined(separator: ",")
         try """
         #include <dlfcn.h>
+        #include <objc/runtime.h>
         #include <stdio.h>
+        @protocol SnippetDriver
+        + (void)startSnippet;
+        @end
         int main(void) {
             static const char path[] = { \(bytes), 0 };
-            void *image = dlopen(path, RTLD_NOW);
-            void (*run)(void) = image ? dlsym(image, "\(entry)") : NULL;
-            if (!run) {
+            if (!dlopen(path, RTLD_NOW)) {
                 const char *error = dlerror();
                 if (error) fputs(error, stderr);
                 return 1;
             }
-            run();
+            Class<SnippetDriver> driver = objc_lookUpClass("\(entry)");
+            if (!driver) {
+                fputs("The bundle did not register its snippet driver.", stderr);
+                return 1;
+            }
+            [driver startSnippet];
             return 0;
         }
         """.write(to: launcher, atomically: true, encoding: .utf8)
         _ = try await process.xcrun(["--sdk", sdk, "clang", "-target", target, "-isysroot", sdkRoot,
-                                     launcher.path, "-o", executable.path] + linkerArguments.flatMap { ["-Xlinker", $0] })
+                                     launcher.path, "-lobjc", "-o", executable.path] + linkerArguments.flatMap { ["-Xlinker", $0] })
     }
 
     // A relocatable link resolves symbols and can incorporate force-loaded
@@ -1578,19 +1616,19 @@ struct NativeCodeSnippet: Decodable {
         // original output name, which can differ from the temporary executable.
         if let finalOutput { arguments += ["-final_output", finalOutput] }
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
-        if let plugin {
-            try await buildPluginLauncher(entry: entry, plugin: plugin, executable: executable,
-                directory: directory, target: compiler[index + 1], sdk: platform.sdk, sdkRoot: paths.physical(compiler[sdk + 1]),
-                linkerArguments: sectionArguments, process: process)
-            arguments += ["-bundle", "-u", "_" + entry]
-            if arguments.contains("-no_exported_symbols") || arguments.contains("-exported_symbol")
-                || arguments.contains("-exported_symbols_list") {
-                arguments.removeAll { $0 == "-no_exported_symbols" }
-                arguments += ["-exported_symbol", "_" + entry]
-            }
+        if plugin != nil {
+            arguments.append("-bundle")
         } else {
             arguments += ["-e", "_" + entry]
         }
+        // The launcher and the Swift driver have separate outputs. Both must
+        // finish before the bundle can be staged and signed.
+        async let launcher: Void = { @MainActor [sectionArguments] in
+            guard let plugin else { return }
+            try await buildPluginLauncher(entry: entry, plugin: plugin, executable: executable,
+                directory: directory, target: compiler[index + 1], sdk: platform.sdk, sdkRoot: paths.physical(compiler[sdk + 1]),
+                linkerArguments: sectionArguments, process: process)
+        }()
         arguments.append("-headerpad_max_install_names")
         // Keep the launcher's object after the Swift driver exits. Clang's
         // printed job supplies the SDK, target and runtime libraries for ld.
@@ -1657,6 +1695,7 @@ struct NativeCodeSnippet: Decodable {
                 let plan = directory.appendingPathComponent("Driver.log")
                 _ = try await process.run("/usr/bin/xcrun", command, environment: ["LIBRARY_PATH": ""],
                     directory: directory, errorLog: plan)
+                try await launcher
                 let output = try String(contentsOf: plan, encoding: .utf8)
                 plannedLink = output.split(whereSeparator: \.isNewline).lazy
                     .map { NativePreviewBuildInputs.splitArguments(String($0), shellQuoted: false) }
