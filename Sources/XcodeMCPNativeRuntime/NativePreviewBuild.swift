@@ -795,12 +795,15 @@ final class NativePreviewBuild {
                     if option == "-Xpreprocessor" ? preprocessor.keep(operand) : frontend.keep(operand) {
                         result += [.init(option, compiler), .init(operand, compiler)]
                     }
-                } else if argument.hasPrefix("-u"), argument != "-u",
+                } else if argument.hasPrefix("-u"),
                           !["-undef", "-undefined", "-unexported_symbols_list", "-umbrella"].contains(argument),
                           !argument.hasPrefix("-unwindlib=") {
-                    // Clang splits a joined undefined symbol before invoking
-                    // ld. Options forwarded directly to ld keep their spelling.
-                    result += [.init("-u", linker), .init(String(argument.dropFirst(2)), linker)]
+                    guard let symbol = argument == "-u" ? arguments.next() : String(argument.dropFirst(2)) else {
+                        throw NativeRuntimeError.unsupportedContract("Missing argument for -u in \(buildableName).")
+                    }
+                    // Clang moves both spellings before the forwarded linker inputs.
+                    let driver: LinkDestination = forwarded ? .clang : .driver
+                    result += [.init("-u", driver), .init(symbol, driver)]
                 } else if Self.clangCompilerOptions.contains(argument) || Self.driverOptions.contains(argument) {
                     guard let operand = arguments.next() else {
                         throw NativeRuntimeError.unsupportedContract("Missing argument for \(argument) in \(buildableName).")
@@ -865,49 +868,59 @@ final class NativePreviewBuild {
                     "-rdynamic", "-headerpad_max_install_names"].contains(argument)
         }
 
-        // Keep the driver command intact for replay. When we construct a link
-        // directly, Darwin Clang sends -force_load and -L before -Xarch inputs.
-        // Explicit -Xlinker operands stay in the ordinary input sequence.
+        // These Darwin driver options reach ld before positional inputs.
+        // The same spelling inside -Wl or -Xlinker stays at the input site.
+        private static let earlyLinkOptions: Set<String> = [
+            "-u", "-force_load", "-undefined", "-ObjC", "-ObjC++", "-all_load", "-dead_strip", "-dead_strip_dylibs",
+            "-flat_namespace", "-force_flat_namespace", "-twolevel_namespace", "-headerpad_max_install_names",
+            "-rdynamic", "-init", "-sectalign", "-client_name", "-exported_symbols_list", "-unexported_symbols_list",
+            "-sectcreate", "-allowable_client", "-umbrella", "-sub_umbrella", "-sub_library", "-weak_reference_mismatches",
+            "-read_only_relocs", "-multiply_defined", "-dylinker_install_name", "-seg_addr_table", "-dylib_file",
+            "-sectorder", "-segprot", "-segaddr", "-why_load", "-twolevel_namespace_hints", "-no_dead_strip_inits_and_terms",
+            "-s", "-t", "-w", "-X", "-bundle_loader", "-bundle", "-bind_at_load", "-private_bundle", "-prebind",
+        ]
+
         static func linkerOrder(_ command: [LinkArgument], swift: Bool) -> [Int] {
             guard let driver = command.first, !linkTools.contains(URL(filePath: driver.value).lastPathComponent) else { return Array(command.indices) }
-            var forced: [Int] = []
-            var paths: [Int] = []
-            var frameworks: [Int] = []
-            var remaining: [Int] = []
-            var operands: [LinkDestination: String] = [:]
+            enum Group { case early, paths, inputs, frameworks, omitted }
+            var groups: [Group: [Int]] = [:]
+            var operands: [LinkDestination: (Group, Int)] = [:]
             for index in command.indices.dropFirst() {
                 let argument = command[index]
+                let group: Group
+                let count: Int
                 switch argument.destination {
                 case .compiler, .clangCompiler: continue
-                case .linker, .clangLinker, .architectureLinker: remaining.append(index)
+                case .linker, .clangLinker, .architectureLinker:
+                    group = .inputs
+                    count = 0
                 case .driver, .clang:
-                    if let option = operands.removeValue(forKey: argument.destination) {
-                        if option == "-force_load" { forced.append(index) }
-                        else if option == "-L" { paths.append(index) }
-                        else if option == "-F" { frameworks.append(index) }
+                    if let (owner, remaining) = operands.removeValue(forKey: argument.destination) {
+                        group = owner
+                        count = remaining - 1
                     } else if driverOptions.contains(argument.value) || argument.value == "-o" {
-                        // These values are consumed by the driver before ld
-                        // binds a scoped option to its first positional input.
-                        operands[argument.destination] = argument.value
-                    } else if argument.value == "-force_load" {
-                        forced.append(index)
-                        operands[argument.destination] = argument.value
+                        group = .omitted
+                        count = 1
+                    } else if earlyLinkOptions.contains(argument.value) {
+                        group = .early
+                        count = fileOptions.contains(argument.value) ? 1 : nonInputOperandCount(for: argument.value)
                     } else if argument.value.hasPrefix("-L") {
-                        paths.append(index)
-                        if argument.value == "-L" { operands[argument.destination] = argument.value }
+                        group = .paths
+                        count = argument.value == "-L" ? 1 : 0
                     } else if argument.value.hasPrefix("-F") {
-                        // Darwin Clang emits its framework paths after the
-                        // inputs and search paths forwarded directly to ld.
-                        frameworks.append(index)
-                        if argument.linkerValue(swift: swift) == "-F" {
-                            operands[argument.destination] = "-F"
-                        }
+                        // Darwin Clang puts driver framework paths after the
+                        // framework inputs forwarded directly to ld.
+                        group = .frameworks
+                        count = argument.linkerValue(swift: swift) == "-F" ? 1 : 0
                     } else {
-                        remaining.append(index)
+                        group = .inputs
+                        count = 0
                     }
                 }
+                if count > 0 { operands[argument.destination] = (group, count) }
+                if group != .omitted { groups[group, default: []].append(index) }
             }
-            return [command.startIndex] + forced + paths + remaining + frameworks
+            return [command.startIndex] + [Group.early, .paths, .inputs, .frameworks].flatMap { groups[$0] ?? [] }
         }
 
         var compilerSearchPaths: [(argument: String, url: URL)] {

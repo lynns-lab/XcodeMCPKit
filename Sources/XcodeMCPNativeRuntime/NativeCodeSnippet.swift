@@ -251,6 +251,7 @@ struct NativeCodeSnippet: Decodable {
         let text: Data
         let prefixLength: Int
         let parsed: ParsedSource?
+        let importSource: String
         let imports: [SourceItem]
         let importsOffset: Int
         let bodyOffset: Int
@@ -324,7 +325,8 @@ struct NativeCodeSnippet: Decodable {
         let start = prelude.count(where: \.isNewline)
         let bodyOffset = start + declaration.count(where: \.isNewline)
         return SourceText(text: Data((prefix + declaration + body + "\n}\n").utf8), prefixLength: prefix.utf8.count,
-            parsed: parsed, imports: implicitImports, importsOffset: imports.isEmpty ? bodyOffset : start, bodyOffset: bodyOffset)
+            parsed: parsed, importSource: imports, imports: implicitImports,
+            importsOffset: imports.isEmpty ? bodyOffset : start, bodyOffset: bodyOffset)
     }
 
     // Compile the launcher in its own module so the selected file can declare names
@@ -377,11 +379,13 @@ struct NativeCodeSnippet: Decodable {
     private struct Replacement {
         let object: URL
         let originals: Set<URL>
+        let autolinks: URL?
         var files: [URL: URL]
         var archives: [URL: Archive] = [:]
         var partialTraces: [URL: String] = [:]
 
-        init(object: URL, originals: Set<URL>) {
+        init(object: URL, originals: Set<URL>, autolinks: URL?) {
+            self.autolinks = autolinks
             self.object = object
             self.originals = originals
             files = Dictionary(uniqueKeysWithValues: originals.map { ($0, object) })
@@ -442,6 +446,50 @@ struct NativeCodeSnippet: Decodable {
         }
     }
 
+    // Relaxing the target's exclusions in the original files can pull in
+    // unrelated archives under -all_load. Compile just the snippet imports
+    // so Swift emits link directives only for active conditional branches.
+    @MainActor
+    private func importAutolinks(_ generated: SourceText, command: [String], primary: Int, output: Int,
+                                 sources: Set<URL>, paths: CompilerPaths, directory: URL, workingDirectory: URL?,
+                                 process: NativePreviewProcess) async throws -> URL? {
+        guard let parsed = generated.parsed, !generated.importSource.isEmpty else { return nil }
+        let modules = Set(parsed.items.filter { $0.start >= generated.prefixLength }.compactMap(\.module))
+        var exclusions = IndexSet()
+        for index in command.indices {
+            switch command[index] {
+            case "-disable-autolink-frameworks", "-disable-all-autolinking": exclusions.insert(index)
+            case "-disable-autolink-framework" where command.indices.contains(index + 1) && modules.contains(command[index + 1]):
+                exclusions.insert(integersIn: index..<(index + 2))
+            default: continue
+            }
+        }
+        guard !exclusions.isEmpty else { return nil }
+        let file = directory.appendingPathComponent("Imports.swift")
+        let object = directory.appendingPathComponent("Imports.o")
+        try generated.importSource.write(to: file, atomically: true, encoding: .utf8)
+        var invocation = command
+        invocation[primary + 1] = file.path
+        invocation[output + 1] = object.path
+        for range in exclusions.rangeView.reversed() { invocation.removeSubrange(range) }
+        if let list = invocation.firstIndex(of: "-filelist"), invocation.indices.contains(list + 1) {
+            invocation.removeSubrange(list...list + 1)
+        } else {
+            let files = Set(sources.map { $0.resolvingSymlinksInPath() })
+            invocation.removeAll { argument in
+                argument.hasSuffix(".swift") && files.contains(URL(filePath: paths.physical(argument), relativeTo: workingDirectory)
+                    .resolvingSymlinksInPath())
+            }
+        }
+        if !invocation.contains("-parse-as-library") { invocation.append("-parse-as-library") }
+        // The real compilation has already checked these declarations. The
+        // imports alone lack their uses and can trigger UnusedImportAccess.
+        invocation.append("-suppress-warnings")
+        try await process.runCompiler(invocation, responseFile: directory.appendingPathComponent("Imports.rsp"),
+            directory: workingDirectory)
+        return object
+    }
+
     @MainActor
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
                          swiftFiles: Set<URL>, rebuild: Bool,
@@ -465,9 +513,8 @@ struct NativeCodeSnippet: Decodable {
             } else if option == "-output-filelist" {
                 // The single output is replaced below. Never write into Xcode's file list.
                 command[index] = "-o"
-            } else if ["-disable-implicit-swift-modules", "-disable-all-autolinking", "-disable-autolink-frameworks"].contains(option) {
-                // New imports are absent from both Xcode's explicit module
-                // graph and its list of libraries for the original link.
+            } else if option == "-disable-implicit-swift-modules" {
+                // A snippet can import modules outside the original build graph.
                 command.remove(at: index)
             } else if command[index] == "-Xcc", command.indices.contains(index + 1),
                       ["-fno-implicit-modules", "-fno-implicit-module-maps"].contains(command[index + 1]) {
@@ -486,10 +533,6 @@ struct NativeCodeSnippet: Decodable {
         let replacement = directory.appendingPathComponent("Snippet.swift")
         let mapping = directory.appendingPathComponent("Snippet.json")
         let primaryPath = command[primary + 1]
-        // Override only the selected source. Xcode's overlays may also map the SDK
-        // and other inputs, even when the command has just one overlay.
-        // The import and script retries match source diagnostics as plain text.
-        command += ["-vfsoverlay", mapping.path, "-no-color-diagnostics"]
         // Script globals use a different access convention when compiled as a library.
         // Every Swift caller must see it, including indirect callers in other source files.
         let library = command.contains("-parse-as-library")
@@ -511,6 +554,14 @@ struct NativeCodeSnippet: Decodable {
         let original = try String(contentsOf: source, encoding: .utf8)
         let generated = try await sourceText(original: original, fileName: URL(filePath: primaryPath).lastPathComponent,
             entry: entry, compiler: command, directory: directory, process: process)
+        let start = Date()
+        var moduleInputs = try session.prepareSnippetModules()
+        command += NativePreviewStaging.swiftModuleCaches(in: session.snippetModulesDirectory)
+        let importCommand = command
+        // Override only the selected source. Xcode's overlays may also map the SDK
+        // and other inputs, even when the command has just one overlay.
+        // The import and script retries match source diagnostics as plain text.
+        command += ["-vfsoverlay", mapping.path, "-no-color-diagnostics"]
         let main: String?
         if wholeModule {
             let sources: [String]
@@ -528,21 +579,8 @@ struct NativeCodeSnippet: Decodable {
             // A single-file executable can use script globals in a file with any name.
             main = !library && swiftFiles.count == 1 ? primaryPath : nil
         }
-        // Only the compiler knows which imports in the original file are
-        // active. Permit link directives for frameworks named by the snippet.
-        if let parsed = generated.parsed {
-            let modules = Set(parsed.items.filter { $0.start >= generated.prefixLength }.compactMap(\.module))
-            for index in command.indices.reversed() where command[index] == "-disable-autolink-framework" {
-                if command.indices.contains(index + 1), modules.contains(command[index + 1]) {
-                    command.removeSubrange(index...index + 1)
-                }
-            }
-        }
         if !library { command.append("-parse-as-library") }
-        let start = Date()
         let dependencies = directory.appendingPathComponent("Snippet.d")
-        var moduleInputs = try session.prepareSnippetModules()
-        command += NativePreviewStaging.swiftModuleCaches(in: session.snippetModulesDirectory)
         command += ["-emit-dependencies-path", dependencies.path, "-track-system-dependencies"]
         var explicitImports: [String: String] = [:]
         var scriptInput: URL?
@@ -573,7 +611,7 @@ struct NativeCodeSnippet: Decodable {
                     }
                     try await session.retainSnippetModules(inputs: moduleInputs, compiledAfter: start)
                 }
-                return Replacement(object: object, originals: Set(originals.map { $0.file.resolvingSymlinksInPath() }))
+                break
             } catch NativeRuntimeError.invocation(let diagnostic) {
                 if !generated.imports.isEmpty {
                     let levels = importModifiers(diagnostic, imports: generated.imports, original: generated.originalImports)
@@ -600,6 +638,9 @@ struct NativeCodeSnippet: Decodable {
                 roots.append(["type": "file", "name": main, "external-contents": copy.path])
             }
         }
+        let autolinks = try await importAutolinks(generated, command: importCommand, primary: primary, output: output,
+            sources: swiftFiles, paths: paths, directory: directory, workingDirectory: workingDirectory, process: process)
+        return Replacement(object: object, originals: Set(originals.map { $0.file.resolvingSymlinksInPath() }), autolinks: autolinks)
     }
 
     // Only the compiler sees which imports are active across source files. In the
@@ -1499,6 +1540,7 @@ struct NativeCodeSnippet: Decodable {
         } else if replacement.archives.isEmpty, replacement.partialTraces.isEmpty, linked.insert(replacement.object).inserted {
             arguments.append(replacement.object.path)
         }
+        if let autolinks = replacement.autolinks { arguments.append(autolinks.path) }
         var sectionArguments: [String] = []
         for (name, data) in simulatorSections.sorted(by: { $0.key < $1.key }) {
             let section = directory.appendingPathComponent(name)

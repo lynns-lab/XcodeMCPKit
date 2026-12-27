@@ -24,6 +24,7 @@ struct NativePreviewToolTests {
         #sourceLocation(file: "Generated Imports.swift", line: 100)
         fileprivate import Foundation
         public import Dispatch
+        import Excluded
         #if OTHER_BUILD
         import AppKit
         #endif
@@ -159,6 +160,7 @@ struct NativePreviewToolTests {
             try object.path.write(to: compilerDirectory.appendingPathComponent("Outputs"), atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-require-explicit-availability=error", "-warnings-as-errors",
                 "-disable-implicit-concurrency-module-import", "-disable-autolink-framework", "AppKit",
+                "-F", root.path, "-disable-autolink-framework", "Excluded",
                 "-enable-upcoming-feature", "InternalImportsByDefault", "-filelist", fileList.lastPathComponent,
                 "-primary-filelist", "Primary", "-output-filelist", "Outputs"]
             let base = root.appendingPathComponent("Base.c")
@@ -180,6 +182,15 @@ struct NativePreviewToolTests {
                     compilerCommand: .init(arguments: name == "Base" ? ["clang", "-L", support.deletingLastPathComponent().path] : [],
                         workingDirectory: root)))
             }
+            // The inactive import must not cause a second copy of base() to be loaded.
+            let framework = root.appendingPathComponent("Excluded.framework")
+            let modules = framework.appendingPathComponent("Modules")
+            try FileManager.default.createDirectory(at: modules, withIntermediateDirectories: true)
+            try Data(#"framework module Excluded { link framework "Excluded" }"#.utf8)
+                .write(to: modules.appendingPathComponent("module.modulemap"))
+            try await previewBinaryOutput("/usr/bin/xcrun", ["libtool", "-static", "-o",
+                framework.appendingPathComponent("Excluded").path, root.appendingPathComponent("Base.o").path])
+            link += ["-Xlinker", "-all_load"]
         } else {
             dependencies.append(.init(moduleName: nil, buildableName: "Support", sdkRoot: "macosx",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: ["clang", "-dynamiclib", "-o", support.path],
@@ -321,6 +332,7 @@ struct NativePreviewToolTests {
             CFRunLoopStop(CFRunLoopGetMain())
             try await _Concurrency.Task.sleep(for: .milliseconds(10))
             #else
+            import Excluded
             import UIKit
             #endif
             print(#filePath, base + (\(expression)), URL.self, "import NotAModule", Bundle.main.bundleIdentifier ?? "missing", NSApplication.self)
@@ -823,6 +835,11 @@ struct NativePreviewToolTests {
     }
 
     @Test func forcedArchiveInputsFollowDarwinClangLinkOrder() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let list = directory.appendingPathComponent("Objects.list")
+        try Data("Registration.o\n".utf8).write(to: list)
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host.o", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang", "-F", "Driver", "-Wl,-F,Forwarded", "-Xarch_arm64", "-map", "Main.o",
@@ -833,20 +850,18 @@ struct NativePreviewToolTests {
                 "-Wl,-duplicate_symbols,warning,-arch_variant_lto_cache_mismatch,suppress,-read_only_relocs,error",
                 "-Wl,-poison_symbol,_unused,-multiply_defined,warning",
                 "-Xarch_arm64", "Omitted.o", "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a",
-                "-Fsystem", "-o", "Host.o"],
+                "-Wl,-filelist", "-u_register", "-u", "_second", "-Xlinker", list.path, "-Fsystem", "-o", "Host.o"],
             linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false,
             inheritedLibraryPaths: ["Env", "Other"])
         let inputs = try target.linkedInputs()
-        #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a"])
+        #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a", "Registration.o"])
         #expect(inputs.searchPaths.map(\.url.lastPathComponent) == ["First", "Scoped", "Env", "Other", "Forwarded", "Last", "Driver", "system"])
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let output = directory.appendingPathComponent("Staged.o")
         var staged = target
         staged.linkCommandLine = try NativePreviewStaging.stagedLinkCommand(target, arguments: inputs.driverArguments,
             output: output, directory: directory) { $0 }
         #expect(staged.outputURL == output)
+        #expect(try staged.linkedInputs().files == inputs.files)
         let missing = #expect(throws: NativePipelineRequired.self) {
             try target.linkedInputs(in: target.linkCommandLine + ["-Wl,@Removed.rsp"])
         }
