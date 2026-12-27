@@ -126,7 +126,7 @@ final class NativeWorkspaceSelections {
         states[workspace]?.active?.value
     }
 
-    func selection(in workspace: String, run: Run) async throws -> NativeWorkspaceSelection {
+    func selection(in workspace: String, run: Run, waitForDefault: Bool = true) async throws -> NativeWorkspaceSelection {
         // Opening a workspace or switching schemes can start resolving a new
         // default. Do not record the temporary absence as the session's choice.
         let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
@@ -134,7 +134,7 @@ final class NativeWorkspaceSelections {
         while current.awaitingDefault {
             // Calls with an absolute path open the workspace each time. Once the
             // initial wait expires, check readiness without repeating that wait.
-            guard states[workspace]?.pendingDestination == nil, ContinuousClock.now < deadline else {
+            guard waitForDefault, states[workspace]?.pendingDestination == nil, ContinuousClock.now < deadline else {
                 let pending = states[workspace]?.pendingDestination ?? UUID().uuidString
                 states[workspace]?.pendingDestination = pending
                 current.value.pendingDestination = pending
@@ -160,7 +160,7 @@ final class NativeWorkspaceSelections {
             if !observed.nativeDestinationsEmpty {
                 let list = try await run("XcodeListRunDestinations", ["workspaceIdentifier": .string(workspace)])
                 if list["totalDestinations"] != .number(.int(0)),
-                   !needsDefault || NativeWorkspaceSelection.string(list["activeDestinationDisplayTitle"]) != nil { return }
+                   !needsDefault || Self.activeDestination(in: list) != nil { return }
             }
         }
     }
@@ -189,9 +189,7 @@ final class NativeWorkspaceSelections {
                 observed = updated
                 continue
             }
-            let value = NativeWorkspaceSelection(
-                scheme: scheme, destination: NativeWorkspaceSelection.string(destinations["activeDestinationDisplayTitle"]),
-                testPlan: testPlan)
+            let value = NativeWorkspaceSelection(scheme: scheme, destination: Self.activeDestination(in: destinations), testPlan: testPlan)
             let current = ActiveSelection(value: value, schemeName: NativeWorkspaceSelection.string(schemes["activeSchemeName"]),
                                           context: observed,
                                           destinationsEmpty: destinations["totalDestinations"] == .number(.int(0)))
@@ -212,7 +210,11 @@ final class NativeWorkspaceSelections {
                  run: Run) async throws -> Bool {
         guard tool != "XcodeCloseWorkspace" else { return false }
         do {
-            try await apply(requested, in: workspace, run: run, needsDestination: Self.toolsRequiringDestination.contains(tool))
+            if requested == nil, tool == "XcodeSwitchRunDestination" {
+                _ = try await selection(in: workspace, run: run, waitForDefault: false)
+            } else {
+                try await apply(requested, in: workspace, run: run, needsDestination: Self.toolsRequiringDestination.contains(tool))
+            }
             return true
         } catch let error where Self.selectionTools.contains(tool) && !(error is CancellationError) {
             if tool == "XcodeSwitchRunDestination" || tool == "XcodeSwitchTestPlan" {
@@ -248,6 +250,10 @@ final class NativeWorkspaceSelections {
             // Even a failed switch can change the workspace while a default is pending.
             states[workspace]?.pendingDestination = nil
             guard let output else { return applied }
+            // A reload can change the scheme after preparation but before Xcode executes the action.
+            if tool != "XcodeSwitchScheme",
+               let name = NativeWorkspaceSelection.string(output[tool == "XcodeSwitchTestPlan" ? "schemeName" : "activeSchemeName"]),
+               name != before?.schemeName { return .unknown }
             // A session whose switch cannot be confirmed must switch again, so that it neither
             // restores what it had before nor runs with another session's selection.
             do {
@@ -387,6 +393,16 @@ final class NativeWorkspaceSelections {
             states[workspace]?.active = nil
             throw error
         }
+    }
+
+    // Xcode lists the active destination first even when the list is truncated.
+    // The title alone may survive a rejected switch to an ineligible destination.
+    private static func activeDestination(in output: [String: JSONValue]) -> String? {
+        guard let title = NativeWorkspaceSelection.string(output["activeDestinationDisplayTitle"]),
+              case .array(let entries)? = output["destinations"],
+              case .object(let active)? = entries.first, active["isActive"] == .bool(true),
+              active["isEligible"] == .bool(true), active["displayTitle"] == .string(title) else { return nil }
+        return title
     }
 
     /// The active entry of a list action's output, by the field that tells it apart from entries
