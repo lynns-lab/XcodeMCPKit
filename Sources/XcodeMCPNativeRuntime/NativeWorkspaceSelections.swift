@@ -106,17 +106,14 @@ final class NativeWorkspaceSelections {
         }
     }
 
-    private struct PendingDestination {
-        let id = UUID().uuidString
-        var timedOut = false
-    }
-
     private struct WorkspaceState {
         var active: ActiveSelection?
         // Kept only for the standalone transport. A broker supplies its own per-session choices.
         var standalone: NativeWorkspaceSelection?
         // Reads replace the cached selection. Only a switch supersedes a pending default.
-        var pendingDestination: PendingDestination?
+        var pendingDestination: String?
+        // Both default discovery and restoring a saved choice can exhaust this wait.
+        var timedOut: Context?
     }
 
     private let destinationTimeout: Duration
@@ -150,11 +147,10 @@ final class NativeWorkspaceSelections {
         while current.awaitingDefault {
             // Calls with an absolute path open the workspace each time. Once the
             // initial wait expires, check readiness without repeating that wait.
-            guard waitForDefault, states[workspace]?.pendingDestination?.timedOut != true, ContinuousClock.now < deadline else {
-                var pending = states[workspace]?.pendingDestination ?? PendingDestination()
-                if waitForDefault { pending.timedOut = true }
+            guard waitForDefault, states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else {
+                let pending = states[workspace]?.pendingDestination ?? UUID().uuidString
                 states[workspace]?.pendingDestination = pending
-                current.value.pendingDestination = pending.id
+                current.value.pendingDestination = pending
                 states[workspace]?.active = current
                 break
             }
@@ -192,6 +188,7 @@ final class NativeWorkspaceSelections {
                 nextList = ContinuousClock.now.advanced(by: interval)
             }
         }
+        states[workspace]?.timedOut = current.context
     }
 
     private func currentSelection(in workspace: String, run: Run,
@@ -219,7 +216,9 @@ final class NativeWorkspaceSelections {
             states[workspace, default: WorkspaceState()].active = current
             // Other sessions can still present the pending id after this read.
             // A subsequent reload gets its own discovery wait.
-            if !current.awaitingDefault { states[workspace]?.pendingDestination?.timedOut = false }
+            if !current.awaitingDefault || states[workspace]?.timedOut != current.context {
+                states[workspace]?.timedOut = nil
+            }
             return current
         } while ContinuousClock.now < deadline
         throw NativeToolExecutionError(message: "Xcode kept changing the active scheme or destination. Retry when the project has finished reloading.")
@@ -259,10 +258,16 @@ final class NativeWorkspaceSelections {
             return true
         } catch let error where Self.selectionTools.contains(tool) && !(error is CancellationError) {
             if tool == "XcodeSwitchRunDestination" || tool == "XcodeSwitchTestPlan" {
-                // A recovery action runs on the current scheme. Its output
-                // omits the container needed to distinguish duplicate names.
-                states[workspace]?.active = nil
-                _ = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout))
+                let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
+                if let requested, !requested.isUnknown {
+                    // Keep the session's scheme and the part the caller isn't
+                    // changing. A different session may have switched both.
+                    try await restore(requested, in: workspace, run: run, until: deadline,
+                                      replacing: tool == "XcodeSwitchRunDestination" ? \.destination : \.testPlan)
+                } else {
+                    states[workspace]?.active = nil
+                    _ = try? await currentSelection(in: workspace, run: run, until: deadline)
+                }
             }
             return false
         }
@@ -379,7 +384,7 @@ final class NativeWorkspaceSelections {
         } else {
             // A later switch invalidates the pending observation. Never adopt another
             // session's choice just because the scheme names are the same.
-            if let pending = requested?.pendingDestination, states[workspace]?.pendingDestination?.id != pending {
+            if let pending = requested?.pendingDestination, states[workspace]?.pendingDestination != pending {
                 throw NativeToolExecutionError(message: "The workspace changed before Xcode selected a destination. Choose one with XcodeSwitchRunDestination.")
             }
             let resolved = try await selection(in: workspace, run: run)
@@ -393,7 +398,8 @@ final class NativeWorkspaceSelections {
     }
 
     private func restore(_ requested: NativeWorkspaceSelection, in workspace: String, run: Run,
-                         until deadline: ContinuousClock.Instant) async throws {
+                         until deadline: ContinuousClock.Instant,
+                         replacing: WritableKeyPath<NativeWorkspaceSelection, String?>? = nil) async throws {
         let steps: [(part: WritableKeyPath<NativeWorkspaceSelection, String?>, tool: String, argument: String, kind: String)] = [
             (\.scheme, "XcodeSwitchScheme", "schemeName", "scheme"),
             (\.destination, "XcodeSwitchRunDestination", "displayTitle", "run destination"),
@@ -404,7 +410,8 @@ final class NativeWorkspaceSelections {
             // Reloading while switching a test plan can reset the scheme or destination.
             // Always restore the first mismatch in the latest complete selection.
             while let step = steps.first(where: { step in
-                current.value[keyPath: step.part] != requested[keyPath: step.part]
+                guard step.part != replacing else { return false }
+                return current.value[keyPath: step.part] != requested[keyPath: step.part]
                     || (step.part == \.destination && requested.destination != nil && current.destinationsEmpty)
             }) {
                 try Task.checkCancellation()
@@ -420,6 +427,9 @@ final class NativeWorkspaceSelections {
                 let previous = current
                 var failure: NativeToolExecutionError?
                 if destination && previous.destinationsEmpty && !previous.context.hasNoBuildables {
+                    guard states[workspace]?.timedOut != previous.context else {
+                        throw NativeToolExecutionError(message: "No destinations are available for the current scheme. Retry or choose another scheme with XcodeSwitchScheme.")
+                    }
                     try await waitForDestinations(previous, in: workspace, run: run, until: deadline, needsDefault: false)
                 } else {
                     states[workspace]?.pendingDestination = nil
