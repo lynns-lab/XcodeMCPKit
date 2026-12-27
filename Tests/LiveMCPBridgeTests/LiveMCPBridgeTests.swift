@@ -12,9 +12,19 @@ struct NativeHostLiveTests {
         try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let manifest = directory.appendingPathComponent("Package.swift")
+        let script = directory.appendingPathComponent("Sources/Script/Tool.swift")
+        try FileManager.default.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "var number = 41\nlet answer = number + 1\n".write(to: script, atomically: true, encoding: .utf8)
         let dependencySource = directory.appendingPathComponent("Dependency/Sources/SlowDependency/Dependency.swift")
         try FileManager.default.createDirectory(at: dependencySource.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try "public let dependencyValue = 1".write(to: dependencySource, atomically: true, encoding: .utf8)
+        try """
+        import Foundation
+        public let dependencyValue = 1
+        public var marker: URL? { Bundle.module.url(forResource: "Dependency", withExtension: "txt") }
+        """.write(to: dependencySource, atomically: true, encoding: .utf8)
+        for (file, name) in [(source, "Probe.txt"), (dependencySource, "Dependency.txt")] {
+            try Data(name.utf8).write(to: file.deletingLastPathComponent().appendingPathComponent(name))
+        }
         // Keep dependency resolution pending beyond the native registry's ten-second destination timer.
         try """
         // swift-tools-version: 6.3
@@ -23,18 +33,27 @@ struct NativeHostLiveTests {
         Thread.sleep(forTimeInterval: 12)
         let package = Package(name: "SlowDependency", products: [
             .library(name: "SlowDependency", targets: ["SlowDependency"])
-        ], targets: [.target(name: "SlowDependency")])
+        ], targets: [.target(name: "SlowDependency", resources: [.process("Dependency.txt")])])
         """.write(to: directory.appendingPathComponent("Dependency/Package.swift"), atomically: true, encoding: .utf8)
         try """
         // swift-tools-version: 6.3
         import PackageDescription
         let package = Package(name: "PackageWorkspaceProbe", products: [
-            .library(name: "PackageWorkspaceProbe", targets: ["PackageWorkspaceProbe"])
+            .executable(name: "PackageWorkspaceProbe", targets: ["PackageWorkspaceProbe"]),
+            .executable(name: "Script", targets: ["Script"])
         ], dependencies: [.package(path: "Dependency")], targets: [
-            .target(name: "PackageWorkspaceProbe", dependencies: [.product(name: "SlowDependency", package: "Dependency")])
+            .executableTarget(name: "PackageWorkspaceProbe", dependencies: [.product(name: "SlowDependency", package: "Dependency")],
+                resources: [.process("Probe.txt")]),
+            .executableTarget(name: "Script")
         ])
         """.write(to: manifest, atomically: true, encoding: .utf8)
-        try "public let value = 1".write(to: source, atomically: true, encoding: .utf8)
+        let contents = """
+        import Foundation
+        import SlowDependency
+        fileprivate let value = 41
+        @main struct Probe { static func main() { print("app entry point") } }
+        """
+        try contents.write(to: source, atomically: true, encoding: .utf8)
 
         let client = try await XcodeMCP(configuration: .init(transport: .nativeHost(), requestTimeout: .seconds(120)))
         do {
@@ -46,9 +65,105 @@ struct NativeHostLiveTests {
             #expect(fromDirectory.structuredContent?["workspaceIdentifier"] == identifier)
             let closed = try await client.callTool("XcodeCloseWorkspace", arguments: ["workspaceIdentifier": .string(manifest.path)])
             #expect(!closed.isError)
+            let selected = try await client.callTool("XcodeSwitchScheme", arguments: [
+                "workspaceIdentifier": .string(manifest.path), "schemeName": "PackageWorkspaceProbe",
+            ])
+            try #require(!selected.isError)
             let schemes = try await client.callTool("XcodeListSchemes", arguments: ["workspaceIdentifier": .string(manifest.path)])
             #expect(!schemes.isError)
             #expect(schemes.structuredContent?["activeSchemeName"] == .string("PackageWorkspaceProbe"))
+            let selection = try await client.callTool("XcodeSwitchRunDestination", arguments: [
+                "workspaceIdentifier": .string(manifest.path), "displayTitle": "My Mac",
+            ])
+            try #require(!selection.isError)
+            var arguments: [String: MCPJSONValue] = [
+                "workspaceIdentifier": .string(manifest.path),
+                "sourceFilePath": "PackageWorkspaceProbe/Sources/PackageWorkspaceProbe/Probe.swift",
+                "purpose": "Read a file-private value and its package dependency",
+                "codeSnippet": "import Foundation\nprint(missingValue)",
+            ]
+            let failure = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(failure.isError)
+            let error = try #require(failure.structuredContent?["error"])
+            #expect(error["summary"]?.stringValue?.contains("missingValue") == true)
+            #expect(error["summary"]?.stringValue?.contains(":2:7: error:") == true)
+            let path = try #require(error["detailsPath"]?.stringValue)
+            #expect(try String(contentsOfFile: path, encoding: .utf8).contains("print(missingValue)"))
+
+            arguments["codeSnippet"] = """
+            let url = Bundle.module.url(forResource: "Probe", withExtension: "txt")
+            print(readLine() ?? String(value + dependencyValue), url?.lastPathComponent ?? "missing", marker?.lastPathComponent ?? "missing")
+            """
+            let snippet = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(!snippet.isError)
+            #expect(snippet.structuredContent?["executionResults"] == .string("42 Probe.txt Dependency.txt\n"), "\(snippet.text)")
+            #expect(try String(contentsOf: source, encoding: .utf8) == contents)
+            let switched = try await client.callTool("XcodeSwitchScheme", arguments: [
+                "workspaceIdentifier": .string(manifest.path), "schemeName": "Script",
+            ])
+            try #require(!switched.isError)
+            arguments["sourceFilePath"] = "PackageWorkspaceProbe/Sources/Script/Tool.swift"
+            arguments["purpose"] = "Read a script global from a single-file executable"
+            arguments["codeSnippet"] = "print(answer, #fileID)"
+            let scriptResult = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(scriptResult.structuredContent?["executionResults"] == .string("42 Script/Tool.swift\n"), "\(scriptResult.text)")
+            await client.close()
+        } catch {
+            await client.close()
+            throw error
+        }
+    }
+
+    @Test func snippetKeepsItsDestinationWhenXcodeRegeneratesTheScheme() async throws {
+        let repository = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("SnippetFramework-\(UUID())", isDirectory: true)
+        try FileManager.default.copyItem(at: repository.appendingPathComponent("Fixtures/PreviewVerifier/Framework"), to: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = directory.appendingPathComponent("StandalonePreviewFramework.xcodeproj")
+        let settings = project.appendingPathComponent("project.pbxproj")
+        let original = try String(contentsOf: settings, encoding: .utf8)
+            .replacingOccurrences(of: "SWIFT_ACTIVE_COMPILATION_CONDITIONS =",
+                with: #"SWIFT_INCLUDE_PATHS = "$(SRCROOT)/Headers"; SWIFT_ACTIVE_COMPILATION_CONDITIONS ="#)
+        try original.write(to: settings, atomically: true, encoding: .utf8)
+        let headers = directory.appendingPathComponent("Headers")
+        try FileManager.default.createDirectory(at: headers, withIntermediateDirectories: false)
+        try Data(#"module Answer { header "Answer.h" export * }"#.utf8).write(to: headers.appendingPathComponent("module.modulemap"))
+        let header = headers.appendingPathComponent("Answer.h")
+        func saveAnswer(_ value: Int) throws {
+            try Data("static inline int answer(void) { return \(value); }".utf8).write(to: header)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceReferenceDate: 0)], ofItemAtPath: header.path)
+        }
+        try saveAnswer(42)
+        let client = try await XcodeMCP(configuration: .init(transport: .nativeHost(), requestTimeout: .seconds(120)))
+        do {
+            let opened = try await client.callTool("XcodeOpenWorkspace", arguments: ["path": .string(project.path)])
+            let identifier = try #require(opened.structuredContent?["workspaceIdentifier"])
+            let selection = try await client.callTool("XcodeSwitchRunDestination", arguments: [
+                "workspaceIdentifier": identifier, "displayTitle": "My Mac",
+            ])
+            try #require(!selection.isError)
+            let arguments: [String: MCPJSONValue] = [
+                "workspaceIdentifier": identifier,
+                "sourceFilePath": "StandalonePreviewFramework/StandalonePreviewFramework/FrameworkResourcePreview.swift",
+                "purpose": "Check the saved build conditions in the framework's generated scheme",
+                "codeSnippet": """
+                import Answer
+                #if CHANGED
+                print("changed")
+                #else
+                print(Bundle(for: FrameworkResourceToken.self).bundleIdentifier ?? "missing", answer())
+                #endif
+                """,
+            ]
+            let first = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(first.structuredContent?["executionResults"] == .string("dev.xcodemcp.previewfixture.StandalonePreviewFramework 42\n"), "\(first.text)")
+            try saveAnswer(17)
+            let edited = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(edited.structuredContent?["executionResults"] == .string("dev.xcodemcp.previewfixture.StandalonePreviewFramework 17\n"), "\(edited.text)")
+            try original.replacingOccurrences(of: "DEBUG $(inherited)", with: "DEBUG CHANGED $(inherited)")
+                .write(to: settings, atomically: true, encoding: .utf8)
+            let updated = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(updated.structuredContent?["executionResults"] == .string("changed\n"), "\(updated.text)")
             await client.close()
         } catch {
             await client.close()

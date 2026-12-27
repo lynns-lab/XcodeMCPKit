@@ -340,6 +340,19 @@ struct NativePreviewBuildInputsTests {
         }
     }
 
+    @Test func assemblerAndFrontendLogsKeepTheirOwnOperands() {
+        let log = URL(filePath: "/staged/Assembly.log")
+        var flags = ["-Xclangas", "-as-secure-log-file", "-Xclang", "-as-secure-log-file",
+                     "-mllvm", "-dot-cfg-dir", "-mllvm", "/project/graphs", "-mllvm", "-print-changed=dot-cfg-quiet",
+                     "-Xclangas", "/project/Assembly.log", "-Xclang", "/project/Clang.log"]
+        NativePreviewBuildInputs.isolateForwardedOutputs(in: &flags, assemblerLog: log)
+        #expect(flags == ["-Xclangas", "-as-secure-log-file", "-Xclang", "-as-secure-log-file",
+                          "-Xclangas", log.path, "-Xclang", log.path])
+        var swift = ["-Xllvm", "-print-changed=dot-cfg", "-Xllvm", "-print-changed=diff"]
+        NativePreviewBuildInputs.isolateForwardedOutputs(in: &swift)
+        #expect(swift == ["-Xllvm", "-print-changed=diff"])
+    }
+
     @Test func responseFileDialectsKeepTheirNativeNestedPaths() throws {
         let data = try json(["commands": ["copy": ["tool": "file-copy", "inputs": [], "outputs": ["/build/A.txt"]]]])
         let outer = URL(filePath: "/flags/Outer.rsp")

@@ -13,7 +13,8 @@ struct NativePreviewBinaryTests {
         let importedRegistry = "12ExternalViewfMu_V"
         let appRoot = "10FixtureApp0B0V"
         var libraries: [URL] = []
-        for architecture in ["arm64", "x86_64"] {
+        let architectures = ["arm64", "x86_64", "arm64e", "x86_64h"]
+        for architecture in architectures {
             let source = root.appendingPathComponent(architecture + ".c")
             let library = root.appendingPathComponent(architecture + ".dylib")
             let selectedRoot = architecture == "arm64" ? appRoot : "12OtherAppRootV"
@@ -35,6 +36,10 @@ struct NativePreviewBinaryTests {
         let symbols = try NativePreviewBinary.previewSymbols(in: [libraries[0], universal])
         #expect(symbols.registryNames == [importedRegistry, registry].sorted())
         #expect(symbols.programRootNames == [appRoot])
+        #expect(try !NativePreviewBinary.isStaticLibrary(at: universal))
+        for (architecture, library) in zip(architectures, libraries) {
+            #expect(try NativePreviewBinary.matches(library, universal, architecture: architecture))
+        }
     }
 
     @Test func signedCopiesRetainBinaryIdentity() async throws {
@@ -73,7 +78,8 @@ struct NativePreviewBinaryTests {
         let source = root.appendingPathComponent("source.c")
         try Data("int preview_fixture_value(void) { return 0; }\n".utf8).write(to: source)
         var archives: [URL] = []
-        for architecture in ["arm64", "x86_64"] {
+        let architectures = ["arm64", "x86_64", "arm64e", "arm64.x1", "arm64e.x1", "x86_64h"]
+        for architecture in architectures {
             let object = root.appendingPathComponent(architecture + ".o")
             let archive = root.appendingPathComponent(architecture + ".a")
             try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-arch", architecture,
@@ -84,14 +90,21 @@ struct NativePreviewBinaryTests {
         let universal = root.appendingPathComponent("universal.a")
         try await previewBinaryOutput("/usr/bin/xcrun", ["lipo", "-create"] + archives.map(\.path) + ["-output", universal.path])
 
-        #expect(try !NativePreviewBinary.isStaticLibrary(at: universal))
+        #expect(try NativePreviewBinary.file(at: universal) == nil)
+        #expect(try NativePreviewBinary.isStaticArchive(at: universal))
+        #expect(try NativePreviewBinary.isStaticLibrary(at: universal))
+        #expect(try NativePreviewBinary.isStaticArchive(at: universal, architecture: "x86_64"))
+        for architecture in architectures {
+            let members = try NativePreviewBinary.archiveObjects(in: universal, architecture: architecture) { _, name in name.hasSuffix(".o") }
+            #expect(members.map(\.name) == [architecture + ".o"])
+        }
     }
 }
 
 @MainActor
 func compilePreviewLibrary(at binary: URL, value: Int = 0, uuid: Bool = true,
                            platform: NativePreviewPlatform = .iOS, installName: String = "@rpath/libPreviewFixture.dylib",
-                           libraries: [URL] = []) async throws {
+                           libraries: [URL] = [], allowedClient: String? = nil) async throws {
     try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
     let source = binary.appendingPathExtension("c")
     try Data("int preview_fixture_value(void) { return \(value); }\n".utf8).write(to: source)
@@ -102,6 +115,7 @@ func compilePreviewLibrary(at binary: URL, value: Int = 0, uuid: Bool = true,
                      "-isysroot", sdk, source.path, "-install_name", installName, "-o", binary.path,
                      "-Wl,-no_adhoc_codesign"] + libraries.map(\.path)
     if !uuid { arguments.append("-Wl,-no_uuid") }
+    if let allowedClient { arguments.append("-Wl,-allowable_client," + allowedClient) }
     try await previewBinaryOutput("/usr/bin/xcrun", arguments)
 }
 

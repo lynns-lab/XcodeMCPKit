@@ -2,6 +2,7 @@ import Foundation
 import XcodeMCPWire
 
 package actor NativeMCPSession {
+    package static let defaultMessageBytes = 32 * 1024 * 1024
     private let backend: any NativeToolBackend
     private let output: @Sendable (Data) throws -> Void
     private var onFailure: (@Sendable (any Error) -> Void)?
@@ -262,8 +263,18 @@ package actor NativeMCPSession {
                 guard let result = fields["data"] else {
                     throw NativeRuntimeError.unsupportedContract("Native completion has no output")
                 }
-                output = result
-                completed = try toolResult(result, isError: false)
+                if name == "RunCodeSnippet", case .object(var fields) = result, case .object(var error)? = fields["error"] {
+                    output = nil
+                    if case .string(let summary) = error["summary"] {
+                        error["summary"] = .string(NativeCodeSnippet.nativeSummary(summary, detailsPath: error["detailsPath"],
+                            in: context.artifactsDirectory))
+                        fields["error"] = .object(error)
+                    }
+                    completed = try toolResult(.object(fields), isError: true)
+                } else {
+                    output = result
+                    completed = try toolResult(result, isError: false)
+                }
             case "error":
                 output = nil
                 completed = try toolResult(fields["data"] ?? .string("Native tool failed"), isError: true)

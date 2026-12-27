@@ -1268,8 +1268,10 @@ private func verificationStatus(
     switch toolName {
     case "DeviceInteractionEndSession" where object?["userMessage"] == "Session doesn't exist anymore":
         return .toolError
-    case "RunCodeSnippet" where object?["error"]?.objectValue != nil:
-        return .toolError
+    case "RunCodeSnippet":
+        // The fixture prints its localized title, so a successful run always has output.
+        guard object?["error"]?.objectValue == nil,
+              object?["executionResults"]?.stringValue?.isEmpty == false else { return .toolError }
     case "LocalizationPlanner" where object?["stepsFailed"]?.stringValue?.isEmpty == false:
         return .toolError
     case "StringCatalogReadMetadata":

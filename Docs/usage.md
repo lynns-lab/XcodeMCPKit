@@ -80,6 +80,40 @@ Simulator; code, resource, or destination changes invalidate the corresponding
 state. Failure, timeout, cancellation, workspace close, and host shutdown clean up
 those headless resources.
 
+## Run a Swift snippet
+
+Pass `RunCodeSnippet` the `workspaceIdentifier`, the file's path in the project
+navigator as `sourceFilePath`, a `purpose`, and the Swift statements in
+`codeSnippet`. The snippet can include imports and read `fileprivate`
+declarations in that file.
+By default, `executionResults` contains the output of `print` statements.
+If Xcode is configured to return the last or all playground results, the
+host uses Xcode's native action. These modes require a connection to Xcode's
+preview service. On failure, check `isError` and
+the diagnostic in `error`. If the response includes `error.detailsPath`,
+open that file for the full compiler output.
+
+The headless host builds the selected scheme for the active Mac or Simulator
+destination. It compiles a temporary copy of the source with the snippet and
+runs it in a separate process. Simulator runs use a temporary device owned by
+the workspace. On the Mac, the temporary executable uses the original launcher's
+entitlements with an ad hoc signature. Capabilities that require a provisioning
+profile may be unavailable.
+
+The snippet runs on the main actor and can use `try` and `await`.
+The launcher loads Core Foundation to run the main thread's event loop.
+As a result, `dlsym` can find symbols in the snippet process that the
+app would not load on its own.
+Standard input is closed, so `readLine()` returns `nil`.
+For console output over 32 MiB, `executionResults` reports the byte count
+and the path to a file containing the complete output on the host.
+The program's entry point does not run. If `main.swift` contains executable
+statements at the top level, move those statements into an entry point before
+running a snippet.
+
+When the destination or compiler does not support this path, the host uses
+Xcode's native action. The host never retries code that has started running.
+
 ## Device and launch sessions
 
 `RunProject` returns a `launchSessionReference`. Pass it to `GetConsoleOutput`

@@ -86,7 +86,7 @@ Each owned headless process has an independent execution queue with these limits
 | Resource | Limit |
 | --- | --- |
 | Concurrent tool calls | 4 |
-| Heavy calls (`BuildProject`, `RunProject`, `RunAllTests`, `RunSomeTests`, `RenderPreview`) | 1 |
+| Heavy calls (`BuildProject`, `RunProject`, `RunAllTests`, `RunSomeTests`, `RenderPreview`, `RunCodeSnippet`) | 1 |
 | Queued request budget, measured by incoming JSON-RPC sizes | 32 MiB |
 
 Calls for the same workspace remain exclusive through preparation, native stream

@@ -45,10 +45,262 @@ struct NativePreviewBuildInputs {
         }
     }
 
-    enum ResponseFileSyntax: Equatable { case llvmGNU, swiftDriver }
+    // A driver can compile additional sources while linking a product.
+    // Auxiliary files produced by that compilation belong to the original build.
+    private static let llvmOutputOptions: Set<Substring> = [
+        "stack-usage-file", "info-output-file", "save-ir", "save-irgen", "save-sil", "sil-stats-output-file",
+        "as-secure-log-file", "ir-dump-directory", "module-summary-dot-file", "print-on-crash-path", "opt-bisect-print-ir-path",
+        "dot-cfg-dir",
+        "lowertypetests-write-summary", "wholeprogramdevirt-write-summary", "lto-pass-remarks-output", "lto-stats-file",
+    ]
+
+    typealias ForwardedArgument = (value: String, slots: [Int])
+
+    static func llvmOutputSlots(in values: [ForwardedArgument]) -> IndexSet {
+        var removed = IndexSet()
+        var options = values.makeIterator()
+        while let argument = options.next() {
+            let option = argument.value.drop(while: { $0 == "-" })
+            // Without -dot-cfg-dir the reporter still writes passes.html in the working directory.
+            if option == "print-changed=dot-cfg" || option == "print-changed=dot-cfg-quiet" {
+                removed.formUnion(IndexSet(argument.slots))
+                continue
+            }
+            let name = option.prefix { $0 != "=" }
+            guard llvmOutputOptions.contains(name) else { continue }
+            if name.endIndex == argument.value.endIndex {
+                guard let path = options.next() else { continue }
+                removed.formUnion(IndexSet(path.slots))
+            }
+            removed.formUnion(IndexSet(argument.slots))
+        }
+        return removed
+    }
+
+    // LLVM sees one stream even when the option and its path came through
+    // different forwarding flags. Keep the original slots so other arguments
+    // (including the rest of a comma-separated -Wp or -Wa list) stay in place.
+    static func isolateForwardedOutputs(in command: inout [String], assemblerLog: URL? = nil) {
+        guard command.contains(where: { $0 == "-Xllvm" || $0 == "-mllvm" || $0.hasPrefix("-mllvm=")
+            || $0.hasPrefix("-Xclang=-mllvm") || $0.hasPrefix("-Xclangas=-mllvm")
+            || (($0.hasPrefix("-Wp,") || $0.hasPrefix("-Wa,")) && $0.contains("mllvm"))
+            || (assemblerLog != nil && $0.hasPrefix("-") && $0.contains("-as-secure-log-file")) }) else { return }
+        var removed = IndexSet()
+        var lists: [(slots: [Int], prefix: String, parts: Range<Int>)] = []
+        let originalCount = command.count
+        func collect(_ arguments: some Sequence<ForwardedArgument>) -> [ForwardedArgument] {
+            var preprocessor: [ForwardedArgument] = []
+            var frontend: [ForwardedArgument] = []
+            var llvm: [ForwardedArgument] = []
+            var forwarded: [Substring: [ForwardedArgument]] = [:]
+            var iterator = arguments.makeIterator()
+            while let argument = iterator.next() {
+                let value = argument.value
+                guard value.hasPrefix("-") else { continue }
+                if value == "-as-secure-log-file", let assemblerLog,
+                   let operand = iterator.next(), let slot = operand.slots.last {
+                    // .secure_log_unique requires a log even for a temporary object.
+                    let prefix = command[slot].dropLast(operand.value.count)
+                    command[slot] = prefix + assemblerLog.path
+                    continue
+                }
+                if value.hasPrefix("-Wp,") || value.hasPrefix("-Wa,") {
+                    let start = command.count
+                    command += value.dropFirst(4).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+                    let parts = start..<command.count
+                    lists.append((argument.slots, String(value.prefix(4)), parts))
+                    let elements = parts.map { (command[$0], [$0]) }
+                    if value.hasPrefix("-Wp,") { preprocessor += elements }
+                    else { forwarded["-Xassembler", default: []] += elements }
+                    continue
+                }
+                let option = value.prefix { $0 != "=" }
+                switch option {
+                case "-Xllvm", "-mllvm", "-Xfrontend", "-Xcc", "-Xclang", "-Xclangas", "-Xassembler", "-Xpreprocessor", "-Xclang-linker", "-Xlinker": break
+                default: guard option.hasPrefix("-Xarch_") else { continue }
+                }
+                let operand: ForwardedArgument
+                if option.endIndex != value.endIndex {
+                    operand = (String(value[value.index(after: option.endIndex)...]), argument.slots)
+                } else if let next = iterator.next() {
+                    operand = (next.value, argument.slots + next.slots)
+                } else { continue }
+                switch option {
+                case "-Xlinker": continue // Filtered after the drivers combine their linker arguments.
+                case "-Xllvm", "-mllvm": llvm.append(operand)
+                case "-Xfrontend", "-Xclang": frontend.append(operand)
+                case "-Xpreprocessor": preprocessor.append(operand)
+                default: forwarded[option, default: []].append(operand)
+                }
+            }
+            for values in forwarded.values { removed.formUnion(llvmOutputSlots(in: collect(values))) }
+            // The drivers put forwarded frontend arguments before their
+            // own LLVM options. Clang passes preprocessor arguments first.
+            if preprocessor.isEmpty && frontend.isEmpty { return llvm }
+            return collect(preprocessor + frontend) + llvm
+        }
+        let llvm = collect(command.enumerated().lazy.map { (value: $0.element, slots: [$0.offset]) })
+        removed.formUnion(llvmOutputSlots(in: llvm))
+        for list in lists.reversed() {
+            let kept = list.parts.filter { !removed.contains($0) }
+            if kept.isEmpty { removed.formUnion(IndexSet(list.slots)) }
+            else if let slot = list.slots.last {
+                command[slot] = list.prefix + kept.map { command[$0] }.joined(separator: ",")
+            }
+        }
+        removed.remove(integersIn: originalCount..<command.count)
+        command.removeSubrange(originalCount...)
+        for range in removed.rangeView.reversed() { command.removeSubrange(range) }
+    }
+
+    static func swiftAuxiliaryOutputOperands(_ option: String) -> Int? {
+        let name = option.prefix { $0 != "=" }
+        let operands = name.endIndex == option.endIndex ? 1 : 0
+        switch name {
+        case "-serialize-diagnostics-path", "-dependency-scan-serialize-diagnostics-path", "-supplementary-output-file-map",
+             "-output-file-map", "-index-store-path",
+             "-index-unit-output-path", "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path",
+             "-ir-output-dir", "-sil-output-dir", "-serialize-breaking-changes-path", "-dependency-scan-cache-path",
+             "-module-cache-path", "-sdk-module-cache-path", "-clang-scanner-module-cache-path",
+             "-stats-output-dir", "-scanner-output-dir", "-save-optimization-record-path", "-save-optimization-record-passes",
+             "-dump-api-path", "-dump-migration-states-dir", "-pch-output-dir":
+            return operands
+        // Verification can write fixes to the input path even through a Swift VFS overlay.
+        case "-verify-apply-fixes", "-emit-localized-strings", "-save-optimization-record", "-save-temps", "-emit-dependencies",
+             "-emit-reference-dependencies", "-serialize-diagnostics", "-emit-symbol-graph", "-emit-module",
+             "-emit-objc-header", "-emit-module-interface", "-emit-tbd", "-emit-module-summary",
+             "-emit-api-descriptor", "-emit-digester-baseline", "-emit-loaded-module-trace":
+            return 0
+        default:
+            if name.hasPrefix("-emit-") && (name.hasSuffix("-path") || name.hasSuffix("-dir")) { return operands }
+            return nil
+        }
+    }
+
+    static func clangAuxiliaryOutputOperands(_ option: String) -> Int? {
+        switch option {
+        case "-dependency-file", "-dependency-dot", "-module-dependency-dir", "-serialize-diagnostic-file",
+             "-index-store-path", "-index-unit-output-path",
+             "-coverage-notes-file", "-coverage-data-file", "-split-dwarf-output", "-opt-record-file", "-stats-file",
+             "-diagnostic-log-file", "-header-include-file", "-stack-usage-file", "-dumpdir", "-dsym-dir",
+             "-MJ", "-MF", "-MT", "-MQ", "-serialize-diagnostics", "--serialize-diagnostics", "-gen-cdb-fragment-path":
+            return 1
+        case "-fixit", "-fixit-recompile", "-MMD", "-MD", "-MP", "-MV", "-save-temps", "--save-temps", "-fsave-optimization-record",
+             "-ftime-trace", "-save-stats", "-fmodule-output", "-emit-symbol-graph", "--emit-extension-symbol-graphs":
+            return 0
+        default:
+            if ["-fixit=", "-MJ", "-MF", "-MT", "-MQ", "-dsym-dir", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
+                "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-",
+                "-fdiagnostics-add-output=", "-dump-minimization-hints=", "-fthin-link-bitcode=", "-fmodule-output=", "-fmodules-cache-path=",
+                "-fverify-debuginfo-preserve-export=", "--emit-source-metadata=", "--source-metadata-list=", "--symbol-graph-dir=",
+                "-coverage-notes-file=", "-coverage-data-file="].contains(where: option.hasPrefix) {
+                return 0
+            }
+            return nil
+        }
+    }
+
+    // Clang collects preprocessor and frontend arguments in separate passes.
+    // A file option and its operand can span multiple forwarding options.
+    struct ClangForwardedArguments {
+        private var skipOperand = false
+
+        mutating func keep(_ value: String) -> Bool {
+            if skipOperand { skipOperand = false; return false }
+            guard let count = clangAuxiliaryOutputOperands(value) else { return true }
+            skipOperand = count > 0
+            return false
+        }
+
+        mutating func preprocessorOptions(_ argument: String) -> String? {
+            let values = argument.dropFirst("-Wp,".count).split(separator: ",", omittingEmptySubsequences: false)
+            // Clang handles a leading -MD or -MMD as a driver request for a
+            // dependency file. Other -Wp values go to the preprocessor verbatim.
+            if values.first == "-MD" || values.first == "-MMD" { return nil }
+            let kept = values.filter { keep(String($0)) }
+            return kept.isEmpty ? nil : "-Wp," + kept.joined(separator: ",")
+        }
+    }
+
+    static func clangSelector(_ selector: String, appliesTo architecture: String) -> Bool {
+        selector == "-Xarch_" + architecture || selector == "-Xarch_host"
+    }
+
+    // Swift's importer receives the -Xcc values as one Clang command.
+    static func removeImporterOutputs(from command: inout [String], directory: URL?, architecture: String,
+                                      tracking configuration: inout ClangConfiguration, allowingImplicitModules: Bool = false) throws {
+        func slots(at index: Int) -> Range<Int>? {
+            let wrapped = index > 0 && command[index - 1] == "-Xfrontend"
+            let value = index + (wrapped ? 2 : 1)
+            guard command.indices.contains(value) else { return nil }
+            return (wrapped ? index - 1 : index)..<(value + 1)
+        }
+        if command.contains(where: ClangConfiguration.isOption) {
+            let ranges = command.indices.filter { command[$0] == "-Xcc" }.compactMap(slots)
+            let values = ranges.map { command[$0.upperBound - 1] }
+            if let first = ranges.first, values.contains(where: ClangConfiguration.isOption) {
+                let expanded = try configuration.expand(values[...], driver: command, directory: directory, linking: false)
+                for range in ranges.reversed() { command.removeSubrange(range) }
+                let flags = (expanded.head + expanded.arguments).flatMap { ["-Xcc", $0] }
+                command.insert(contentsOf: flags, at: first.lowerBound)
+            }
+        }
+        var removed = IndexSet()
+        var selector: Range<Int>?
+        var forwarding: (option: String, slots: Range<Int>)?
+        var skipDriverOperand = false
+        var frontend = ClangForwardedArguments()
+        var preprocessor = ClangForwardedArguments()
+        for i in command.indices where command[i] == "-Xcc" {
+            guard let slots = slots(at: i) else { continue }
+            let value = slots.upperBound - 1
+            let argument = command[value]
+            // Clang scopes exactly one argument. The two -Xcc pairs can
+            // have unrelated Swift options between them.
+            if argument.hasPrefix("-Xarch_"), selector == nil, forwarding == nil, !skipDriverOperand {
+                selector = slots
+                continue
+            }
+            defer { selector = nil }
+            // An inactive -Xclang or -Xpreprocessor does not consume a following option.
+            if let selector, !clangSelector(command[selector.upperBound - 1], appliesTo: architecture) { continue }
+            if argument == "-Xclang" || argument == "-Xpreprocessor" {
+                forwarding = (argument, slots)
+                continue
+            }
+            defer { forwarding = nil }
+            let joined = argument.hasPrefix("-Xclang=")
+            if forwarding != nil || joined {
+                let option = joined ? String(argument.dropFirst("-Xclang=".count)) : argument
+                if forwarding?.option == "-Xpreprocessor" ? preprocessor.keep(option) : frontend.keep(option) { continue }
+                if let forwarding { removed.insert(integersIn: forwarding.slots) }
+            } else if skipDriverOperand { skipDriverOperand = false }
+            else if argument.hasPrefix("-Wp,") {
+                if let flags = preprocessor.preprocessorOptions(argument) {
+                    command[value] = flags
+                    continue
+                }
+            }
+            else if let count = clangAuxiliaryOutputOperands(argument) { skipDriverOperand = selector == nil && count > 0 }
+            else if !allowingImplicitModules || !["-fno-implicit-modules", "-fno-implicit-module-maps"].contains(argument) { continue }
+            if let selector { removed.insert(integersIn: selector) }
+            removed.insert(integersIn: slots)
+        }
+        for range in removed.rangeView.reversed() { command.removeSubrange(range) }
+    }
+
+    enum ResponseFileSyntax: Equatable {
+        case llvmGNU, swiftDriver
+
+        static func driver(_ command: [String]) -> Self {
+            guard let path = command.first, command.dropFirst().first != "-frontend" else { return .llvmGNU }
+            let tool = URL(filePath: path).lastPathComponent
+            return tool == "swiftc" || tool == "swift" ? .swiftDriver : .llvmGNU
+        }
+    }
 
     struct CompilerCommand {
-        let arguments: [String]
+        var arguments: [String]
         let workingDirectory: URL?
         var responseFileSyntax: ResponseFileSyntax? = nil
     }
@@ -536,7 +788,18 @@ struct NativePreviewBuildInputs {
         return (result, outputTargets)
     }
 
-    private static func dependencyInfoInputs(_ data: Data, relativeTo directory: URL?) throws -> Inputs {
+    // Xcode declares the objects that it also writes into the linker's
+    // auxiliary file. A user-supplied file list has no such guarantee.
+    static func declaredLinkInputs(for list: URL, record: URL, manifest: URL) -> [String]? {
+        guard let manifest = try? JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifest)),
+              manifest.commands.values.contains(where: { $0.tool == "auxiliary-file" && $0.outputs.contains(list.path) }),
+              let inputs = manifest.commands.values.first(where: {
+                  $0.deps?.values.contains(record.path) == true && $0.inputs?.contains(list.path) == true
+              })?.inputs else { return nil }
+        return inputs.filter { $0.hasPrefix("/") && $0 != list.path }
+    }
+
+    static func dependencyInfoInputs(_ data: Data, relativeTo directory: URL?) throws -> Inputs {
         let bytes = Array(data)
         var index = 0
         var versionSeen = false
@@ -597,7 +860,156 @@ struct NativePreviewBuildInputs {
         }
     }
 
-    private static func responseArguments(_ data: Data, syntax: ResponseFileSyntax) throws -> [String] {
+    // Clang adds configuration arguments before the command line, except for
+    // $-prefixed options that follow the linker inputs. Asking the driver to
+    // print its jobs can itself truncate files named by the configuration.
+    struct ClangConfiguration {
+        var files: Set<URL> = []
+        var missing: Set<URL> = []
+
+        static func isOption(_ value: String) -> Bool {
+            value == "--config" || value.hasPrefix("--config=") || value.hasPrefix("--config-user-dir=")
+                || value.hasPrefix("--config-system-dir=")
+        }
+
+        mutating func expand(_ command: ArraySlice<String>, driver: [String], directory: URL?, linking: Bool = true) throws
+            -> (head: [String], arguments: ArraySlice<String>) {
+            guard command.contains(where: Self.isOption) else { return ([], command) }
+            let executable = driver.first.map { URL(filePath: $0, relativeTo: directory) }
+            func searchPath(_ option: String) -> URL? {
+                guard let value = command.last(where: { $0.hasPrefix(option) })?.dropFirst(option.count),
+                      !value.isEmpty else { return nil }
+                return URL(filePath: (String(value) as NSString).expandingTildeInPath, directoryHint: .isDirectory, relativeTo: directory)
+            }
+            let paths = [searchPath("--config-user-dir="), searchPath("--config-system-dir="),
+                         executable?.deletingLastPathComponent()].compactMap { $0 }
+            func find(_ name: String) -> URL? {
+                for path in paths {
+                    let file = path.appendingPathComponent(name).standardizedFileURL
+                    if FileManager.default.fileExists(atPath: file.path) { return file }
+                    missing.insert(file)
+                }
+                return nil
+            }
+            func resolve(_ name: String, relativeTo base: URL?) throws -> URL {
+                if name.contains("/") { return URL(filePath: name, relativeTo: base).absoluteURL }
+                guard let file = find(name) else {
+                    throw NativePipelineRequired(reason: "Could not locate Clang configuration file \(name).")
+                }
+                return file
+            }
+            func options(_ values: ArraySlice<String>, onConfig: (String) throws -> Void) throws -> [String] {
+                var remaining: [String] = []
+                var arguments = values.makeIterator()
+                while let argument = arguments.next() {
+                    if argument == "--config" {
+                        guard let name = arguments.next() else {
+                            throw NativeRuntimeError.unsupportedContract("Missing argument for --config.")
+                        }
+                        try onConfig(name)
+                    } else if argument.hasPrefix("--config=") {
+                        try onConfig(String(argument.dropFirst("--config=".count)))
+                    } else if !Self.isOption(argument) {
+                        remaining.append(argument)
+                        if argument.hasPrefix("-Xarch_") || ["-Xlinker", "-Xclang", "-Xpreprocessor", "-Xassembler", "-mllvm"].contains(argument),
+                           let value = arguments.next() { remaining.append(value) }
+                    }
+                }
+                return remaining
+            }
+            var configs: [URL] = []
+            var remaining = try options(command) { configs.append(try resolve($0, relativeTo: directory)) }
+            var defaults: [URL] = []
+            if !command.contains("--no-default-config"), ProcessInfo.processInfo.environment["CLANG_NO_DEFAULT_CONFIG", default: ""].isEmpty {
+                let mode = executable?.lastPathComponent == "clang++" || command.contains("--driver-mode=g++") ? "clang++" : "clang"
+                let triples = Self.targetNames(driver)
+                func targetConfig(_ suffix: String) -> URL? {
+                    for name in triples {
+                        if let file = find(name + suffix) { return file }
+                    }
+                    return nil
+                }
+                if let file = targetConfig("-" + mode + ".cfg") {
+                    defaults.append(file)
+                } else {
+                    if let file = find(mode + ".cfg") { defaults.append(file) }
+                    if let file = targetConfig(".cfg") { defaults.append(file) }
+                }
+                remaining.insert("--no-default-config", at: 0)
+            }
+            var head: [String] = []
+            var tail: [String] = []
+            var visiting: Set<URL> = []
+            func read(_ file: URL) throws {
+                let path = file.resolvingSymlinksInPath()
+                guard visiting.insert(path).inserted else {
+                    throw NativeRuntimeError.invocation("Recursive Clang configuration file: \(file.path)")
+                }
+                defer { visiting.remove(path) }
+                files.insert(file.standardizedFileURL)
+                let base = file.deletingLastPathComponent()
+                let text = try String(contentsOf: file, encoding: .utf8)
+                let lines = text.replacingOccurrences(of: "\\\r\n", with: "").replacingOccurrences(of: "\\\n", with: "")
+                for line in lines.split(whereSeparator: \.isNewline) where line.first(where: { !$0.isWhitespace }) != "#" {
+                    for token in splitArguments(String(line), shellQuoted: false) {
+                        let option = token.replacingOccurrences(of: "<CFGDIR>", with: base.path)
+                        if option.hasPrefix("@") {
+                            try read(URL(filePath: String(option.dropFirst()), relativeTo: base).absoluteURL)
+                        } else if option.hasPrefix("--config=") {
+                            try read(resolve(String(option.dropFirst("--config=".count)), relativeTo: base))
+                        } else if option.hasPrefix("$"), option.count > 1 {
+                            tail.append(String(option.dropFirst()))
+                        } else {
+                            head.append(option)
+                        }
+                    }
+                }
+            }
+            for file in defaults + configs { try read(file) }
+            // Within a file LLVM expands only --config= and @. Replaying the
+            // separate spelling as a command-line option would load a new file.
+            head = try options(head[...]) { _ in }
+            if linking { remaining += try options(tail[...]) { _ in } }
+            isolateForwardedOutputs(in: &head)
+            isolateForwardedOutputs(in: &remaining)
+            return (head, remaining[...])
+        }
+
+        // Clang tries a versioned target, then its major version and unversioned OS.
+        private static func targetNames(_ driver: [String]) -> [String] {
+            var target: String?
+            var args = driver.makeIterator()
+            while let flag = args.next() {
+                if flag == "-target" { target = args.next() }
+                if flag.hasPrefix("--target=") { target = String(flag.dropFirst("--target=".count)) }
+            }
+            guard let target else { return [] }
+            var parts = target.components(separatedBy: "-")
+            guard parts.count >= 3, let dot = parts[2].firstIndex(of: ".") else { return [target] }
+            let version = parts[2][..<dot].drop { !$0.isNumber }
+            // LLVM canonicalizes the OS name only for the shorter forms.
+            let os = String(parts[2].prefix { !$0.isNumber })
+            parts[2] = os == "macos" ? "macosx" : os
+            let unversioned = parts.joined(separator: "-")
+            parts[2] += version
+            return [target, parts.joined(separator: "-"), unversioned]
+        }
+    }
+
+    static func writeResponseArguments(_ values: some Sequence<String>, to file: URL, syntax: ResponseFileSyntax) throws {
+        // Staging can combine separate -Wl arguments into a single linker
+        // command, including LLVM options for link-time optimization.
+        var arguments = Array(values)
+        isolateForwardedOutputs(in: &arguments, assemblerLog: file.appendingPathExtension("as.log"))
+        let flags = arguments.map { argument in
+            var escaped = argument.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            if syntax == .swiftDriver { escaped = escaped.replacingOccurrences(of: "'", with: "\\'") }
+            return "\"" + escaped + "\""
+        }
+        try flags.joined(separator: "\n").write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    static func responseArguments(_ data: Data, syntax: ResponseFileSyntax) throws -> [String] {
         guard let text = String(data: data, encoding: .utf8), !text.utf8.contains(0) else {
             throw Unsupported.inputDescription
         }
@@ -621,6 +1033,12 @@ struct NativePreviewBuildInputs {
                 return tokens
             }
         }
+        return splitArguments(text, shellQuoted: false)
+    }
+
+    // Swift prints jobs as shell-escaped arguments. A backslash inside
+    // single quotes is literal there, unlike in LLVM response files.
+    static func splitArguments(_ text: String, shellQuoted: Bool) -> [String] {
         var result: [String] = []
         var token = ""
         var quote: Unicode.Scalar?
@@ -632,7 +1050,8 @@ struct NativePreviewBuildInputs {
                 token.unicodeScalars.append(character)
                 escaped = false
                 hasToken = true
-            } else if character == "\\" { escaped = true }
+            } else if character == "\\", !shellQuoted || quote != "'" { escaped = true }
+            else if shellQuoted, character == "#", quote == nil, !hasToken { break }
             else if let current = quote {
                 if character == current { quote = nil }
                 else { token.unicodeScalars.append(character) }

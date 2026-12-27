@@ -10,9 +10,10 @@ private struct HostArguments {
     var developerDirectory: String?
     var artifactsDirectory: String?
     var crashCacheDirectory: String?
-    var maxMessageBytes = 32 * 1024 * 1024
+    var maxMessageBytes = NativeMCPSession.defaultMessageBytes
     var sharesCompilationCache = false
     var includesGUIBridgeTools = false
+    var printSwiftLinkOptions = false
     var help = false
 
     init(_ values: [String]) throws {
@@ -22,6 +23,7 @@ private struct HostArguments {
             index += 1
             if argument == "--help" || argument == "-h" { help = true; continue }
             if argument == "--share-compilation-cache" { sharesCompilationCache = true; continue }
+            if argument == "--print-swift-link-options" { printSwiftLinkOptions = true; continue }
             if argument == "--gui-tool-schemas" { includesGUIBridgeTools = true; continue }
             guard index < values.count else { throw NativeRuntimeError.invalidRequest("Missing value for \(argument)") }
             let value = values[index]
@@ -49,12 +51,18 @@ private enum NativeHostMain {
                     Usage: xcode-mcp-native-host [--developer-dir path] [--artifacts-root path] [--crash-cache-root path] [--max-message-bytes bytes] [--share-compilation-cache]
                     Run from the packaged native host application to provide headless Xcode MCP over STDIO.
                     --gui-tool-schemas is reserved for the HTTP broker, which routes GUI tool execution separately.
+                    --print-swift-link-options prints the selected toolchain’s linker option metadata for the native host.
                     Crash data defaults to ~/Library/Application Support/XcodeMCPKit/CrashCache, independently of temporary request artifacts.
                     """)
                 return
             }
             let developerDirectory = try selectedDeveloperDirectory(arguments)
             let installation = try NativeXcodeInstallation(developerDirectory: developerDirectory)
+            if arguments.printSwiftLinkOptions {
+                let options = try SwiftLinkOptions.read(from: installation)
+                try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(options))
+                return
+            }
             try prepareLoaderEnvironment(installation, sharesCompilationCache: arguments.sharesCompilationCache)
             guard Bundle.main.bundleIdentifier == "com.apple.dt.mcp-server" else {
                 throw NativeRuntimeError.unavailable("Run the packaged XcodeMCPNativeHost.app executable. Use scripts/build-native-host.sh to assemble it.")

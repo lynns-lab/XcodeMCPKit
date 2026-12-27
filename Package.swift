@@ -67,7 +67,7 @@ let package = Package(
         .target(
             name: "XcodeMCPNativeRuntime",
             dependencies: ["XcodeMCPInstallation", "XcodeMCPWire", "XcodeMCPNativeSwiftABI", .product(name: "ABIBridge", package: "ABIBridge"),
-                           .product(name: "MachOKit", package: "MachOKit")],
+                           .product(name: "MachOKit", package: "MachOKit"), .product(name: "MachOArchiveKit", package: "MachOKit")],
             swiftSettings: strictSwiftSettings
         ),
         .executableTarget(

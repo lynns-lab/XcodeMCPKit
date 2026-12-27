@@ -13,7 +13,7 @@ struct NativePreviewProductSignatureTests {
         try Data("support".utf8).write(to: output)
         let support = NativePreviewBuild.Target(moduleName: "Support", buildableName: "Support.dylib", sdkRoot: "iphonesimulator",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", output.path], linkerWorkingDirectory: nil,
-            objectFiles: [], sourceFiles: [], debugDylibEnabled: false, isRunnable: false)
+            objects: [], debugDylibEnabled: false, isRunnable: false)
 
         let before = try await fixture.signature(targets: [fixture.target, support])
 
@@ -160,7 +160,7 @@ struct NativePreviewProductSignatureTests {
             try Data("renderer".utf8).write(to: helper)
             target = NativePreviewBuild.Target(moduleName: "Fixture", buildableName: "Fixture.app", sdkRoot: "iphonesimulator",
                 sdkVariant: nil, architecture: "arm64", linkCommandLine: ["-o", binary.path], linkerWorkingDirectory: nil,
-                objectFiles: [], sourceFiles: [source], debugDylibEnabled: true, isRunnable: true)
+                objects: [(source.appendingPathExtension("o"), [source])], debugDylibEnabled: true, isRunnable: true)
         }
 
         func signature(targets: [NativePreviewBuild.Target]? = nil, inputProducts: Set<URL> = []) async throws -> NativePreviewProductSignature {

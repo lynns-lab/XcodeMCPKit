@@ -25,6 +25,11 @@ final class NativePreviewSession {
         let identifier: String
         let systemVersion: String?
 
+        init(_ destination: NativePreviewDestinations.RunDestination) {
+            identifier = destination.identifier
+            systemVersion = destination.systemVersion
+        }
+
         init(_ build: NativePreviewBuild.Result) {
             identifier = build.destinationIdentifier
             systemVersion = build.systemVersion
@@ -77,8 +82,10 @@ final class NativePreviewSession {
 
     struct Simulator {
         let identifier: String
-        let destination: [String: JSONValue]
+        let destination: SimulatorDestination
         let deviceType: URL
+        let deviceName: String
+        let runtimeIdentifier: String
     }
 
     let directory: URL
@@ -88,13 +95,14 @@ final class NativePreviewSession {
     var additionalProducts: [URL] = []
     var stages: [String: RendererStage] = [:]
     var simulator: Simulator?
-    var simulatorDestination: SimulatorDestination?
     var installedApplications: Set<String> = []
     var metadata: [MetadataKey: MetadataEntry] = [:]
     var activeUIStage: RendererStage?
     var plan: RetainedPlan?
     var inputRevision: UInt64 = 0
+    private var snippetModuleInputs: NativePreviewInputSnapshot?
 
+    var snippetModulesDirectory: URL { directory.appendingPathComponent("SnippetModules", isDirectory: true) }
     var stagesDirectory: URL { directory.appendingPathComponent("Stages", isDirectory: true) }
     var simulatorDeviceSet: URL { directory.appendingPathComponent("Devices", isDirectory: true) }
     var simctlArguments: [String] { ["simctl", "--set", simulatorDeviceSet.path] }
@@ -102,6 +110,25 @@ final class NativePreviewSession {
     init(directory: URL, artifactsRoot: URL) {
         self.directory = directory
         self.artifactsRoot = artifactsRoot
+    }
+
+    // Clang can reuse a module after same-size header edits within one second.
+    // Retain the inputs of earlier snippets, even if the next one omits their imports.
+    func prepareSnippetModules() throws -> Set<URL> {
+        defer { snippetModuleInputs = nil }
+        if let snapshot = snippetModuleInputs, (try? snapshot.matchesCurrentFiles()) == true {
+            return Set(snapshot.roots)
+        }
+        if FileManager.default.fileExists(atPath: snippetModulesDirectory.path) {
+            try FileManager.default.removeItem(at: snippetModulesDirectory)
+        }
+        return []
+    }
+
+    func retainSnippetModules(inputs: Set<URL>, compiledAfter start: Date) async throws {
+        let snapshot = try? await NativePreviewInputSnapshot.capture(roots: Array(inputs))
+        try Task.checkCancellation()
+        if let snapshot, snapshot.predates(start) { snippetModuleInputs = snapshot }
     }
 
     func stop(_ stage: RendererStage, process: NativePreviewProcess) async throws {
@@ -226,43 +253,45 @@ final class NativePreviewSession {
             self.signature = try await NativePreviewProductSignature.make(build: build, source: source, helper: helper,
                 digestCache: self.productDigests)
         } else { self.signature = signature }
-        if let simulator = self.simulator, self.simulatorDestination != SimulatorDestination(build) {
-            _ = try await process.xcrun(self.simctlArguments + ["delete", simulator.identifier])
-            self.simulator = nil
-            self.simulatorDestination = nil
-            self.installedApplications.removeAll()
-        }
+        try await discardSimulatorIfNeeded(for: SimulatorDestination(build), process: process)
+    }
+
+    private func discardSimulatorIfNeeded(for destination: SimulatorDestination, process: NativePreviewProcess) async throws {
+        guard let simulator, simulator.destination != destination else { return }
+        try await resetStages(process: process)
+        _ = try await process.xcrun(simctlArguments + ["delete", simulator.identifier])
+        self.simulator = nil
+    }
+
+    func runSnippet(_ program: NativeCodeSnippet.Program, destination: NativePreviewDestinations.RunDestination,
+                    process: NativePreviewProcess, artifacts: URL) async throws -> String {
+        try await prepareSimulator(destination: SimulatorDestination(destination), process: process)
+        guard let simulator else { throw NativeRuntimeError.unavailable("No Simulator is running for the snippet") }
+        let child = Dictionary(uniqueKeysWithValues: program.environment.map { ("SIMCTL_CHILD_" + $0.key, $0.value) })
+        return try await process.xcrun(simctlArguments + ["spawn", simulator.identifier, program.executable.path],
+            environment: child, retainingLargeLogsIn: artifacts)
     }
 
     func prepareSimulator(destination: NativePreviewDestinations.Destination,
                                   process: NativePreviewProcess) async throws {
         guard destination.previewPlatform?.isSimulator == true else { return }
-        try await prepareSimulator(destination: SimulatorDestination(destination),
-            platformName: destination.platformName, deviceModelName: destination.deviceModelName, process: process)
+        try await prepareSimulator(destination: SimulatorDestination(destination), process: process)
     }
 
-    func prepareSimulator(destination: SimulatorDestination,
-                                  platformName: String?, deviceModelName: String?, process: NativePreviewProcess) async throws {
-        if let simulator = self.simulator, self.simulatorDestination != destination {
-            _ = try await process.xcrun(self.simctlArguments + ["delete", simulator.identifier])
-            self.simulator = nil
-            self.simulatorDestination = nil
-            self.installedApplications.removeAll()
-        }
+    func prepareSimulator(destination: SimulatorDestination, process: NativePreviewProcess) async throws {
+        try await discardSimulatorIfNeeded(for: destination, process: process)
         guard self.simulator == nil else { return }
         // Finish allocation before cancellation cleanup so the session owns every created device.
         let allocation = Task { @MainActor in
-            try await self.createSimulator(destination: destination, platformName: platformName,
-                deviceModelName: deviceModelName, deviceSet: self.simulatorDeviceSet, process: process)
+            try await self.createSimulator(destination: destination, deviceSet: self.simulatorDeviceSet, process: process)
         }
         let simulator = try await allocation.value
         self.simulator = simulator
-        self.simulatorDestination = destination
         _ = try await process.xcrun(self.simctlArguments + ["boot", simulator.identifier])
         _ = try await process.xcrun(self.simctlArguments + ["bootstatus", simulator.identifier, "-b"])
     }
 
-    private func createSimulator(destination: SimulatorDestination, platformName: String?, deviceModelName: String?, deviceSet: URL,
+    private func createSimulator(destination: SimulatorDestination, deviceSet: URL,
                                  process: NativePreviewProcess) async throws -> Simulator {
         let inventoryData = Data(try await process.xcrun(["simctl", "list", "--json"]).utf8)
         guard let inventory = try JSONSerialization.jsonObject(with: inventoryData) as? [String: Any] else {
@@ -282,10 +311,7 @@ final class NativePreviewSession {
         let identifier = try await process.xcrun(["simctl", "--set", deviceSet.path, "create",
             "XcodeMCPPreview-\(UUID().uuidString)", deviceID, runtimeID])
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return Simulator(identifier: identifier,
-            destination: ["identifier": .string(destination.identifier),
-                "platformName": .string(platformName ?? "iOS"),
-                "deviceModelName": .string(deviceModelName ?? selected.1["name"] as? String ?? deviceID),
-                "systemVersion": .string(destination.systemVersion ?? runtimeID)], deviceType: deviceType)
+        return Simulator(identifier: identifier, destination: destination, deviceType: deviceType,
+            deviceName: selected.1["name"] as? String ?? deviceID, runtimeIdentifier: runtimeID)
     }
 }

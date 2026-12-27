@@ -105,16 +105,63 @@ struct NativePreviewProcessTests {
         }
     }
 
+    @Test func oversizedSnippetOutputSurvivesBuildCleanup() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let limit = NativeMCPSession.defaultMessageBytes
+        let result = try await NativePreviewTool.withStagedDirectory(in: fixture.root) { directory in
+            try await fixture.process.run("/bin/dd", ["if=/dev/zero", "bs=1", "count=1", "seek=\(limit)"],
+                outputLog: directory.appendingPathComponent("out.log"), retainingLargeLogsIn: fixture.root)
+        }
+        let saved = fixture.root.appendingPathComponent("out.log")
+        #expect(result.contains(saved.path))
+        #expect(result.contains("\(limit + 1) bytes"))
+        #expect(try saved.resourceValues(forKeys: [.fileSizeKey]).fileSize == limit + 1)
+    }
+
     @Test func cancelledCommandFinishesAfterItsChildExits() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
-        let (task, pid) = try await fixture.startChild(ignoringTermination: false)
+        let log = fixture.root.appendingPathComponent("out.log")
+        let (task, pid) = try await fixture.startChild(ignoringTermination: false, outputLog: log)
+        defer { task.cancel() }
+        // Cancelling must not try to read the output, even if the log has disappeared.
+        try FileManager.default.removeItem(at: log)
         task.cancel()
         do {
             _ = try await task.value
             Issue.record("A cancelled preview command returned success")
         } catch is CancellationError {}
         #expect(kill(pid, 0) == -1)
+    }
+
+    @Test(arguments: [false, true])
+    func cancellationWaitsForDescendantsInAnotherProcessGroup(denyKill: Bool) async throws {
+        let fixture = try Fixture { pid, signal in
+            if denyKill && signal == SIGKILL {
+                errno = EPERM
+                return -1
+            }
+            return kill(pid, signal)
+        }
+        defer { fixture.remove() }
+        let (task, pid) = try await fixture.startChild("""
+            set -m
+            /bin/sh -c 'trap "" TERM; echo $$ > "$1"; exec /bin/sleep 15' child "$1" &
+            wait
+            """)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("A cancelled preview command returned success")
+        } catch is CancellationError {
+            #expect(!denyKill)
+            #expect(kill(pid, 0) == -1)
+        } catch {
+            #expect(denyKill)
+            #expect(String(describing: error).contains("PID \(pid)"))
+            if denyKill { #expect(kill(pid, SIGKILL) == 0) }
+        }
     }
 
     @Test func cancelledCommandThatIgnoresTerminationIsReaped() async throws {
@@ -194,11 +241,14 @@ struct NativePreviewProcessTests {
                                            sendSignal: sendSignal)
         }
 
-        func startChild(ignoringTermination: Bool) async throws -> (Task<String, any Error>, Int32) {
-            let marker = root.appendingPathComponent("pid")
+        func startChild(ignoringTermination: Bool, outputLog: URL? = nil) async throws -> (Task<String, any Error>, Int32) {
             let trap = ignoringTermination ? "trap '' TERM; " : ""
-            let command = trap + #"echo $$ > "$1" && exec /bin/sleep 60"#
-            let task = Task { try await process.run("/bin/sh", ["-c", command, "sh", marker.path]) }
+            return try await startChild(trap + #"echo $$ > "$1" && exec /bin/sleep 60"#, outputLog: outputLog)
+        }
+
+        func startChild(_ command: String, outputLog: URL? = nil) async throws -> (Task<String, any Error>, Int32) {
+            let marker = root.appendingPathComponent("pid")
+            let task = Task { try await process.run("/bin/sh", ["-c", command, "sh", marker.path], outputLog: outputLog) }
             let deadline = ContinuousClock.now.advanced(by: .seconds(5))
             do {
                 // The main actor can resume after the deadline with a ready child.

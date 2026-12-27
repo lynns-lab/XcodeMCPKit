@@ -61,6 +61,7 @@ struct ToolVerifierTests {
     }
 
     @Test(arguments: [
+        ("RunCodeSnippet", ["executionResults": ""]),
         ("RunCodeSnippet", ["error": ["message": "Unknown Error", "summary": ""]]),
         ("DeviceInteractionEndSession", ["userMessage": "Session doesn't exist anymore"]),
         ("LocalizationPlanner", ["stepsFailed": "Catalog sync failed"]),
