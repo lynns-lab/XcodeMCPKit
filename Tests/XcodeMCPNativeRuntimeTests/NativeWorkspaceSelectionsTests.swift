@@ -868,6 +868,37 @@ struct NativeWorkspaceSelectionsTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func theFirstBuildCannotAdoptAReplacementWhileWaitingForADestination(changeScheme: Bool) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        var loading = true
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "BuildProject", requested: nil, in: "w1") { name, arguments in
+                if name == "XcodeListRunDestinations" {
+                    if loading {
+                        loading = false
+                        return ["destinations": .array([])]
+                    }
+                    if changeScheme { workspace.scheme = "Tool" }
+                    workspace.testPlan = "Replacement"
+                }
+                return try await workspace.run(name, arguments)
+            }
+        }
+        let initial = try #require(selections.pendingSelection(in: "w1"))
+        #expect(initial.scheme == "App")
+        #expect(initial.testPlan == "Unit")
+        await #expect(throws: NativeToolExecutionError.self) {
+            try await selections.apply(initial, in: "w1", run: workspace.run)
+        }
+        workspace.scheme = "App"
+        workspace.testPlan = "Unit"
+        workspace.context.project = NSObject()
+        try await selections.apply(initial, in: "w1", run: workspace.run)
+        #expect(selections.cachedSelection(in: "w1")?.destination == "My Mac")
+    }
+
     @Test(arguments: [true, false])
     func reloadingTheSameSchemeCannotReplaceItsReportedChoices(changePlan: Bool) async throws {
         let workspace = Workspace()

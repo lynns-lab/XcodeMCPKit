@@ -195,11 +195,18 @@ final class NativeWorkspaceSelections {
         // Opening a workspace or switching schemes can start resolving a new
         // default. Do not record the temporary absence as the session's choice.
         let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
-        var current = try await currentSelection(in: workspace, run: run, until: deadline)
+        let current = try await currentSelection(in: workspace, run: run, until: deadline)
+        guard waitForDefault else { return current.value }
+        return try await resolveDefault(from: current, in: workspace, run: run, until: deadline)
+    }
+
+    private func resolveDefault(from initial: ActiveSelection, in workspace: String, run: Run,
+                                until deadline: ContinuousClock.Instant) async throws -> NativeWorkspaceSelection {
+        var current = initial
         while current.awaitingDefault {
             // Calls with an absolute path open the workspace each time. Once the
             // initial wait expires, check readiness without repeating that wait.
-            guard waitForDefault, states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else { break }
+            guard states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else { break }
             try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: true)
             current = try await currentSelection(in: workspace, run: run, until: deadline)
         }
@@ -487,9 +494,21 @@ final class NativeWorkspaceSelections {
             if let pending = requested?.pendingDestination, states[workspace]?.pendingDestination != pending {
                 throw NativeToolExecutionError(message: "The workspace changed before Xcode selected a destination. Choose one with XcodeSwitchRunDestination.")
             }
-            let resolved = try await selection(in: workspace, run: run, waitForDefault: destination == .required)
-            if let requested, resolved.scheme != requested.scheme || resolved.testPlan != requested.testPlan {
-                throw NativeToolExecutionError(message: "The scheme or test plan changed while Xcode was loading destinations. Switch the scheme or test plan again.")
+            let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
+            let initial = try await currentSelection(in: workspace, run: run, until: deadline)
+            // A first operation on a listed workspace has no saved choice yet.
+            // Only its destination may change while Xcode resolves the default.
+            let expected = requested ?? initial.value
+            do {
+                let resolved = destination == .required
+                    ? try await resolveDefault(from: initial, in: workspace, run: run, until: deadline)
+                    : initial.value
+                guard resolved.scheme == expected.scheme, resolved.testPlan == expected.testPlan else {
+                    throw NativeToolExecutionError(message: "The scheme or test plan changed while Xcode was loading destinations. Switch the scheme or test plan again.")
+                }
+            } catch {
+                if requested == nil { states[workspace]?.active = initial }
+                throw error
             }
         }
         if destination == .required, states[workspace]?.active?.awaitingDefault == true {
