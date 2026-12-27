@@ -188,7 +188,7 @@ struct NativePreviewBuildInputs {
             if ["-MJ", "-MF", "-MT", "-MQ", "-dsym-dir", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
                 "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-",
                 "-fdiagnostics-add-output=", "-dump-minimization-hints=", "-fthin-link-bitcode=", "-fmodule-output=", "-fmodules-cache-path=",
-                "--emit-source-metadata=", "--source-metadata-list=", "--symbol-graph-dir=",
+                "-fverify-debuginfo-preserve-export=", "--emit-source-metadata=", "--source-metadata-list=", "--symbol-graph-dir=",
                 "-coverage-notes-file=", "-coverage-data-file="].contains(where: option.hasPrefix) {
                 return 0
             }

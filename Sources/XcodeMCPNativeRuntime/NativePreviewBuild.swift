@@ -806,6 +806,7 @@ final class NativePreviewBuild {
             guard flag.hasPrefix("-") else { return false }
             switch flag.prefix(while: { $0 != "=" }) {
             case "-fsanitize", "-fno-sanitize", "-fsanitize-coverage", "-fno-sanitize-coverage",
+                 "-fsanitize-trap", "-fno-sanitize-trap", "-fsanitize-undefined-trap-on-error", "-fno-sanitize-undefined-trap-on-error",
                  "-fsanitize-link-runtime", "-fno-sanitize-link-runtime",
                  "-fsanitize-minimal-runtime", "-fno-sanitize-minimal-runtime", "-shared-libsan", "-static-libsan",
                  "-coverage", "--coverage", "-fprofile-arcs", "-fno-profile-arcs", "-fprofile-instr-generate",

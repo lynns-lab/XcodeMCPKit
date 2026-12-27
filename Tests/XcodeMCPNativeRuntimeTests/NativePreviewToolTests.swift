@@ -741,12 +741,14 @@ struct NativePreviewToolTests {
         let target = NativePreviewBuild.Target(moduleName: "Host", buildableName: "Host", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["clang", "-Wl,-image_suffix,_debug,-force_load,libCore.a",
+                "-Xclang", "-fverify-debuginfo-preserve", "-Xclang", "-fverify-debuginfo-preserve-export=Verify.json",
                 "-Xclang", "-split-dwarf-output", "-Xclang", "Original.dwo"],
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: true)
         #expect(try target.linksProduct(at: archive))
         let staged = try NativePreviewStaging.stagedLinkCommand(target, arguments: target.linkedInputs().driverArguments,
             output: root.appendingPathComponent("Staged"), directory: root) { $0 == archive.path ? "Replacement.a" : $0 }
         #expect(!staged.contains("Original.dwo"))
+        #expect(!staged.contains { $0.contains("Verify.json") })
         #expect(try target.linkedInputs(in: staged).files.map(\.lastPathComponent) == ["Replacement.a"])
         try Data().write(to: root.appendingPathComponent("libCore_debug.dylib"))
         var library = target
@@ -2090,7 +2092,7 @@ struct NativePreviewToolTests {
             implicit.linkCommandLine.removeAll { $0 == linked.path }
             implicit.linkCommandLine += ["-L", root.path]
             var optedOut = host
-            optedOut.linkCommandLine.append("-fno-sanitize=address")
+            optedOut.linkCommandLine += ["-fno-sanitize=address", "-fsanitize=undefined", "-fsanitize-trap=undefined"]
             // A second product describes the same object. Its settings must
             // not replace the provider when the host links that object directly.
             var direct = host
@@ -2216,6 +2218,10 @@ struct NativePreviewToolTests {
                 let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
                     let program = try await snippet.build(source: swift, selection: context,
                         platform: .macOS, directory: directory, session: session, process: process)
+                    if context.host.linkCommandLine == optedOut.linkCommandLine {
+                        let libraries = try await process.xcrun(["otool", "-L", program.executable.path])
+                        #expect(!libraries.contains("libclang_rt.ubsan"))
+                    }
                     return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
                 }
                 #expect(output == "registered\n\(expected)\n")
