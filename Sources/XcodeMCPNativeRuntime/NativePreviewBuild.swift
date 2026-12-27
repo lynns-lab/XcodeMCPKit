@@ -365,7 +365,7 @@ final class NativePreviewBuild {
         }
 
         static func libraryFile(name: String, framework: Bool, in searchPaths: [(framework: Bool, url: URL)],
-                                dylibsFirst: Bool, imageSuffixes: [String]) -> URL? {
+                                dylibsFirst: Bool, imageSuffixes: [String], staticArchive: Bool = false) -> URL? {
             let paths = searchPaths.lazy.filter { $0.framework == framework }
             // ld tries the suffixes within each directory and library kind.
             // A plain dylib precedes a suffixed archive in the same directory.
@@ -379,6 +379,10 @@ final class NativePreviewBuild {
                 }
                 let stem = "\(base).framework/\(base)"
                 groups = [variants.flatMap { [stem + $0 + ".tbd", stem + $0] }]
+            } else if staticArchive {
+                // libtool -static merges lib<name>.a even when a dylib or
+                // text stub appears earlier in the library search path.
+                groups = [["lib\(name).a"]]
             } else if name.hasSuffix(".o") {
                 groups = [variants.map { String(name.dropLast(2)) + $0 + ".o" }]
             } else {
@@ -402,24 +406,33 @@ final class NativePreviewBuild {
             // Darwin Clang inserts LIBRARY_PATH after driver -L and -Xarch
             // arguments and before the ordinary inputs forwarded to ld.
             var effective = driverArguments
-            if !inheritedLibraryPaths.isEmpty, let driver = driverArguments.first,
-               !Self.linkTools.contains(URL(filePath: driver.value).lastPathComponent) {
+            let driver = driverArguments.first.map { URL(filePath: $0.value).lastPathComponent }
+            let usesClang = driver.map { !Self.linkTools.contains($0) } ?? false
+            if !inheritedLibraryPaths.isEmpty, usesClang {
                 let firstInput = driverArguments.dropFirst().firstIndex { $0.destination != .architectureLinker }
                 let inherited = inheritedLibraryPaths.map { LinkArgument("-L" + $0, .linker) }
                 effective.insert(contentsOf: inherited, at: firstInput ?? effective.endIndex)
             }
-            let arguments = Self.linkerOrder(effective).map { effective[$0] }
+            let arguments = Self.linkerOrder(effective).map { index in
+                var argument = effective[index]
+                // Clang uses the original spelling to select the source language,
+                // but sends -ObjC to ld for both Objective-C and Objective-C++.
+                if usesClang, argument.value == "-ObjC++", argument.destination == .driver || argument.destination == .clang {
+                    argument.value = "-ObjC"
+                }
+                return argument
+            }
             let command = arguments.map(\.value)
             var items: [LinkInput] = []
             let searchPaths = searchPaths(in: command).map { (framework: $0.argument != "-L", url: $0.url) }
             let searchMode = command.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
             let suffixes = Self.imageSuffixes(in: command)
+            let staticArchive = driver == "libtool" && command.contains("-static")
             // Darwin Clang interprets -lstdc++ as a request for the selected
             // C++ runtime. Options sent straight to ld always name a library.
             func usesLibcXX(at index: Int) -> Bool {
                 let destination = arguments[index].destination
-                guard destination == .driver || destination == .clang,
-                      !Self.linkTools.contains(URL(filePath: command[0]).lastPathComponent) else { return false }
+                guard usesClang, destination == .driver || destination == .clang else { return false }
                 var libcXX = true
                 for option in arguments.dropFirst() where option.destination == .driver || option.destination == .clang {
                     if Self.noStandardLibraries.contains(option.value) { return false }
@@ -429,7 +442,8 @@ final class NativePreviewBuild {
             }
             func library(_ option: String, _ name: String) -> LinkInput {
                 let file = Self.libraryFile(name: name, framework: Self.frameworkOptions.contains(option),
-                    in: searchPaths, dylibsFirst: searchMode == "-search_dylibs_first", imageSuffixes: suffixes)
+                    in: searchPaths, dylibsFirst: searchMode == "-search_dylibs_first", imageSuffixes: suffixes,
+                    staticArchive: staticArchive)
                 return .library(LinkedLibrary(option: option, name: name, file: file))
             }
             func fileInput(_ file: URL, option: String? = nil) -> LinkInput {

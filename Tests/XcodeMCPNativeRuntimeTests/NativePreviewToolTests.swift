@@ -118,6 +118,7 @@ struct NativePreviewToolTests {
             """.write(to: generated, atomically: true, encoding: .utf8)
             try "func extraValue() -> Int32 { bridgeValue() }".write(to: extra, atomically: true, encoding: .utf8)
             link = ["swiftc", object.path, "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-parse-as-library",
+                "-Xlinker", "-stack_size", "-Xlinker", "0x2000000",
                 "-explicit-module-build", "-module-cache-path", records.path, "-driver-force-response-files", "-explicit-auto-linking",
                 "-Xfrontend", "-Xllvm", "-Xfrontend", "-save-ir=" + records.appendingPathComponent("Link.ll").path,
                 "-import-objc-header", bridge.path, "-Xclang-linker", implementation.path, "-l", "stdc++",
@@ -157,8 +158,14 @@ struct NativePreviewToolTests {
                 "-enable-upcoming-feature", "InternalImportsByDefault", "-filelist", fileList.lastPathComponent,
                 "-primary-filelist", "Primary", "-output-filelist", "Outputs"]
             let base = root.appendingPathComponent("Base.c")
-            try "extern int preview_fixture_value(void), generated_value(void); int base(void) { return preview_fixture_value() + generated_value() - 42; }"
-                .write(to: base, atomically: true, encoding: .utf8)
+            try """
+            #include <pthread.h>
+            extern int preview_fixture_value(void), generated_value(void);
+            int base(void) {
+                if (pthread_get_stacksize_np(pthread_self()) != 0x2000000) return -1;
+                return preview_fixture_value() + generated_value() - 42;
+            }
+            """.write(to: base, atomically: true, encoding: .utf8)
             let autolink = ["-c", base.path, "-fsanitize-coverage=trace-pc-guard", "-Xclang", "--linker-option=-lSupport"]
             for (name, options) in [("Base", autolink), ("Merged", ["-r", "-nostdlib", root.appendingPathComponent("Base.o").path])] {
                 let command = ["clang", "-target", NativePreviewPlatform.macOS.triple] + options + ["-o", root.appendingPathComponent(name + ".o").path]
@@ -348,14 +355,16 @@ struct NativePreviewToolTests {
         """.utf8).write(to: source)
         let plugin = root.appendingPathComponent("Plugin")
         let client = explicitClient ? "Allowed" : plugin.lastPathComponent
-        let library = root.appendingPathComponent("libIncrement.dylib")
+        // The toolchain also ships libPlaygrounds. This target searches its own directory first.
+        let library = root.appendingPathComponent("libPlaygrounds.dylib")
         try await compilePreviewLibrary(at: library, value: 2, platform: .macOS, installName: library.path, allowedClient: client)
         try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", library.path])
         let member = root.appendingPathComponent("Plugin.o")
         let compile = [frontend, "-frontend", "-c", "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk,
                        "-module-name", "Plugin", "-parse-as-library", "-primary-file", source.path, "-o", member.path]
         _ = try await process.run(frontend, Array(compile.dropFirst()), directory: root)
-        let bundle = clang + ["-bundle", "-Wl,-bundle_loader," + loader.path, member.path, library.path, "-o", plugin.path]
+        let bundle = clang + ["-bundle", "-Wl,-bundle_loader," + loader.path, member.path,
+                              "-L", root.path, "-lPlaygrounds", "-o", plugin.path]
             + (explicitClient ? ["-Wl,-client_name," + client] : [])
         _ = try await process.xcrun(["--sdk", "macosx"] + bundle)
         let target = NativePreviewBuild.Target(moduleName: "Plugin", buildableName: "Plugin", sdkRoot: "macosx",
@@ -729,6 +738,10 @@ struct NativePreviewToolTests {
             output: root.appendingPathComponent("Staged"), directory: root) { $0 == archive.path ? "Replacement.a" : $0 }
         #expect(!staged.contains("Original.dwo"))
         #expect(try target.linkedInputs(in: staged).files.map(\.lastPathComponent) == ["Replacement.a"])
+        try Data().write(to: root.appendingPathComponent("libCore_debug.dylib"))
+        var library = target
+        library.linkCommandLine = ["libtool", "-static", "-L", root.path, "-lCore_debug", "-o", "libMerged.a"]
+        #expect(try library.linkedInputs().files == [archive])
     }
 
     @Test func forcedArchiveInputsFollowDarwinClangLinkOrder() throws {
@@ -778,6 +791,10 @@ struct NativePreviewToolTests {
         #expect(try !linksRuntime(["-fobjc-arc", "-fno-objc-arc"]))
         #expect(try linksRuntime(["-fobjc-link-runtime", "-fno-objc-arc"]))
         #expect(try !linksRuntime(["-fobjc-arc", "-nodefaultlibs"]))
+        let direct = try target.linkedInputs(in: target.linkCommandLine + ["-ObjC++"])
+        #expect(direct.arguments.map(\.value).contains("-ObjC"))
+        let forwarded = try target.linkedInputs(in: target.linkCommandLine + ["-Wl,-ObjC++"])
+        #expect(!forwarded.arguments.map(\.value).contains("-ObjC"))
     }
 
     @Test(arguments: ["/usr/bin/false", "/usr/bin/true"])

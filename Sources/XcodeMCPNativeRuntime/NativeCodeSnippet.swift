@@ -1207,7 +1207,8 @@ struct NativeCodeSnippet: Decodable {
                     arguments.append("-export_dynamic")
                 } else if flag == "-final_output", flags.indices.contains(index + 1) {
                     finalOutput = flags[index + 1]
-                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-image_suffix", "-sectalign", "-client_name",
+                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-image_suffix",
+                           "-sectalign", "-client_name", "-stack_size", "-stack_addr",
                            "-add_empty_section", "-rename_section", "-rename_segment"].contains(flag) {
                     let end = index + NativePreviewBuild.Target.nonInputOperandCount(for: flag)
                     if flags.indices.contains(end) { arguments += flags[index...end] }
@@ -1353,9 +1354,13 @@ struct NativeCodeSnippet: Decodable {
         if let finalOutput { arguments += ["-final_output", finalOutput] }
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
         arguments += ["-e", "_" + entry, "-headerpad_max_install_names"]
-        // Swift expands its response files before starting Clang. Pass the file
-        // through both drivers so only ld expands the full list of inputs.
+        // Keep the launcher's object after the Swift driver exits. Clang's
+        // printed job supplies the SDK, target and runtime libraries for ld.
+        let map = directory.appendingPathComponent("Driver.json")
+        let object = directory.appendingPathComponent("Driver.o")
+        try JSONEncoder().encode([driver.path: ["object": object.path]]).write(to: map)
         let response = directory.appendingPathComponent("Link.rsp")
+        let marker = "@" + response.lastPathComponent
         let trace = directory.appendingPathComponent("Link.log")
         let hasDependencies = !target.dependencies.isEmpty || selection.dependencyTargets.contains { candidate in
             candidate.outputURL != target.outputURL && candidate.outputURL != selection.host.outputURL
@@ -1391,7 +1396,9 @@ struct NativeCodeSnippet: Decodable {
         func linkFailure(_ diagnostic: String) -> NativeRuntimeError {
             .invocation(([diagnostic] + traceFailures).joined(separator: "\n"))
         }
-        driverArguments += ["-Xclang-linker", "-Wl,@" + response.lastPathComponent, "-o", executable.path]
+        driverArguments += ["-output-file-map", map.path, "-Xclang-linker", "-###",
+                            "-Xclang-linker", "-Wl," + marker, "-o", executable.path]
+        var plannedLink: [String]?
         while true {
             let prefix = try replacement.namedInputSearchFlags(aliases: archiveNames, products: products, paths: imagePaths, flags: arguments)
             var linkArguments = arguments
@@ -1403,18 +1410,33 @@ struct NativeCodeSnippet: Decodable {
                 linkArguments.append(supplementalArchive.path)
                 if !hasDependencies { linkArguments.append("-why_load") }
             }
-            try NativePreviewBuildInputs.writeResponseArguments(prefix + linkArguments, to: response, syntax: .llvmGNU)
-            var command = driverArguments
-            if !sanitizers.isEmpty {
-                // Only the selected code needs instrumentation. Ask Clang to link
-                // its runtimes before applying the app's explicit overrides.
-                command.insert(contentsOf: ["-Xclang-linker", "-fsanitize=" + sanitizers.joined(separator: ",")], at: runtimeIndex)
-            }
-            do {
-                // The response file already includes inherited directories in
-                // their original order. Clang would put them before the file.
+            if plannedLink == nil {
+                var command = driverArguments
+                if !sanitizers.isEmpty {
+                    command.insert(contentsOf: ["-Xclang-linker", "-fsanitize=" + sanitizers.joined(separator: ",")], at: runtimeIndex)
+                }
+                // The original inputs already include LIBRARY_PATH in Clang's order.
+                let plan = directory.appendingPathComponent("Driver.log")
                 _ = try await process.run("/usr/bin/xcrun", command, environment: ["LIBRARY_PATH": ""],
-                    directory: directory, errorLog: trace)
+                    directory: directory, errorLog: plan)
+                let output = try String(contentsOf: plan, encoding: .utf8)
+                plannedLink = output.split(whereSeparator: \.isNewline).lazy
+                    .map { NativePreviewBuildInputs.splitArguments(String($0), shellQuoted: false) }
+                    .first { $0.first?.hasSuffix("/ld") == true && $0.contains(marker) }
+            }
+            var linker = plannedLink ?? []
+            // swiftc puts its runtime directories first. A Clang project can
+            // search its own libraries before those with the same SDK names.
+            if NativePreviewBuildInputs.ResponseFileSyntax.driver(selection.host.linkCommandLine) != .swiftDriver {
+                linkArguments += linker.filter { $0.hasPrefix("-L") }
+                linker.removeAll { $0.hasPrefix("-L") }
+            }
+            guard let index = linker.firstIndex(of: marker) else {
+                throw NativePipelineRequired(reason: "The compiler did not return the snippet's linker command.")
+            }
+            linker.replaceSubrange(index...index, with: prefix + linkArguments)
+            do {
+                try await process.runCompiler(linker, responseFile: response, directory: directory, errorLog: trace)
                 if let file = supplementalArchive {
                     let log = String(decoding: try Data(contentsOf: trace), as: UTF8.self)
                     var loads: [ArchiveLoad] = []
@@ -1455,6 +1477,7 @@ struct NativeCodeSnippet: Decodable {
                     sanitizers.append(runtime)
                 }
                 guard (searchPaths.count, sanitizers.count) != previous else { throw linkFailure(diagnostic) }
+                if sanitizers.count != previous.1 { plannedLink = nil }
             }
         }
     }
