@@ -12,16 +12,17 @@ final class NativePreviewTool {
     private let builder: NativePreviewBuild
     private let definitions: NativePreviewDefinitions
     private let destinations: NativePreviewDestinations
-    private let projectInputs = NativePreviewProjectInputs()
+    private let projectInputs: NativePreviewProjectInputs
     private var operations: [UUID: (request: URL?, task: Task<Void, Never>)] = [:]
     private var sessions: [String: NativePreviewSession] = [:]
     private let renderQueue = NativePreviewRenderQueue()
     let snapshotImages = SnapshotImages()
     private var renders: [UUID: (workspace: String, task: Task<JSONValue, any Error>)] = [:]
 
-    init(installation: NativeXcodeInstallation,
+    init(installation: NativeXcodeInstallation, projectInputs: NativePreviewProjectInputs = NativePreviewProjectInputs(),
          snippetResultType: Int = UserDefaults.standard.integer(forKey: "IDERunCodeSnippetActionResultType")) {
         self.installation = installation
+        self.projectInputs = projectInputs
         // Xcode chooses the last (1) or all (2) playground results when it
         // publishes the action. Only its own evaluator collects these values.
         usesPlaygroundResults = snippetResultType == 1 || snippetResultType == 2

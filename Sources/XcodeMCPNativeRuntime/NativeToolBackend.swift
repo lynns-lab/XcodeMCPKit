@@ -11,18 +11,21 @@ package struct NativeToolContext: Sendable {
     package let artifactsRoot: URL
     package let crashCacheRoot: URL
     package let conversationID: String
+    /// A directly launched host has one session and no broker to retain its choices.
+    let isStandalone: Bool
     /// The calling session's selection for a headless workspace operation.
     package let selection: NativeWorkspaceSelection?
     package let executionResource: NativeExecutionResource
     let executionScope: NativeExecutionOperations.Scope
 
-    package init(artifactsDirectory: URL, artifactsRoot: URL, conversationID: String,
+    package init(artifactsDirectory: URL, artifactsRoot: URL, conversationID: String, isStandalone: Bool = true,
                  selection: NativeWorkspaceSelection? = nil,
                  executionResource: NativeExecutionResource = NativeExecutionResource(), crashCacheRoot: URL? = nil) {
         self.artifactsDirectory = artifactsDirectory
         self.artifactsRoot = artifactsRoot
         self.crashCacheRoot = crashCacheRoot ?? artifactsRoot.appendingPathComponent("CrashCache", isDirectory: true)
         self.conversationID = conversationID
+        self.isStandalone = isStandalone
         self.selection = selection
         self.executionResource = executionResource
         executionScope = NativeExecutionOperations.Scope()
@@ -71,9 +74,10 @@ package final class NativeXcodeBackend: NativeToolBackend {
     private let workspaces: NativeWorkspaceRegistry
     private let crashTools: NativeCrashTools
     private let previewTool: NativePreviewTool
-    private let selections = NativeWorkspaceSelections()
-    /// The headless workspace of each running request, by its artifacts directory.
-    private var requestWorkspaces: [URL: (identifier: String, reportsSelection: Bool, finished: Bool)] = [:]
+    private let selections: NativeWorkspaceSelections
+    /// A request starts with no action to finish or abandon. Once the action starts,
+    /// reportsSelection records whether its result carries the session's selection.
+    private var requestWorkspaces: [URL: (identifier: String, schemeName: String?, reportsSelection: Bool?)] = [:]
     private var actions: [String: NativeActionClass] = unsafe [:]
     private var tools: [String: NativeTool] = [:]
     private var previewBuildInvalidations: [URL: String?] = [:]
@@ -87,8 +91,9 @@ package final class NativeXcodeBackend: NativeToolBackend {
         selection = try await NativeToolSelection(installation: installation)
         scope = try await NativeWorkspaceScope(installation: installation)
         workspaces = try await NativeWorkspaceRegistry(installation: installation)
+        selections = NativeWorkspaceSelections(context: workspaces.selectionContext)
         crashTools = NativeCrashTools(installation: installation)
-        previewTool = NativePreviewTool(installation: installation)
+        previewTool = NativePreviewTool(installation: installation, projectInputs: workspaces.projectInputs)
         try testableStateNoticeGuard.checkFailure()
     }
 
@@ -176,8 +181,8 @@ package final class NativeXcodeBackend: NativeToolBackend {
             do {
                 try await workspaces.closeRemovedWorkspaces(request: context.artifactsDirectory)
                 let registered = try workspaces.registeredIdentifiers()
-                try await previewTool.retainWorkspaces(registered)
                 selections.retain(registered)
+                try await previewTool.retainWorkspaces(registered)
             }
             catch { NativeErrorPresentation.reportBackground("Native workspace cleanup failed: \(error)") }
             try Task.checkCancellation()
@@ -210,14 +215,17 @@ package final class NativeXcodeBackend: NativeToolBackend {
         if tool.workspaceScoped, case .string(let identifier) = arguments["workspaceIdentifier"] {
             try await workspaces.prepareDebugger(for: identifier)
         }
+        var reportsSelection: Bool?
         if tool.acceptsWorkspaceIdentifier, case .string(let identifier) = arguments["workspaceIdentifier"] {
-            requestWorkspaces[context.artifactsDirectory] = (identifier, false, false)
+            // XcodeSwitchScheme returns only the short name, even for a qualified request.
+            let schemeName = NativeWorkspaceSelection.string(arguments["schemeName"])
+            requestWorkspaces[context.artifactsDirectory] = (identifier, schemeName, nil)
             // The request holds the workspace's execution permit, so no other session's operation
             // runs between applying this session's selection and the action.
-            let reportsSelection = try await selections.prepare(
-                for: name, requested: context.selection, in: identifier
+            let requested = requestedSelection(in: identifier, context: context)
+            reportsSelection = try await selections.prepare(
+                for: name, requested: requested, in: identifier
             ) { [self] tool, arguments in try await runInternal(tool, arguments: arguments, context: context) }
-            requestWorkspaces[context.artifactsDirectory]?.reportsSelection = reportsSelection
         }
         try Task.checkCancellation()
         arguments["temporaryArtifactsPath"] = .string(context.artifactsDirectory.path)
@@ -225,12 +233,14 @@ package final class NativeXcodeBackend: NativeToolBackend {
         if isPreview { arguments = NativePreviewTool.prepareArguments(arguments) }
         let input = try JSONSerialization.data(withJSONObject: arguments.mapValues(\.foundationObject))
         if let kind = NativeCrashTools.Kind(rawValue: name) {
+            requestWorkspaces[context.artifactsDirectory]?.reportsSelection = reportsSelection
             return try crashTools.execute(kind, input: input, context: context)
         }
         guard let action = unsafe actions[name] else {
             throw NativeRuntimeError.invalidRequest("Unknown native tool '\(name)'")
         }
         if isPreview || name == "RunCodeSnippet" {
+            requestWorkspaces[context.artifactsDirectory]?.reportsSelection = reportsSelection
             let native: @MainActor @Sendable () async throws -> AsyncStream<Data> = { [self] in
                 guard let action = unsafe actions[name] else {
                     throw NativeRuntimeError.invalidRequest("Unknown native tool '\(name)'")
@@ -246,7 +256,13 @@ package final class NativeXcodeBackend: NativeToolBackend {
             return try unsafe await previewTool.execute(inputType: scope.inputType(for: action), input: input,
                 artifactsRoot: context.artifactsRoot, request: context.artifactsDirectory, outputSchema: outputSchema, native: native)
         }
-        return try unsafe await bridge.execute(action: action, input: input, context: context)
+        let updates = try unsafe await bridge.execute(action: action, input: input, context: context)
+        requestWorkspaces[context.artifactsDirectory]?.reportsSelection = reportsSelection
+        return updates
+    }
+
+    private func requestedSelection(in workspace: String, context: NativeToolContext) -> NativeWorkspaceSelection? {
+        context.selection ?? (context.isStandalone ? selections.standaloneSelection(in: workspace) : nil)
     }
 
     private static func bypassesCrashWorkspace(_ name: String, arguments: [String: JSONValue]) -> Bool {
@@ -267,26 +283,36 @@ package final class NativeXcodeBackend: NativeToolBackend {
             try await runInternal(tool, arguments: arguments, context: context)
         }
         let selection: NativeWorkspaceSelection?
+        let workspace: String
         // Opening or creating a workspace runs under its permit or exclusively in the process, so
         // the new workspace's selection can be read for the session that opened it.
-        if name == "XcodeOpenWorkspace" || name == "XcodeNewProject" {
+        let opening = name == "XcodeOpenWorkspace" || name == "XcodeNewProject"
+        if opening {
             guard case .object(let fields)? = output,
                   let identifier = NativeWorkspaceSelection.string(fields["workspaceIdentifier"]) else { return [:] }
-            do { selection = try await selections.selection(in: identifier, run: run) }
-            catch {
-                // The session must choose its selection before its operations run.
-                NativeErrorPresentation.reportBackground("Reading the workspace's selection failed: \(error)")
-                selection = .unknown
+            workspace = identifier
+            selection = await selections.selectionAfterChange(in: identifier,
+                reportedScheme: NativeWorkspaceSelection.string(fields["activeScheme"]), run: run)
+        } else if let request = requestWorkspaces.removeValue(forKey: context.artifactsDirectory) {
+            workspace = request.identifier
+            let requested = requestedSelection(in: workspace, context: context)
+            if let reportsSelection = request.reportsSelection {
+                var fields: [String: JSONValue]?
+                if case .object(let object)? = output { fields = object }
+                selection = await selections.finish(
+                    name, changesWorkspace: tools[name]?.requiresPreviewBuildInvalidation ?? true, output: fields,
+                    reportsSelection: reportsSelection, requested: requested, requestedScheme: request.schemeName,
+                    in: workspace, run: run)
+            } else {
+                // A workspace found via XcodeListWorkspaces has no session choice
+                // until its first request, which may itself time out during discovery.
+                selection = requested == nil ? selections.pendingSelection(in: workspace) : nil
             }
-        } else if let request = requestWorkspaces[context.artifactsDirectory] {
-            requestWorkspaces[context.artifactsDirectory]?.finished = true
-            var fields: [String: JSONValue]?
-            if case .object(let object)? = output { fields = object }
-            selection = await selections.finish(
-                name, changesWorkspace: tools[name]?.requiresPreviewBuildInvalidation ?? true, output: fields,
-                reportsSelection: request.reportsSelection, in: request.identifier, run: run)
         } else {
             return [:]
+        }
+        if context.isStandalone, let selection {
+            selections.recordStandaloneSelection(selection, in: workspace, opening: opening)
         }
         return selection.map { [NativeWorkspaceSelection.metadataKey: $0.json] } ?? [:]
     }
@@ -345,7 +371,7 @@ package final class NativeXcodeBackend: NativeToolBackend {
     package func finishExecution(_ name: String, context: NativeToolContext, outcome: NativeToolOutcome) async throws {
         defer {
             workspaces.endExecution(request: context.artifactsDirectory)
-            if let request = requestWorkspaces.removeValue(forKey: context.artifactsDirectory), !request.finished {
+            if let request = requestWorkspaces.removeValue(forKey: context.artifactsDirectory), request.reportsSelection != nil {
                 selections.abandon(name, changesWorkspace: tools[name]?.requiresPreviewBuildInvalidation ?? true,
                                    in: request.identifier)
             }
