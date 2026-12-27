@@ -304,6 +304,7 @@ final class NativeWorkspaceSelections {
         }
         if Self.switchTools.contains(tool) {
             // Even a failed switch can change the workspace while a default is pending.
+            let pendingBeforeSwitch = states[workspace]?.pendingDestination
             states[workspace]?.pendingDestination = nil
             guard let output else { return applied }
             // When only the scheme could be restored, record the explicit change
@@ -343,13 +344,16 @@ final class NativeWorkspaceSelections {
                 if tool == "XcodeSwitchTestPlan",
                    let plan = NativeWorkspaceSelection.string(output["activeTestPlanPath"])
                     ?? NativeWorkspaceSelection.string(output["activeTestPlanName"]) {
-                    if var previous = applied ?? recovering, previous.pendingDestination == nil || recovering != nil {
+                    // Only a still-current observation may adopt the default that
+                    // appeared during this switch. An intervening client must not
+                    // supply the destination merely by selecting the same scheme.
+                    if var previous = applied ?? recovering,
+                       previous.pendingDestination == nil || previous.pendingDestination != pendingBeforeSwitch {
                         previous.testPlan = plan
                         try await restore(previous, in: workspace, run: run, until: deadline,
                                           ignoring: recovering == nil ? [] : [\.destination])
                         return previous
                     }
-                    // A switch invalidates the previous pending observation.
                     let selected = try await selection(in: workspace, run: run)
                     if let name = NativeWorkspaceSelection.string(output["schemeName"]), name != states[workspace]?.active?.schemeName {
                         return .unknown

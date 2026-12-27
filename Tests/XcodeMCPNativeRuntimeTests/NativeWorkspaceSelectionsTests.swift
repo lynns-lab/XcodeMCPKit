@@ -417,17 +417,28 @@ struct NativeWorkspaceSelectionsTests {
         #expect(next.destination == "My Mac")
     }
 
-    @Test func aFirstPlanSwitchCanOutliveDestinationDiscovery() async throws {
+    @Test(arguments: [false, true])
+    func aPlanSwitchCanOutliveDestinationDiscovery(planRemoved: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections(destinationTimeout: .zero)
-        let reports = try await selections.prepare(for: "XcodeSwitchTestPlan", requested: nil, in: "w1") { tool, arguments in
+        let loading: NativeWorkspaceSelections.Run = { tool, arguments in
             if tool == "XcodeListRunDestinations" { return ["totalDestinations": .number(.int(0))] }
             return try await workspace.run(tool, arguments)
         }
+        var requested: NativeWorkspaceSelection?
+        if planRemoved {
+            requested = try await selections.selection(in: "w1", run: loading)
+            workspace.context.project = NSObject()
+            workspace.testPlan = "New Default"
+        }
+        let reports = try await selections.prepare(for: "XcodeSwitchTestPlan", requested: requested, in: "w1",
+                                                   run: planRemoved ? workspace.run : loading)
         workspace.testPlan = "Integration"
         let applied = await selections.finish("XcodeSwitchTestPlan", changesWorkspace: true,
-            output: ["activeTestPlanName": .string("Integration")], reportsSelection: reports, in: "w1", run: workspace.run)
+            output: ["activeTestPlanName": .string("Integration")], reportsSelection: reports,
+            requested: requested, in: "w1", run: workspace.run)
         #expect(applied == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Integration"))
+        #expect(try await selections.prepare(for: "BuildProject", requested: applied, in: "w1", run: workspace.run))
     }
 
     @Test(arguments: [false, true])
