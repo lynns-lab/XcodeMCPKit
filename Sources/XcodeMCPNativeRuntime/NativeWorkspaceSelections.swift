@@ -180,15 +180,19 @@ final class NativeWorkspaceSelections {
         states[workspace, default: WorkspaceState()].standalone = selection
     }
 
-    func selectionAfterChange(in workspace: String, run: Run) async -> NativeWorkspaceSelection {
+    func selectionAfterChange(in workspace: String, reportedScheme: String? = nil, run: Run) async -> NativeWorkspaceSelection {
         beginRequest(in: workspace)
-        do { return try await selection(in: workspace, run: run) }
+        let selected: NativeWorkspaceSelection
+        do { selected = try await selection(in: workspace, run: run) }
         catch {
             if !Task.isCancelled, !(error is CancellationError) {
                 NativeErrorPresentation.reportBackground("Reading the workspace's selection failed: \(error)")
             }
-            return pendingSelection(in: workspace) ?? .unknown
+            selected = pendingSelection(in: workspace) ?? .unknown
         }
+        if let reportedScheme, reportedScheme != selected.scheme,
+           reportedScheme != states[workspace]?.active?.schemeName { return .unknown }
+        return selected
     }
 
     func selection(in workspace: String, run: Run, waitForDefault: Bool = true) async throws -> NativeWorkspaceSelection {
@@ -197,18 +201,22 @@ final class NativeWorkspaceSelections {
         let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
         let current = try await currentSelection(in: workspace, run: run, until: deadline)
         guard waitForDefault else { return current.value }
-        return try await resolveDefault(from: current, in: workspace, run: run, until: deadline)
+        return try await discoverDestinations(from: current, in: workspace, run: run, until: deadline, needsDefault: true)
     }
 
-    private func resolveDefault(from initial: ActiveSelection, in workspace: String, run: Run,
-                                until deadline: ContinuousClock.Instant) async throws -> NativeWorkspaceSelection {
+    private func discoverDestinations(from initial: ActiveSelection, in workspace: String, run: Run,
+                                      until deadline: ContinuousClock.Instant, needsDefault: Bool) async throws -> NativeWorkspaceSelection {
         var current = initial
-        while current.awaitingDefault {
+        while needsDefault ? current.awaitingDefault : current.awaitingCandidates {
             // Calls with an absolute path open the workspace each time. Once the
             // initial wait expires, check readiness without repeating that wait.
             guard states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else { break }
-            try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: true)
+            try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: needsDefault)
             current = try await currentSelection(in: workspace, run: run, until: deadline)
+            guard current.value.scheme == initial.value.scheme, current.value.testPlan == initial.value.testPlan else {
+                states[workspace]?.active = nil
+                throw NativeToolExecutionError(message: "The scheme or test plan changed while Xcode was loading destinations. Switch the scheme or test plan again.")
+            }
         }
         return current.value
     }
@@ -301,6 +309,15 @@ final class NativeWorkspaceSelections {
             guard tool == "XcodeSwitchRunDestination", let current = states[workspace]?.active,
                   current.awaitingCandidates,
                   states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else { return reports }
+            if requested == nil || requested?.isUnknown == true {
+                do {
+                    _ = try await discoverDestinations(from: current, in: workspace, run: run, until: deadline, needsDefault: false)
+                    return reports
+                } catch {
+                    states[workspace]?.active = current
+                    throw error
+                }
+            }
             try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: false)
         }
     }
@@ -430,21 +447,18 @@ final class NativeWorkspaceSelections {
                         try await restore(previous, in: workspace, run: run, until: deadline, ignoring: [\.destination])
                         return previous
                     }
-                    let selected = await selectionAfterChange(in: workspace, run: run)
-                    if let name = NativeWorkspaceSelection.string(output["schemeName"]), name != states[workspace]?.active?.schemeName {
-                        return .unknown
-                    }
+                    let selected = await selectionAfterChange(in: workspace,
+                        reportedScheme: NativeWorkspaceSelection.string(output["schemeName"]), run: run)
                     guard let scheme = before?.value.scheme, selected.scheme == scheme, selected.testPlan == plan else { return .unknown }
                     return selected
                 }
-                let selected = await selectionAfterChange(in: workspace, run: run)
+                let name = NativeWorkspaceSelection.string(output["activeSchemeName"])
+                let selected = await selectionAfterChange(in: workspace, reportedScheme: name, run: run)
                 if tool == "XcodeSwitchScheme" {
                     // A reload can replace the scheme with one of the same name
                     // but different defaults. The switch reports unqualified names.
                     let active = states[workspace]?.active
-                    let name = NativeWorkspaceSelection.string(output["activeSchemeName"])
                     if let scheme = requestedScheme ?? name, scheme != selected.scheme { return .unknown }
-                    if let name, name != active?.schemeName { return .unknown }
                     if let plan = NativeWorkspaceSelection.string(output["activeTestPlanName"]),
                        plan != active?.testPlanName { return .unknown }
                     if let destination = NativeWorkspaceSelection.string(output["activeDestinationDisplayTitle"]),
@@ -496,14 +510,11 @@ final class NativeWorkspaceSelections {
             }
             let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
             let initial = try await currentSelection(in: workspace, run: run, until: deadline)
-            // A first operation on a listed workspace has no saved choice yet.
-            // Only its destination may change while Xcode resolves the default.
-            let expected = requested ?? initial.value
             do {
                 let resolved = destination == .required
-                    ? try await resolveDefault(from: initial, in: workspace, run: run, until: deadline)
+                    ? try await discoverDestinations(from: initial, in: workspace, run: run, until: deadline, needsDefault: true)
                     : initial.value
-                guard resolved.scheme == expected.scheme, resolved.testPlan == expected.testPlan else {
+                if let requested, resolved.scheme != requested.scheme || resolved.testPlan != requested.testPlan {
                     throw NativeToolExecutionError(message: "The scheme or test plan changed while Xcode was loading destinations. Switch the scheme or test plan again.")
                 }
             } catch {

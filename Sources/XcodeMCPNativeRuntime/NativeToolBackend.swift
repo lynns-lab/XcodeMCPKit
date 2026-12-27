@@ -291,7 +291,8 @@ package final class NativeXcodeBackend: NativeToolBackend {
             guard case .object(let fields)? = output,
                   let identifier = NativeWorkspaceSelection.string(fields["workspaceIdentifier"]) else { return [:] }
             workspace = identifier
-            selection = await selections.selectionAfterChange(in: identifier, run: run)
+            selection = await selections.selectionAfterChange(in: identifier,
+                reportedScheme: NativeWorkspaceSelection.string(fields["activeScheme"]), run: run)
         } else if let request = requestWorkspaces.removeValue(forKey: context.artifactsDirectory) {
             workspace = request.identifier
             let requested = requestedSelection(in: workspace, context: context)

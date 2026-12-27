@@ -217,7 +217,7 @@ struct NativeWorkspaceSelectionsTests {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
         var waiting = false
-        let selection = try await selections.selection(in: "w1") { tool, arguments in
+        let run: NativeWorkspaceSelections.Run = { tool, arguments in
             if tool == action, workspace.context.scheme == nil {
                 if tool == "XcodeListRunDestinations", !waiting {
                     waiting = true
@@ -230,6 +230,13 @@ struct NativeWorkspaceSelectionsTests {
             }
             return try await workspace.run(tool, arguments)
         }
+        if action == "XcodeListRunDestinations" {
+            // Only this path has already confirmed App when the poll fails.
+            await #expect(throws: NativeToolExecutionError.self) {
+                _ = try await selections.selection(in: "w1", run: run)
+            }
+        }
+        let selection = try await selections.selection(in: "w1", run: run)
         #expect(selection == NativeWorkspaceSelection(scheme: "Tool", destination: "My Mac", testPlan: "Integration"))
     }
 
@@ -841,14 +848,23 @@ struct NativeWorkspaceSelectionsTests {
             if tool == "XcodeListRunDestinations" {
                 reads += 1
                 if reads == 2 {
-                    workspace.scheme = "Tool"
                     workspace.context.hasNoBuildables = true
                 }
                 return ["totalDestinations": .number(.int(1)), "destinations": .array([])]
             }
             return try await workspace.run(tool, arguments)
         }
-        #expect(session == NativeWorkspaceSelection(scheme: "Tool", testPlan: "Unit"))
+        #expect(session == NativeWorkspaceSelection(scheme: "App", testPlan: "Unit"))
+    }
+
+    @Test func openingCannotReportTheSelectionOfADifferentScheme() async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let initial = await selections.selectionAfterChange(in: "w1", reportedScheme: "Tool", run: workspace.run)
+        #expect(initial == .unknown)
+        await #expect(throws: NativeToolExecutionError.self) {
+            try await selections.apply(initial, in: "w1", run: workspace.run)
+        }
     }
 
     @Test func aSchemeReplacedDuringDiscoveryDoesNotBecomeTheSessionsChoice() async throws {
@@ -868,13 +884,13 @@ struct NativeWorkspaceSelectionsTests {
         }
     }
 
-    @Test(arguments: [false, true])
-    func theFirstBuildCannotAdoptAReplacementWhileWaitingForADestination(changeScheme: Bool) async throws {
+    @Test(arguments: ["BuildProject", "XcodeSwitchRunDestination"], [false, true])
+    func theFirstOperationCannotAdoptAReplacementWhileWaitingForADestination(tool: String, changeScheme: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
         var loading = true
         await #expect(throws: NativeToolExecutionError.self) {
-            _ = try await selections.prepare(for: "BuildProject", requested: nil, in: "w1") { name, arguments in
+            _ = try await selections.prepare(for: tool, requested: nil, in: "w1") { name, arguments in
                 if name == "XcodeListRunDestinations" {
                     if loading {
                         loading = false
@@ -897,6 +913,27 @@ struct NativeWorkspaceSelectionsTests {
         workspace.context.project = NSObject()
         try await selections.apply(initial, in: "w1", run: workspace.run)
         #expect(selections.cachedSelection(in: "w1")?.destination == "My Mac")
+    }
+
+    @Test func aSchemeSwitchCannotReplaceTheTestPlanWithOneOfTheSameName() async throws {
+        let workspace = Workspace()
+        workspace.duplicatePlanPaths = ["/A/Unit.xctestplan", "/B/Unit.xctestplan"]
+        let selections = workspace.makeSelections()
+        var reads = 0
+        let result = await selections.finish("XcodeSwitchScheme", changesWorkspace: true,
+            output: ["activeSchemeName": .string("App"), "activeTestPlanName": .string("Unit")],
+            reportsSelection: true, in: "w1") { name, args in
+                if name == "XcodeListRunDestinations" {
+                    reads += 1
+                    if reads == 1 { return ["destinations": .array([])] }
+                    if reads == 2 { workspace.duplicatePlanPaths.reverse() }
+                }
+                return try await workspace.run(name, args)
+            }
+        #expect(result == .unknown)
+        await #expect(throws: NativeToolExecutionError.self) {
+            _ = try await selections.prepare(for: "RunAllTests", requested: result, in: "w1", run: workspace.run)
+        }
     }
 
     @Test(arguments: [true, false])
