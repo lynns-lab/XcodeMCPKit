@@ -3,7 +3,7 @@ import ABIBridgeCore
 import ABIBridgeCore.Backend
 import Foundation
 
-/// Synchronizes a workspace's project containers before a preview build and collects the inputs that certify a reusable build.
+/// Keeps project models current for session selections and preview builds, and tracks reusable build inputs.
 @safe
 @MainActor
 final class NativePreviewProjectInputs {
@@ -11,25 +11,62 @@ final class NativePreviewProjectInputs {
 
     private var synchronizedProjects: [ObjectIdentifier: ProjectSynchronization] = [:]
 
+    private struct ProjectSnapshot: Equatable {
+        let containers: Set<ObjectIdentifier>
+        let inputs: NativePreviewInputSnapshot
+        let complete: Bool
+    }
+
     private final class ProjectSynchronization {
         weak var workspace: AnyObject?
-        let inputs: NativePreviewInputSnapshot
+        // No snapshot can represent a model whose inputs changed while Xcode read them.
+        let snapshot: ProjectSnapshot?
+        let synchronizedForBuild: Bool
 
-        init(workspace: AnyObject, inputs: NativePreviewInputSnapshot) {
+        init(workspace: AnyObject, snapshot: ProjectSnapshot?, synchronizedForBuild: Bool) {
             self.workspace = workspace
-            self.inputs = inputs
+            self.snapshot = snapshot
+            self.synchronizedForBuild = synchronizedForBuild
         }
     }
 
+    /// The first selection observes the open model. After a project save, wait
+    /// for Xcode to replace it before reading the scheme or restoring a destination.
+    @discardableResult
+    func prepareSelection(in workspace: AnyObject) async throws -> AnyObject? {
+        try Task.checkCancellation()
+        let identifier = ObjectIdentifier(workspace)
+        let previous = synchronizedProjects[identifier].flatMap { $0.workspace === workspace ? $0 : nil }
+        guard let current = try? await projectConfigurationSnapshot(in: workspace, reusing: previous?.snapshot) else { return nil }
+        if let previous {
+            if previous.snapshot != current {
+                try await refreshProjectContainers(in: workspace, forSelection: current)
+            }
+        } else {
+            synchronizedProjects = synchronizedProjects.filter { $0.value.workspace != nil }
+            synchronizedProjects[identifier] = ProjectSynchronization(
+                workspace: workspace, snapshot: current, synchronizedForBuild: false)
+        }
+        // The scheme and destination can survive a reload that changes their eligibility.
+        return synchronizedProjects[identifier]
+    }
+
     func synchronizeProjectContainers(in workspace: AnyObject) async throws {
+        try await refreshProjectContainers(in: workspace, forSelection: nil)
+    }
+
+    private func refreshProjectContainers(in workspace: AnyObject, forSelection observed: ProjectSnapshot?) async throws {
         try Task.checkCancellation()
         synchronizedProjects = synchronizedProjects.filter { $0.value.workspace != nil }
         let identifier = ObjectIdentifier(workspace)
-        if let previous = synchronizedProjects[identifier], previous.workspace === workspace,
-           let current = try? projectConfigurationSnapshot(in: workspace), current == previous.inputs {
-            return
+        var before = observed
+        if before == nil {
+            let previous = synchronizedProjects[identifier].flatMap { $0.workspace === workspace ? $0 : nil }
+            before = try? await projectConfigurationSnapshot(in: workspace)
+            if let previous, previous.synchronizedForBuild, let before, before.complete, before == previous.snapshot {
+                return
+            }
         }
-        synchronizedProjects[identifier] = nil
         let synchronizationStartedAt = Date()
         guard let containers = try NativeObjCGetters.object(workspace, selector: "referencedContainers") as? NSSet else {
             throw NativeRuntimeError.unsupportedContract("The native workspace has no referenced containers")
@@ -67,11 +104,52 @@ final class NativePreviewProjectInputs {
             for filePath in try unsafe dataFiles.unsafeInvoke() { try addInputFile(filePath as AnyObject) }
             updates.append((valid, edited, invalidate, queue))
         }
-        guard !updates.isEmpty else { return }
-        if let configurationPaths = try configurationFilePaths(in: containers) {
-            let paths = configurationPaths.bases.merging(configurationPaths.watched) { existing, _ in existing }
-            for filePath in paths.values { try addInputFile(filePath) }
+        guard !updates.isEmpty else {
+            if let observed {
+                synchronizedProjects[identifier] = ProjectSynchronization(
+                    workspace: workspace, snapshot: observed, synchronizedForBuild: false)
+            }
+            return
         }
+        if let configuration = try configurationFilePaths(in: containers) {
+            for filePath in configuration.paths.values { try addInputFile(filePath) }
+        }
+        func refresh() async throws {
+            // Replacement containers use these dates; configuration parsers also reuse the vnode's derived cache.
+            for file in inputFiles {
+                try unsafe file.invalidate.unsafeInvoke()
+                _ = try unsafe file.modificationDate.unsafeInvoke()
+            }
+            var queues: [OperationQueue] = []
+            var seen: Set<ObjectIdentifier> = []
+            for update in updates {
+                if seen.insert(ObjectIdentifier(update.queue)).inserted { queues.append(update.queue) }
+                // Invalidating one container can also replace another referenced container.
+                guard try unsafe update.valid.unsafeInvoke(), try unsafe !update.edited.unsafeInvoke() else { continue }
+                try update.invalidate()
+            }
+            for queue in queues {
+                await withCheckedContinuation { continuation in
+                    queue.addBarrierBlock { continuation.resume() }
+                }
+            }
+            try Task.checkCancellation()
+        }
+        // A request to inspect a workspace must not cancel a running build.
+        if observed != nil { try await refresh() }
+        else { try await suspendingBuilds(in: workspace, refresh) }
+        // Checking timestamps alone misses files removed during the refresh.
+        // A stable future-dated file can select a destination but cannot certify a build.
+        if let current = try? await projectConfigurationSnapshot(in: workspace), current.inputs == before?.inputs {
+            synchronizedProjects[identifier] = ProjectSynchronization(
+                workspace: workspace, snapshot: current,
+                synchronizedForBuild: current.complete && current.inputs.predates(synchronizationStartedAt))
+        } else {
+            synchronizedProjects[identifier] = ProjectSynchronization(workspace: workspace, snapshot: nil, synchronizedForBuild: false)
+        }
+    }
+
+    private func suspendingBuilds(in workspace: AnyObject, _ refresh: () async throws -> Void) async throws {
         guard let environment = try NativeObjCGetters.object(workspace, selector: "executionEnvironment") else {
             throw NativeRuntimeError.unsupportedContract("The native workspace has no execution environment")
         }
@@ -94,25 +172,7 @@ final class NativePreviewProjectInputs {
                 } catch { continuation.resume(throwing: error) }
             }
             try Task.checkCancellation()
-            // Replacement containers use these dates; configuration parsers also reuse the vnode's derived cache.
-            for file in inputFiles {
-                try unsafe file.invalidate.unsafeInvoke()
-                _ = try unsafe file.modificationDate.unsafeInvoke()
-            }
-            var queues: [OperationQueue] = []
-            var seen: Set<ObjectIdentifier> = []
-            for update in updates {
-                if seen.insert(ObjectIdentifier(update.queue)).inserted { queues.append(update.queue) }
-                // Invalidating one container can also replace another referenced container.
-                guard try unsafe update.valid.unsafeInvoke(), try unsafe !update.edited.unsafeInvoke() else { continue }
-                try update.invalidate()
-            }
-            for queue in queues {
-                await withCheckedContinuation { continuation in
-                    queue.addBarrierBlock { continuation.resume() }
-                }
-            }
-            try Task.checkCancellation()
+            try await refresh()
             outcome = .success(())
         } catch { outcome = .failure(error) }
         do { try unsafe enable.unsafeInvoke(reason) }
@@ -125,19 +185,27 @@ final class NativePreviewProjectInputs {
             throw NativeRuntimeError.invocation("\(operation); failed to resume native build submissions: \(error)")
         }
         try outcome.get()
-        // A source edit or invalidated build certificate does not require replacing project models.
-        // Only certify settings that were already saved before those models were refreshed.
-        if let inputs = try? projectConfigurationSnapshot(in: workspace), inputs.predates(synchronizationStartedAt) {
-            synchronizedProjects[identifier] = ProjectSynchronization(workspace: workspace, inputs: inputs)
-        }
     }
 
-    private func projectConfigurationSnapshot(in workspace: AnyObject) throws -> NativePreviewInputSnapshot? {
-        guard let containers = try NativeObjCGetters.object(workspace, selector: "referencedContainers") as? NSSet,
-              let configurationPaths = try configurationFilePaths(in: containers),
-              let configurationFiles = trackableConfigurationFiles(configurationPaths) else { return nil }
-        var roots = configurationFiles
+    private func projectConfigurationSnapshot(in workspace: AnyObject, reusing previous: ProjectSnapshot? = nil) async throws -> ProjectSnapshot? {
+        guard let containers = try NativeObjCGetters.object(workspace, selector: "referencedContainers") as? NSSet else { return nil }
+        let members = Set(containers.allObjects.map { ObjectIdentifier($0 as AnyObject) })
+        // Xcode can load more referenced projects after the workspace first opens.
+        if let previous, previous.complete, previous.containers == members,
+           (try? await previous.inputs.matchesCurrentFiles()) == true { return previous }
+        // Even when optional includes prevent build reuse, keep observing the project files.
+        let configuration = try? configurationFilePaths(in: containers)
+        var complete = configuration?.complete == true
+        var roots: Set<URL> = []
         var missing: Set<URL> = []
+        if let configuration {
+            // Incomplete configurations are rediscovered on every check. Including
+            // a missing file's parent would invalidate the model on every sibling save.
+            for file in configuration.paths.keys {
+                if FileManager.default.fileExists(atPath: file.path) { roots.insert(file) }
+                else { complete = false }
+            }
+        }
         for case let container as NSObject in containers.allObjects
             where container !== workspace && container.responds(to: NSSelectorFromString("pbxProject")) {
             let dataFiles = try runtime.object(container).resolveAndWait(.objc(.method("_containerDataFilePaths", as: (() -> NSArray).self)))
@@ -145,13 +213,17 @@ final class NativePreviewProjectInputs {
                 guard let url = try NativeObjCGetters.object(filePath as AnyObject, selector: "fileURL") as? URL,
                       url.isFileURL, url.path.hasPrefix("/") else { return nil }
                 if FileManager.default.fileExists(atPath: url.path) { roots.insert(url) }
-                else { missing.insert(url) }
+                else if (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil {
+                    // A dangling link exists to lstat but its destination cannot be captured.
+                    complete = false
+                } else { missing.insert(url) }
             }
         }
-        return try NativePreviewInputSnapshot.capture(roots: Array(roots), missingInputs: missing)
+        let inputs = try await NativePreviewInputSnapshot.capture(roots: Array(roots), missingInputs: missing)
+        return ProjectSnapshot(containers: members, inputs: inputs, complete: complete)
     }
 
-    private func configurationFilePaths(in containers: NSSet) throws -> (bases: [URL: AnyObject], watched: [URL: AnyObject])? {
+    private func configurationFilePaths(in containers: NSSet) throws -> (paths: [URL: AnyObject], complete: Bool)? {
         var baseFiles: [URL: AnyObject] = [:]
         var watchedFiles: [URL: AnyObject] = [:]
         for entry in containers.allObjects {
@@ -179,26 +251,49 @@ final class NativePreviewProjectInputs {
                 }
             }
         }
-        return (baseFiles, watchedFiles)
-    }
-
-    private func trackableConfigurationFiles(_ configurationPaths: (bases: [URL: AnyObject], watched: [URL: AnyObject])) -> Set<URL>? {
-        let baseFiles = Set(configurationPaths.bases.keys)
-        let watchedFiles = Set(configurationPaths.watched.keys)
-        let configurationFiles = baseFiles.union(watchedFiles)
-        for file in configurationFiles {
-            // Optional includes can name paths absent from the native watched set.
-            guard let text = try? String(contentsOf: file, encoding: .utf8), !text.utf8.contains(0x3f) else { return nil }
-            if baseFiles.contains(file), text.utf8.contains(0x23), !watchedFiles.contains(file) { return nil }
+        func isDirectory(_ url: URL) -> Bool {
+            var directory: ObjCBool = false
+            return unsafe FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) && directory.boolValue
         }
-        return configurationFiles
+        var paths = baseFiles.merging(watchedFiles) { base, _ in base }
+        var complete = true
+        for (url, file) in paths {
+            if isDirectory(url) {
+                paths[url] = nil
+                complete = false
+                continue
+            }
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else {
+                complete = false
+                continue
+            }
+            if baseFiles[url] != nil, text.utf8.contains(0x23), watchedFiles[url] == nil { complete = false }
+            guard text.utf8.contains(0x3f) else { continue }
+            // A missing optional include can be absent from Xcode's watched
+            // set. Observe the candidates parsed by Xcode, without certifying
+            // reuse of a build that may depend on other include search paths.
+            complete = false
+            let cached = try runtime.object(file).resolveAndWait(
+                .objc(.method("cachedValueForKey:", as: ((AnyObject) -> AnyObject?).self)))
+            guard let parsed = try unsafe cached.unsafeInvoke("XCSimpleFilePreprocessorParsedFile" as NSString) else { continue }
+            let statements: [NSObject] = try NativeObjCGetters.array(parsed, selector: "statements")
+            for statement in statements where statement.responds(to: NSSelectorFromString("pathFragment")) {
+                guard try NativeObjCGetters.boolean(statement, selector: "isOptional"),
+                      let path = try NativeObjCGetters.optionalString(statement, selector: "pathFragment") else { continue }
+                let include = URL(filePath: path, relativeTo: url.deletingLastPathComponent()).standardizedFileURL
+                let candidates = include.pathExtension.isEmpty ? [include, include.appendingPathExtension("xcconfig")] : [include]
+                for candidate in candidates where paths[candidate] == nil && !isDirectory(candidate) {
+                    paths[candidate] = try NativeObjCGetters.object(candidate.path as NSString, selector: "dvt_absoluteFilePath")
+                }
+            }
+        }
+        return (paths, complete)
     }
 
     func inputRoots(workspace: AnyObject, build: NativePreviewBuild.Result, source: URL, excluding: Set<URL> = []) throws -> (roots: [URL], missing: Set<URL>)? {
         guard let declaredInputFiles = build.declaredInputFiles,
               let containers = try NativeObjCGetters.object(workspace, selector: "referencedContainers") as? NSSet,
-              let configurationPaths = try configurationFilePaths(in: containers),
-              let configurationFiles = trackableConfigurationFiles(configurationPaths) else { return nil }
+              let configuration = try configurationFilePaths(in: containers), configuration.complete else { return nil }
         guard let filePath = try NativeObjCGetters.object(workspace, selector: "representingFilePath"),
               let workspaceURL = try NativeObjCGetters.object(filePath, selector: "fileURL") as? URL else {
             throw NativeRuntimeError.unsupportedContract("The native workspace has no representing file URL")
@@ -217,7 +312,7 @@ final class NativePreviewProjectInputs {
                 else { missing.insert(url) }
             }
         }
-        roots.formUnion(configurationFiles)
+        roots.formUnion(configuration.paths.keys)
         roots.formUnion(declaredInputFiles)
         var sources: Set<URL> = [source]
         var pending = build.targets + build.previewRoots

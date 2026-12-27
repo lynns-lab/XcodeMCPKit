@@ -1,4 +1,5 @@
 import Foundation
+import MachO.dyld.utils
 import MachOArchiveKit
 import MachOKit
 
@@ -49,25 +50,27 @@ enum NativePreviewBinary {
         return Set(archive.members.indices.map { $0 + 1 })
     }
 
+    static func archiveObjects(in file: URL, architecture: String, including: (Int, String) -> Bool) throws
+        -> [(index: Int, name: String, data: Data)] {
+        guard let archive = try archive(at: file, architecture: architecture) else { return [] }
+        let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
+        let offset = archive.headerStartOffset
+        return try archive.members.enumerated().compactMap { index, member in
+            let name = member.name(in: archive)
+            guard including(index + 1, name) else { return nil }
+            guard let start = member.dataOffset(in: archive) else { throw ObjectArchiveKitError.invalidHeader }
+            let end = member.offset + ArchiveMemberHeader.layoutSize + member.header.size
+            guard start <= end, end <= bytes.count - offset else { throw ObjectArchiveKitError.invalidHeader }
+            return (index + 1, name, bytes[(offset + start)..<(offset + end)])
+        }
+    }
+
     // libtool flattens nested archives. ld reports one-based member indices
     // in the outer archive, and distinct input objects can have the same name.
     static func mergedMembers(in output: URL, loaded: Set<Int>, inputs: [URL], architecture: String) throws
         -> (objects: Set<URL>, archives: [URL: Set<Int>]) {
-        func objects(in file: URL, including: (Int, String) -> Bool) throws -> [(index: Int, name: String, data: Data)] {
-            guard let archive = try archive(at: file, architecture: architecture) else { return [] }
-            let bytes = try Data(contentsOf: file, options: .mappedIfSafe)
-            let offset = archive.headerStartOffset
-            return try archive.members.enumerated().compactMap { index, member in
-                let name = member.name(in: archive)
-                guard including(index + 1, name) else { return nil }
-                guard let start = member.dataOffset(in: archive) else { throw ObjectArchiveKitError.invalidHeader }
-                let end = member.offset + ArchiveMemberHeader.layoutSize + member.header.size
-                guard start <= end, end <= bytes.count - offset else { throw ObjectArchiveKitError.invalidHeader }
-                return (index + 1, name, bytes[(offset + start)..<(offset + end)])
-            }
-        }
         guard !inputs.isEmpty else { return ([], [:]) }
-        let active = try objects(in: output) { index, _ in loaded.contains(index) }
+        let active = try archiveObjects(in: output, architecture: architecture) { index, _ in loaded.contains(index) }
         let byName = Dictionary(grouping: active, by: \.name)
         var files = Set<URL>()
         var archives: [URL: Set<Int>] = [:]
@@ -81,7 +84,7 @@ enum NativePreviewBinary {
                 if matches.contains(where: { $0.data == object }) { files.insert(input) }
                 continue
             }
-            let candidates = try objects(in: input) { _, name in byName[name] != nil }
+            let candidates = try archiveObjects(in: input, architecture: architecture) { _, name in byName[name] != nil }
             for object in candidates where byName[object.name]?.contains(where: { $0.data == object.data }) == true {
                 archives[input, default: []].insert(object.index)
             }
@@ -125,6 +128,24 @@ enum NativePreviewBinary {
         return try file(at: url, header: header)
     }
 
+    static func sections(in file: MachOFile, at url: URL, segment: String, names: Set<String>) throws -> [String: Data] {
+        let sections = file.sections64.filter {
+            $0.segmentName == segment && names.contains($0.sectionName) && $0.offset != 0
+        }
+        guard !sections.isEmpty else { return [:] }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        var result: [String: Data] = [:]
+        for section in sections {
+            let (start, overflowed) = file.headerStartOffset.addingReportingOverflow(section.offset)
+            guard !overflowed, start >= 0, start <= data.count,
+                  let size = Int(exactly: section.layout.size), size <= data.count - start else {
+                throw NativeRuntimeError.unsupportedContract("The section \(segment),\(section.sectionName) is truncated: \(url.path)")
+            }
+            result[section.sectionName] = data.subdata(in: start..<(start + size))
+        }
+        return result
+    }
+
     private typealias Header = (bytes: Data, offset: Int, cpu: CPUType, size: Int?)
 
     private static func file(at url: URL, header: Header) throws -> MachOFile? {
@@ -145,9 +166,14 @@ enum NativePreviewBinary {
             return (bytes, 0, cpu, nil)
         }
         guard case .fat(let universal) = try MachOKit.loadFromFile(url: url) else { return nil }
-        let slices = universal.arches
-        let subtype: CPUSubType = cpu == .x86_64 ? .x86(.x86_64_all) : .arm64(.arm64_all)
-        guard let slice = slices.first(where: { $0.cpuSubType == subtype }) ?? slices.first(where: { $0.cpuType == cpu }),
+        let slices = universal.arches.filter { $0.cpuType == cpu }
+        let generic: CPUSubType = cpu == .x86_64 ? .x86(.x86_64_all) : .arm64(.arm64_all)
+        var type = cpu_type_t()
+        var subtype = cpu_subtype_t()
+        let known = unsafe macho_cpu_type_for_arch_name(architecture, &type, &subtype)
+        let requested = known ? CPU(typeRawValue: type, subtypeRawValue: subtype).subtype : nil
+        let exact = requested.flatMap { requested in slices.first { $0.cpuSubType == requested } }
+        guard let slice = exact ?? slices.first(where: { $0.cpuSubType == generic }) ?? slices.first,
               let offset = Int(exactly: slice.offset), let size = Int(exactly: slice.size), size >= 8 else { return nil }
         try handle.seek(toOffset: slice.offset)
         guard let data = try handle.read(upToCount: 8), data.count == 8 else { return nil }

@@ -12,16 +12,17 @@ final class NativePreviewTool {
     private let builder: NativePreviewBuild
     private let definitions: NativePreviewDefinitions
     private let destinations: NativePreviewDestinations
-    private let projectInputs = NativePreviewProjectInputs()
+    private let projectInputs: NativePreviewProjectInputs
     private var operations: [UUID: (request: URL?, task: Task<Void, Never>)] = [:]
     private var sessions: [String: NativePreviewSession] = [:]
     private let renderQueue = NativePreviewRenderQueue()
     let snapshotImages = SnapshotImages()
     private var renders: [UUID: (workspace: String, task: Task<JSONValue, any Error>)] = [:]
 
-    init(installation: NativeXcodeInstallation,
+    init(installation: NativeXcodeInstallation, projectInputs: NativePreviewProjectInputs = NativePreviewProjectInputs(),
          snippetResultType: Int = UserDefaults.standard.integer(forKey: "IDERunCodeSnippetActionResultType")) {
         self.installation = installation
+        self.projectInputs = projectInputs
         // Xcode chooses the last (1) or all (2) playground results when it
         // publishes the action. Only its own evaluator collects these values.
         usesPlaygroundResults = snippetResultType == 1 || snippetResultType == 2
@@ -140,7 +141,8 @@ final class NativePreviewTool {
         }
         return start(request: context.artifactsDirectory, message: "Building the snippet target...") { continuation in
             do {
-                try await self.produce(timeout: snippet.timeout ?? 600, name: "Snippet execution", continuation: continuation, native: native) {
+                try await self.produce(timeout: snippet.timeout ?? 600, name: "Snippet execution", continuation: continuation,
+                                       snippetArtifacts: context.artifactsDirectory, native: native) {
                     try await self.run(snippet, context: context)
                 }
             } catch {
@@ -170,9 +172,24 @@ final class NativePreviewTool {
                     throw NativePipelineRequired(reason: "To run a snippet in the headless host, select a Mac or a specific installed Simulator with XcodeSwitchRunDestination.")
                 }
                 platform = selected
-                let selection = try await builder.snippetSelection(workspace: workspace, destination: destination.value,
-                    platform: platform, source: source)
-                program = try await snippet.build(source: source, selection: selection, platform: platform, directory: directory, process: process)
+                @MainActor func prepare(previousRevision: NativePreviewProductSignature? = nil) async throws -> NativeCodeSnippet.Program {
+                    let selection = try await builder.snippetSelection(workspace: workspace, destination: destination.value,
+                        platform: platform, source: source)
+                    // Keep implicit modules for subsequent snippets in this workspace.
+                    // The same queue protects the session directory during cleanup.
+                    return try await renderQueue.withAccess(to: snippet.workspaceIdentifier) {
+                        let session = try self.session(workspace: snippet.workspaceIdentifier, artifacts: context.artifactsDirectory,
+                            artifactsRoot: context.artifactsRoot)
+                        return try await snippet.build(source: source, selection: selection, platform: platform,
+                            directory: directory, session: session, process: process, previousRevision: previousRevision)
+                    }
+                }
+                do { program = try await prepare() }
+                catch let stale as NativeCodeSnippet.StaleConsumer {
+                    // Only the scheme build can refresh callers in other targets.
+                    try Task.checkCancellation()
+                    program = try await prepare(previousRevision: stale.revision)
+                }
             } catch NativeRuntimeError.unsupportedContract(let reason) {
                 throw NativePipelineRequired(reason: reason)
             } catch is ABIResolutionError {
@@ -266,12 +283,13 @@ final class NativePreviewTool {
     }
 
     private func produce(timeout: Int, name: String, continuation: AsyncStream<Data>.Continuation,
+                         snippetArtifacts: URL? = nil,
                          native: @escaping @MainActor @Sendable () async throws -> AsyncStream<Data>,
                          operation: @escaping @MainActor @Sendable () async throws -> JSONValue) async throws {
         let result: JSONValue? = try await Self.withTimeout(seconds: timeout, name: name) {
             do { return try await operation() }
             catch let required as NativePipelineRequired {
-                try await self.relayNative(native, continuation: continuation, reason: required.reason)
+                try await self.relayNative(native, continuation: continuation, reason: required.reason, snippetArtifacts: snippetArtifacts)
                 return nil
             }
         }
@@ -280,15 +298,18 @@ final class NativePreviewTool {
     }
 
     private func relayNative(_ native: @MainActor @Sendable () async throws -> AsyncStream<Data>,
-                             continuation: AsyncStream<Data>.Continuation, reason: String? = nil) async throws {
+                             continuation: AsyncStream<Data>.Continuation, reason: String? = nil, snippetArtifacts: URL? = nil) async throws {
         try Task.checkCancellation()
         let stream = try await native()
         for await data in stream {
             try Task.checkCancellation()
             if let reason, case .object(let envelope)? = JSONValue(any: try JSONSerialization.jsonObject(with: data)),
                envelope["type"] == .string("completed"), case .object(var output)? = envelope["data"],
-               case .object(var error)? = output["error"], error["summary"] == .string("") {
-                error["summary"] = .string(reason)
+               case .object(var error)? = output["error"], case .string(var summary)? = error["summary"] {
+                if let snippetArtifacts {
+                    summary = NativeCodeSnippet.nativeSummary(summary, detailsPath: error["detailsPath"], in: snippetArtifacts)
+                }
+                error["summary"] = .string(summary.isEmpty ? reason : reason + "\n" + summary)
                 output["error"] = .object(error)
                 continuation.yield(try event("error", .object(output)))
             } else {
@@ -450,20 +471,22 @@ final class NativePreviewTool {
             inputs: inputs, generatedInputs: generatedInputs)
     }
 
+    private func session(workspace: String, artifacts: URL, artifactsRoot: URL) throws -> NativePreviewSession {
+        if let existing = sessions[workspace] { return existing }
+        let directory = artifacts.appendingPathComponent("PreviewSession-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let session = NativePreviewSession(directory: directory, artifactsRoot: artifactsRoot)
+        sessions[workspace] = session
+        return session
+    }
+
     private func withSession(workspace: String, artifacts: URL, artifactsRoot: URL,
                              operation: @escaping @MainActor (NativePreviewSession) async throws -> JSONValue) async throws -> JSONValue {
         let identifier = UUID()
         let task = Task { @MainActor in
             try await self.renderQueue.withAccess(to: workspace) {
                 try Task.checkCancellation()
-                let session: NativePreviewSession
-                if let existing = self.sessions[workspace] { session = existing }
-                else {
-                    let directory = artifacts.appendingPathComponent("PreviewSession-\(UUID().uuidString)", isDirectory: true)
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-                    session = NativePreviewSession(directory: directory, artifactsRoot: artifactsRoot)
-                    self.sessions[workspace] = session
-                }
+                let session = try self.session(workspace: workspace, artifacts: artifacts, artifactsRoot: artifactsRoot)
                 do { return try await operation(session) }
                 catch {
                     let original = error
@@ -677,6 +700,7 @@ final class NativePreviewTool {
                 programRootNames = try NativePreviewBinary.previewSymbols(in: programLibraries).programRootNames
             }
         }
+        let environment = NativePreviewStaging.executionEnvironment(target.rendererEnvironment, in: directory)
         var request = PreviewRendererRequest(libraryNames: libraryPaths, registryNames: names,
             fileName: source.lastPathComponent, moduleName: selection.source.moduleName, lineNumber: location.line, columnNumber: location.column,
             definitionIndex: input.index, localization: input.localization, widgetFamily: input.widgetFamily,
@@ -687,7 +711,7 @@ final class NativePreviewTool {
             activityViewStyle: input.activityViewStyle, activityViewContext: input.activityViewContext,
             activityToggleState: input.activityToggleState,
             appName: try NativePreviewStaging.appName(product: product, containingApp: containingApp, localization: input.localization),
-            nativeEnvironment: target.rendererEnvironment.isEmpty ? nil : target.rendererEnvironment,
+            nativeEnvironment: environment,
             metadataOnly: metadataOnly, isLegacyComplication: isLegacyComplication)
         if !selection.source.resourceURLs.isEmpty {
             request.packageResourceDirectory = "../" + products.pathComponents
@@ -707,7 +731,7 @@ final class NativePreviewTool {
             throw NativeRuntimeError.invocation("Build products changed while preparing the preview; render again")
         }
         return RendererPreparation(request: request, app: app, product: product, containingApp: containingApp,
-            environment: target.rendererEnvironment, selection: selection, staticProduct: staticProduct,
+            environment: environment, selection: selection, staticProduct: staticProduct,
             additionalProducts: copiedProducts, productSignature: productSignature)
     }
 

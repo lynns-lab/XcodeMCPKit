@@ -195,9 +195,10 @@ package actor NativeMCPSession {
                 try? FileManager.default.removeItem(at: directory)
             }
         }
+        let caller = NativeWorkspaceSelection.string(metadata[Self.conversationKey])
         let context = NativeToolContext(
             artifactsDirectory: directory, artifactsRoot: artifactsRoot,
-            conversationID: NativeWorkspaceSelection.string(metadata[Self.conversationKey]) ?? conversationID,
+            conversationID: caller ?? conversationID, isStandalone: caller == nil,
             selection: NativeWorkspaceSelection(json: metadata[NativeWorkspaceSelection.metadataKey]),
             executionResource: resource, crashCacheRoot: crashCacheRoot)
         return try await NativeExecutionOperations.$scope.withValue(context.executionScope) {
@@ -238,9 +239,10 @@ package actor NativeMCPSession {
             updates = try await backend.execute(name, arguments: arguments, context: context)
         } catch let error as NativeToolExecutionError {
             try Task.checkCancellation()
-            return try ToolCompletion(result: toolResult(.string(error.message), isError: true), outcome: .failed)
+            let result = try toolResult(.string(error.message), isError: true)
+            return await completion(for: name, result: result, output: nil, context: context)
         }
-        var completed: JSONValue?
+        var completed: [String: JSONValue]?
         var output: JSONValue?
         for await data in updates {
             guard let event = JSONValue(any: try JSONSerialization.jsonObject(with: data)),
@@ -263,9 +265,13 @@ package actor NativeMCPSession {
                 guard let result = fields["data"] else {
                     throw NativeRuntimeError.unsupportedContract("Native completion has no output")
                 }
-                if name == "RunCodeSnippet", case .object(var fields) = result, case .object(let error)? = fields["error"] {
+                if name == "RunCodeSnippet", case .object(var fields) = result, case .object(var error)? = fields["error"] {
                     output = nil
-                    fields["error"] = NativeCodeSnippet.nativeError(error, in: context.artifactsDirectory)
+                    if case .string(let summary) = error["summary"] {
+                        error["summary"] = .string(NativeCodeSnippet.nativeSummary(summary, detailsPath: error["detailsPath"],
+                            in: context.artifactsDirectory))
+                        fields["error"] = .object(error)
+                    }
                     completed = try toolResult(.object(fields), isError: true)
                 } else {
                     output = result
@@ -279,9 +285,15 @@ package actor NativeMCPSession {
             }
         }
         try Task.checkCancellation()
-        guard case .object(var result)? = completed else {
+        guard let completed else {
             throw NativeRuntimeError.invocation("Native action ended without a completion result")
         }
+        return await completion(for: name, result: completed, output: output, context: context)
+    }
+
+    private func completion(for name: String, result: [String: JSONValue], output: JSONValue?,
+                            context: NativeToolContext) async -> ToolCompletion {
+        var result = result
         let metadata = await backend.resultMetadata(for: name, output: output, context: context)
         if !metadata.isEmpty { result["_meta"] = .object(metadata) }
         return ToolCompletion(result: .object(result), outcome: output.map(NativeToolOutcome.succeeded) ?? .failed)
@@ -300,7 +312,7 @@ package actor NativeMCPSession {
         return fields["_meta"]
     }
 
-    private func toolResult(_ data: JSONValue, isError: Bool) throws -> JSONValue {
+    private func toolResult(_ data: JSONValue, isError: Bool) throws -> [String: JSONValue] {
         let text: String
         if case .string(let message) = data {
             text = message
@@ -313,7 +325,7 @@ package actor NativeMCPSession {
             "isError": .bool(isError),
         ]
         if case .object = data { result["structuredContent"] = data }
-        return .object(result)
+        return result
     }
 
     private func sendResult(id: JSONRPC.ID, result: JSONValue) throws {

@@ -31,8 +31,8 @@ struct NativePreviewEntitlementsTests {
         #expect(entitlements.simulator == nil)
     }
 
-    @Test(arguments: [NativePreviewPlatform.iOS, .macOS])
-    func snippetPreservesHostCapabilities(platform: NativePreviewPlatform) async throws {
+    @Test(arguments: [NativePreviewPlatform.iOS, .macOS], [false, true])
+    func snippetPreservesHostCapabilities(platform: NativePreviewPlatform, plugin: Bool) async throws {
         let simulator = platform.isSimulator ? try plist(["application-identifier": "FIXTURE.dev.lynnswap.Preview"]) : nil
         let product = try await Product(simulator: simulator, platform: platform)
         defer { try? FileManager.default.removeItem(at: product.root) }
@@ -52,9 +52,25 @@ struct NativePreviewEntitlementsTests {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let frontend = try await previewBinaryOutput("/usr/bin/xcrun", ["--find", "swift-frontend"])
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let target = NativePreviewBuild.Target(moduleName: "Fixture", buildableName: "Fixture.app", sdkRoot: platform.sdk,
+        let executable = platform.executableDirectory(in: product.bundle).appendingPathComponent("Original")
+        var link = ["clang", object.path, "-o", executable.path]
+        if plugin {
+            let bundle = product.root.appendingPathComponent("Plugin.bundle")
+            let directory = platform.executableDirectory(in: bundle)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let binary = directory.appendingPathComponent("Plugin")
+            try plist(["CFBundleExecutable": "Plugin", "CFBundlePackageType": "BNDL"]).write(to: platform.infoURL(in: bundle))
+            try await previewBinaryOutput("/usr/bin/xcrun", ["--sdk", platform.sdk, "clang", "-target", platform.triple,
+                "-isysroot", sdk, "-bundle", product.root.appendingPathComponent("main.c").path, "-o", binary.path])
+            link = ["clang", "-bundle", "-bundle_loader", executable.path, object.path, "-o", binary.path]
+        } else if platform.isSimulator {
+            let intermediate = product.root.appendingPathComponent("simulator.plist")
+            link.append("-Wl,-sectcreate,__TEXT,__entitlements," + intermediate.path)
+            try FileManager.default.removeItem(at: intermediate)
+        }
+        let target = NativePreviewBuild.Target(moduleName: "Fixture", buildableName: plugin ? "Plugin.bundle" : "Fixture.app", sdkRoot: platform.sdk,
             sdkVariant: nil, architecture: "arm64",
-            linkCommandLine: ["clang", object.path, "-o", platform.executableDirectory(in: product.bundle).appendingPathComponent("Original").path],
+            linkCommandLine: link,
             linkerWorkingDirectory: product.root.path, objects: [(object, [source])], debugDylibEnabled: false, isRunnable: true,
             compilerCommand: .init(arguments: [frontend, "-frontend", "-c", "-parse-as-library", "-module-name", "Fixture",
                 "-primary-file", source.path, "-sdk", sdk, "-target", platform.triple, "-o", object.path], workingDirectory: product.root))
@@ -64,7 +80,8 @@ struct NativePreviewEntitlementsTests {
         let installation = try NativeXcodeInstallation(developerDirectory: URL(filePath: developer))
         try await NativePreviewTool.withStagedDirectory(in: product.root) { directory in
             let program = try await snippet.build(source: source, selection: .init(source: target, host: target), platform: platform,
-                directory: directory, process: NativePreviewProcess(installation: installation, artifacts: directory))
+                directory: directory, session: NativePreviewSession(directory: directory, artifactsRoot: product.root),
+                process: NativePreviewProcess(installation: installation, artifacts: directory))
             let app = try #require(NativePreviewStaging.productBundle(containing: program.executable))
             let copy = try NativePreviewEntitlements.read(from: app)
             #expect(copy.simulator == simulator)

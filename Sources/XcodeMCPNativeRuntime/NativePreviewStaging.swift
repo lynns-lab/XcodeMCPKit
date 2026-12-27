@@ -4,6 +4,16 @@ import Foundation
 /// Stages preview products into renderer applications: target selection, framework dependencies, static linking, and bundle assembly.
 @MainActor
 enum NativePreviewStaging {
+    static func executionEnvironment(_ environment: [String: String], in directory: URL) -> [String: String] {
+        // Instrumented objects can contain absolute paths to the project's
+        // counters. gcov uses a separate runtime from LLVM's raw profiles.
+        var environment = environment
+        environment["LLVM_PROFILE_FILE"] = "/dev/null"
+        environment["GCOV_PREFIX"] = directory.appendingPathComponent("Coverage", isDirectory: true).path
+        environment["GCOV_PREFIX_STRIP"] = "0"
+        return environment
+    }
+
     static func removeStagedApp(_ app: URL) throws {
         try FileManager.default.removeItem(at: app)
         let products = app.deletingLastPathComponent().appendingPathComponent("Products", isDirectory: true)
@@ -11,9 +21,11 @@ enum NativePreviewStaging {
     }
 
     struct Selection {
-        let source: NativePreviewBuild.Target
+        var source: NativePreviewBuild.Target
         let host: NativePreviewBuild.Target
+        var intermediates: [NativePreviewBuild.Target] = []
         var dependencyTargets: [NativePreviewBuild.Target] = []
+        var buildStartedAt: Date?
         var archiveSearchPaths: (@MainActor (NativePreviewBuild.Target) async throws -> [(argument: String, url: URL)])?
     }
 
@@ -36,29 +48,25 @@ enum NativePreviewStaging {
                 selections.append(Selection(source: target, host: target))
                 continue
             }
+            if forSnippet {
+                let consumers = try snippetHosts(for: target, in: platformTargets)
+                if !consumers.isEmpty {
+                    selections += consumers
+                    continue
+                }
+                if let output = target.outputURL, try NativePreviewBinary.isStaticLibrary(at: output, architecture: architecture) {
+                    selections.append(Selection(source: target, host: target))
+                }
+                continue
+            }
             let objectPaths = Set(target.objectFiles.map { $0.resolvingSymlinksInPath().path })
             let sourceOutput = target.outputURL
             let frameworkName = sourceOutput?.pathComponents.last(where: { $0.hasSuffix(".framework") })
             let hosts = try platformTargets.filter { candidate in
                 guard let output = candidate.outputURL, output != sourceOutput else { return false }
-                let app = productBundle(containing: output)
-                if app == nil {
-                    // A static snippet also needs the final link supplied by a
-                    // command-line tool or library, even without an app bundle.
-                    guard forSnippet, FileManager.default.fileExists(atPath: output.path),
-                          let image = try NativePreviewBinary.file(at: output, architecture: architecture),
-                          [.execute, .dylib, .bundle].contains(image.header.fileType) else { return false }
-                }
+                guard let app = productBundle(containing: output) else { return false }
                 if candidate.objectFiles.contains(where: { objectPaths.contains($0.resolvingSymlinksInPath().path) }) { return true }
                 guard let sourceOutput else { return false }
-                if forSnippet {
-                    let product = sourceOutput.resolvingSymlinksInPath()
-                    return try candidate.linkedInputs().files.contains {
-                        let input = $0.resolvingSymlinksInPath()
-                        return input == product || objectPaths.contains(input.path)
-                    }
-                }
-                guard let app else { return false }
                 if try (["a", "o", "dylib"].contains(sourceOutput.pathExtension)
                     || (frameworkName != nil && NativePreviewBinary.isStaticArchive(at: sourceOutput, architecture: architecture)))
                     && candidate.linksProduct(at: sourceOutput) { return true }
@@ -87,8 +95,73 @@ enum NativePreviewStaging {
         var candidates = selections
         let runnable = candidates.filter { $0.host.isRunnable }
         if !runnable.isEmpty { candidates = runnable }
+        if forSnippet, candidates.count > 1 {
+            throw NativePipelineRequired(reason: "Multiple targets link code from \(source.lastPathComponent). Select a scheme that runs one of them.")
+        }
         guard candidates.count == 1 else { throw NativePipelineRequired() }
         return candidates[0]
+    }
+
+    // A static product can reach its final executable through other archives
+    // and relocatable links. Only rebuild products on an actual input path.
+    private static func snippetHosts(for source: NativePreviewBuild.Target, in targets: [NativePreviewBuild.Target]) throws -> [Selection] {
+        let product = source.outputURL?.resolvingSymlinksInPath()
+        let objects = Set(source.objectFiles.map { $0.resolvingSymlinksInPath() })
+        var intermediates: [URL: NativePreviewBuild.Target] = [:]
+        var hosts: [NativePreviewBuild.Target] = []
+        for target in targets {
+            guard let output = target.outputURL?.resolvingSymlinksInPath(), output != product else { continue }
+            if productBundle(containing: output) != nil {
+                hosts.append(target)
+            } else if FileManager.default.fileExists(atPath: output.path) {
+                if try NativePreviewBinary.isStaticLibrary(at: output, architecture: source.architecture) {
+                    intermediates[output] = target
+                } else if let image = try NativePreviewBinary.file(at: output, architecture: source.architecture),
+                          [.execute, .dylib, .bundle].contains(image.header.fileType) {
+                    hosts.append(target)
+                }
+            }
+        }
+        func selection(for host: NativePreviewBuild.Target) throws -> Selection? {
+            var merged: [NativePreviewBuild.Target] = []
+            var visited: [URL: Bool] = [:]
+            @MainActor
+            func includesSource(_ target: NativePreviewBuild.Target) throws -> Bool {
+                var found = target.objectFiles.contains { objects.contains($0.resolvingSymlinksInPath()) }
+                let files: [URL]
+                do { files = try target.linkDependencies(includingAutolinks: true).files }
+                catch let error as NativePipelineRequired {
+                    // An unrelated archive can outlive its link file list. Its
+                    // contents still identify the objects libtool merged.
+                    guard let product, let output = target.outputURL,
+                          try NativePreviewBinary.isStaticArchive(at: output, architecture: source.architecture) else { throw error }
+                    let members = try NativePreviewBinary.archiveMemberIndices(at: output, architecture: source.architecture)
+                    let merged = try NativePreviewBinary.mergedMembers(in: output, loaded: members, inputs: [product],
+                        architecture: source.architecture)
+                    if !found, merged.objects.isEmpty, merged.archives.isEmpty { return false }
+                    throw error
+                }
+                for file in files {
+                    let input = file.resolvingSymlinksInPath()
+                    if input == product || objects.contains(input) { found = true }
+                    guard let child = intermediates[input] else { continue }
+                    if visited[input] == nil {
+                        visited[input] = false
+                        if try includesSource(child) {
+                            visited[input] = true
+                            merged.append(child)
+                        }
+                    }
+                    if visited[input] == true { found = true }
+                }
+                return found
+            }
+            guard try includesSource(host) else { return nil }
+            return Selection(source: source, host: host, intermediates: merged)
+        }
+        let runnable = try hosts.filter(\.isRunnable).compactMap(selection)
+        if !runnable.isEmpty { return runnable }
+        return try hosts.filter { !$0.isRunnable }.compactMap(selection)
     }
 
     static func productBundle(containing output: URL) -> URL? {
@@ -154,12 +227,13 @@ enum NativePreviewStaging {
         var products: [URL: String] = [:]
         var relocations: [Relocation] = []
         var rootLibraries: [String] = []
+        var sanitizerRuntimes: [URL] = []
     }
 
     static func frameworkDependencies(for roots: [NativePreviewBuild.Target], targets: [NativePreviewBuild.Target],
                                       platform: NativePreviewPlatform, in products: URL, agentApp: URL? = nil,
                                       sourceProduct: URL? = nil, linkedImages: [URL: LinkedPreviewImage] = [:],
-                                      environment: [String: String] = [:], nativeApp: URL? = nil,
+                                      environment: [String: String] = [:], nativeApp: URL? = nil, executable: URL? = nil,
                                       originalExecutableDirectory: URL? = nil) throws -> FrameworkDependencies {
         typealias SearchPath = (framework: Bool, url: URL)
         typealias Library = (output: URL, product: URL, identifier: String, dependencies: [String], rpaths: [String], target: NativePreviewBuild.Target?)
@@ -176,7 +250,7 @@ enum NativePreviewStaging {
             var isDirectory: ObjCBool = false
             guard unsafe FileManager.default.fileExists(atPath: output.path, isDirectory: &isDirectory), !isDirectory.boolValue else { return nil }
             if output == nativeImage, let image = try NativePreviewBinary.file(at: output, architecture: architecture),
-               image.header.fileType == .execute {
+               image.header.fileType == .execute || image.header.fileType == .bundle {
                 return (output, output, image.imagePath, image.dependencies.map(\.dylib.name), image.rpaths, target)
             }
             guard let image = try NativePreviewBinary.dynamicLibrary(at: output, architecture: architecture) else { return nil }
@@ -197,7 +271,7 @@ enum NativePreviewStaging {
             let base: URL
             if prefix == "@loader_path" {
                 base = importer.deletingLastPathComponent()
-            } else if prefix == "@executable_path", nativeApp != nil, let output = nativeImage {
+            } else if prefix == "@executable_path", nativeApp != nil, let output = executable ?? nativeImage {
                 base = productBundle(containing: output).map { platform.executableDirectory(in: $0) }
                     ?? output.deletingLastPathComponent()
             } else {
@@ -208,7 +282,7 @@ enum NativePreviewStaging {
             var directories = [base]
             if let originalExecutableDirectory, let nativeImage, let stagedRoot,
                base.pathComponents.starts(with: stagedRoot) {
-                let relative = relativePath(from: nativeImage.deletingLastPathComponent(), to: base)
+                let relative = relativePath(from: (executable ?? nativeImage).deletingLastPathComponent(), to: base)
                 directories.append(originalExecutableDirectory.appendingPathComponent(relative).standardizedFileURL)
             }
             let suffix = String(path.dropFirst(prefix.count).dropFirst())
@@ -278,7 +352,7 @@ enum NativePreviewStaging {
             let runtimePaths = current.library.rpaths.flatMap { runtimeURLs($0, importer: current.library.output) }
                 + current.inheritedPaths
             let linkedImage = linkedImage(at: current.library.output)
-            let inputs = try linkedImage == nil ? current.library.target?.linkedInputs() : nil
+            let inputs = try linkedImage == nil ? current.library.target?.linkDependencies() : nil
             let searchPaths = (linkedImage?.searchPaths ?? inputs?.searchPaths ?? []) + current.inheritedLinkPaths
             let linkedLibraries = try (linkedImage?.linkInputs ?? inputs?.files ?? []).compactMap { candidate in
                 try libraries.first { $0.output.resolvingSymlinksInPath() == candidate.resolvingSymlinksInPath() }
@@ -288,25 +362,26 @@ enum NativePreviewStaging {
                 let matches = libraries.filter { $0.identifier == name || $0.output.path == name }
                 var dependency: Library?
                 var resolvedInNativeApp = false
-                // Existing native products keep their packaging and loader paths. Only newly reachable code is staged.
-                if nativeApp != nil {
+                // dyld can load a different image with the same install name
+                // as the one used for linking. Resolve loader paths in order.
+                let system = name.hasPrefix("/usr/lib/") || name.hasPrefix("/System/Library/")
+                if !system {
                     let candidates = name.hasPrefix("@rpath/")
                         ? runtimePaths.map { $0.appendingPathComponent(String(name.dropFirst("@rpath/".count))) }
                         : runtimeURLs(name, importer: current.library.output)
-                    for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
-                        if try nativePath(candidate) != nil, var resolved = try library(at: candidate) {
-                            // An embedded copy keeps its loader paths, but the original
-                            // target owns the link command for the next dependency.
-                            if let original = try libraries.first(where: { library in
-                                try library.identifier == resolved.identifier && library.target != nil &&
-                                    NativePreviewBinary.matches(library.output, resolved.output, architecture: architecture)
-                            }) {
-                                resolved.target = original.target
-                            }
-                            dependency = resolved
-                            resolvedInNativeApp = name.hasPrefix("@")
-                            break
+                    for candidate in candidates {
+                        guard var resolved = try library(at: candidate) else { continue }
+                        // The original target owns the link command for
+                        // dependencies of an embedded or copied image.
+                        if let original = try libraries.first(where: { library in
+                            try library.identifier == resolved.identifier && library.target != nil &&
+                                NativePreviewBinary.matches(library.output, resolved.output, architecture: architecture)
+                        }) {
+                            resolved.target = original.target
                         }
+                        dependency = resolved
+                        resolvedInNativeApp = try name.hasPrefix("@") && nativePath(candidate) != nil
+                        break
                     }
                 }
                 if dependency == nil { dependency = matches.first { $0.output.path == name } }
@@ -314,18 +389,13 @@ enum NativePreviewStaging {
                     let linked = linkedLibraries.filter { $0.identifier == name || $0.output.path == name }
                     if linked.count == 1 { dependency = linked[0] }
                 }
-                if dependency == nil, name.hasPrefix("/usr/lib/") || name.hasPrefix("/System/Library/") { continue }
-                if dependency == nil {
-                    let candidates: [URL]
-                    if name.hasPrefix("@rpath/") {
-                        let relative = String(name.dropFirst("@rpath/".count))
-                        let paths = searchPaths.filter { $0.framework == relative.contains(".framework/") }.map(\.url)
-                        candidates = (runtimePaths + paths).map { $0.appendingPathComponent(relative) }
-                    } else {
-                        candidates = runtimeURLs(name, importer: current.library.output)
-                    }
+                if dependency == nil, system { continue }
+                if dependency == nil, name.hasPrefix("@rpath/") {
+                    let relative = String(name.dropFirst("@rpath/".count))
+                    let paths = searchPaths.filter { $0.framework == relative.contains(".framework/") }.map(\.url)
                     // Prebuilt inputs have no native target record; their real load commands and linker paths locate them.
-                    for candidate in candidates {
+                    for directory in paths {
+                        let candidate = directory.appendingPathComponent(relative)
                         if let built = libraries.first(where: { $0.output.resolvingSymlinksInPath() == candidate.resolvingSymlinksInPath() }) {
                             dependency = built
                             break
@@ -350,6 +420,10 @@ enum NativePreviewStaging {
                         replacement: replacement))
                 }
                 if visited.insert(dependency.output.resolvingSymlinksInPath()).inserted {
+                    let name = dependency.output.lastPathComponent
+                    if name.hasPrefix("libclang_rt."), name.hasSuffix("_dynamic.dylib") {
+                        result.sanitizerRuntimes.append(products.appendingPathComponent(target).standardizedFileURL)
+                    }
                     pending.append((dependency, runtimePaths, searchPaths))
                 }
             }
@@ -428,7 +502,7 @@ enum NativePreviewStaging {
             let archive = try NativePreviewBinary.isStaticArchive(at: output, architecture: architecture)
             guard try archive || NativePreviewBinary.isStaticLibrary(at: output, architecture: architecture) else { continue }
             let inputs = try target.linkedInputs()
-            result.searchPaths += target.searchPaths(in: inputs.arguments.map(\.value)) + target.compilerSearchPaths
+            result.searchPaths += try target.searchPaths(in: inputs.arguments.map(\.value)) + target.compilerSearchPaths
             for input in inputs.files {
                 let path = input.resolvingSymlinksInPath()
                 if outputs.contains(path) {
@@ -526,17 +600,17 @@ enum NativePreviewStaging {
         guard let output = source.outputURL else {
             throw NativeRuntimeError.unsupportedContract("The static preview target has no linked product")
         }
-        let input = directory.appendingPathComponent(try NativePreviewBinary.isStaticArchive(at: output)
-            ? "PreviewSource.a" : output.lastPathComponent)
-        try copyReplacingItem(output, to: input)
         return try await withLinkFiles(in: directory) { auxiliary in
-            let command = try hostedStaticProductCommand(source: source, host: host, product: input, image: image,
+            let inputs = try host.linkedInputs()
+            let linked = try stagedOutput(for: host, inputs: inputs, in: auxiliary, fallback: image)
+            let command = try hostedStaticProductCommand(source: source, host: host, inputs: inputs, product: output, image: linked,
                 directory: auxiliary.appendingPathComponent("PreviewLink", isDirectory: true), installName: installName)
             try await process.runCompiler(command, responseFile: auxiliary.appendingPathComponent("HostLink.rsp"),
-                directory: host.linkerDirectory)
+                directory: host.driverDirectory)
+            if linked != image { try copyReplacingItem(linked, to: image) }
             _ = try await process.run("/usr/bin/codesign", ["--force", "--sign", "-", image.path])
-            let inputs = try host.linkedInputs(in: command)
-            return LinkedPreviewImage(url: image, searchPaths: inputs.searchPaths, linkInputs: inputs.files)
+            let staged = try host.linkedInputs(in: command)
+            return LinkedPreviewImage(url: image, searchPaths: staged.searchPaths, linkInputs: staged.files)
         }
     }
 
@@ -577,10 +651,13 @@ enum NativePreviewStaging {
         var result: [URL] = []
         for input in try source.linkedInputs().files {
             var isDirectory: ObjCBool = false
-            guard unsafe FileManager.default.fileExists(atPath: input.path, isDirectory: &isDirectory), !isDirectory.boolValue else { continue }
-            if try NativePreviewBinary.isStaticLibrary(at: input, architecture: source.architecture, includingArchives: includeArchives) {
-                result.append(input.resolvingSymlinksInPath())
-            }
+            if unsafe FileManager.default.fileExists(atPath: input.path, isDirectory: &isDirectory) {
+                guard !isDirectory.boolValue, try NativePreviewBinary.isStaticLibrary(at: input, architecture: source.architecture,
+                    includingArchives: includeArchives) else { continue }
+            } else if !includeArchives { continue }
+            // libtool can include C and generated inputs that Xcode does not
+            // list among the Swift objects. Their archive members survive cleanup.
+            result.append(input.resolvingSymlinksInPath())
         }
         return result
     }
@@ -593,12 +670,31 @@ enum NativePreviewStaging {
         return try await NativePreviewTool.withStagedDirectory(in: parent, operation: operation)
     }
 
+    // swiftc infers the module name of link-time sources from the output
+    // basename. Keep it even when the renderer needs a different final name.
+    static func stagedOutput(for target: NativePreviewBuild.Target, inputs: NativePreviewBuild.Target.LinkInputs,
+                             in directory: URL, fallback: URL) throws -> URL {
+        guard inputs.driverArguments.contains(where: \.isSwiftSource), let product = target.outputURL,
+              product.lastPathComponent != fallback.lastPathComponent else { return fallback }
+        let stage = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        return stage.appendingPathComponent(product.lastPathComponent)
+    }
+
     private static func hostedStaticProductCommand(source: NativePreviewBuild.Target, host: NativePreviewBuild.Target,
+                                                   inputs: NativePreviewBuild.Target.LinkInputs,
                                                    product: URL, image: URL, directory: URL, installName: String?) throws -> [String] {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let inputs = try host.linkedInputs()
         let mergesArchives = try NativePreviewBinary.isStaticArchive(at: product)
-        var owned = Set((source.objectFiles + [source.outputURL].compactMap { $0 }).map { $0.resolvingSymlinksInPath() })
+        // -all_load already includes unreferenced preview registries. A second
+        // -force_load would duplicate symbols from an autolinked archive.
+        if mergesArchives, inputs.arguments.contains(where: { $0.value == "-all_load" }), try host.linksProduct(at: product) {
+            return try stagedLinkCommand(host, arguments: inputs.driverArguments, output: image, directory: directory,
+                installName: installName, linkerArguments: ["-headerpad_max_install_names"]) { $0 }
+        }
+        let input = directory.appendingPathComponent(mergesArchives ? "PreviewSource.a" : product.lastPathComponent)
+        try copyReplacingItem(product, to: input)
+        var owned = Set((source.objectFiles + [product]).map { $0.resolvingSymlinksInPath() })
         // A relocatable link can leave archive members for the host's final link.
         owned.formUnion(try mergedInputs(of: source, includeArchives: mergesArchives))
         func owns(_ path: String) -> Bool {
@@ -614,7 +710,7 @@ enum NativePreviewStaging {
         let sourceFlags = try source.linkedInputs().arguments.map(\.value)
         return try stagedLinkCommand(host, arguments: inputs.driverArguments, output: image, directory: directory,
             installName: installName, additionalSearchPaths: source.searchPaths(in: sourceFlags) + source.compilerSearchPaths,
-            replacement: (product, mergesArchives), linkerArguments: ["-headerpad_max_install_names"],
+            replacement: (input, mergesArchives), linkerArguments: ["-headerpad_max_install_names"],
             excludingLibrary: ownsLibrary) { owns($0) ? nil : $0 }
     }
 
@@ -628,6 +724,30 @@ enum NativePreviewStaging {
             for argument in arguments { command += ["-Xclang-linker", "-Xlinker", "-Xclang-linker", argument] }
         } else {
             for argument in arguments { command += ["-Xlinker", argument] }
+        }
+    }
+
+    static func swiftModuleCaches(in directory: URL) -> [String] {
+        let cache = directory.appendingPathComponent("ModuleCache").path
+        return ["-module-cache-path", cache, "-sdk-module-cache-path", cache, "-clang-scanner-module-cache-path", cache]
+    }
+
+    // A build phase can remove a -sectcreate input after linking. Its
+    // bytes remain in the matching slice of the product that consumed it.
+    static func sectionInput(_ path: String, segment: String, name: String, target: NativePreviewBuild.Target,
+                             directory: URL) throws -> String {
+        guard let input = target.url(for: path), let product = target.outputURL else { return path }
+        do {
+            _ = try input.checkResourceIsReachable()
+            return path
+        } catch CocoaError.fileReadNoSuchFile {
+            guard let file = try NativePreviewBinary.file(at: product, architecture: target.architecture),
+                  let data = try NativePreviewBinary.sections(in: file, at: product, segment: segment, names: [name])[name] else {
+                return path
+            }
+            let copy = directory.appendingPathComponent(UUID().uuidString)
+            try data.write(to: copy)
+            return copy.path
         }
     }
 
@@ -653,41 +773,66 @@ enum NativePreviewStaging {
         }
         var removed: [Int: ObjectSlot] = [:]
         var lists: [(file: URL, entries: [String])] = []
-        var remaining: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
+        var remaining: [NativePreviewBuild.Target.LinkDestination: (count: Int, section: [String]?)] = [:]
         var options: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
+        var redirectedOutput = false
+        var llvm: [NativePreviewBuildInputs.ForwardedArgument] = []
+        let suffixes = NativePreviewBuild.Target.imageSuffixes(in: original.map(\.value))
         for index in original.indices.dropFirst() {
-            let value = original[index].value
+            let value = original[index].linkerValue(swift: swift)
             let destination = original[index].destination
             guard destination != .compiler && destination != .clangCompiler else { continue }
             // Swift and Clang pass positional inputs to ld. Values consumed
             // by the driver itself never supply operands to linker options.
             let bare = (destination == .clang || destination == .driver) && !value.hasPrefix("-")
-                && options[destination] == nil && remaining[destination, default: 0] == 0
+                && options[destination] == nil && remaining[destination] == nil
             func stagedInput(_ path: String, option: Int? = nil, list: (index: Int, offset: Int)? = nil) -> String? {
-                let file = transformFile(path)
+                var input = path
+                if !suffixes.isEmpty, list == nil, let file = target.url(for: path),
+                   let variant = NativePreviewBuild.Target.imageVariant(of: file, libraryOption: option != nil, suffixes: suffixes) {
+                    input = variant.path
+                }
+                let file = transformFile(input)
                 if file == nil && replacement?.archive == false && removed[index] == nil {
                     removed[index] = ObjectSlot(input: index, option: option, list: list)
                 }
-                return file
+                return file == input ? path : file
             }
             let layer: NativePreviewBuild.Target.LinkDestination =
                 bare || destination == .clangLinker || destination == .architectureLinker ? .linker : destination
-            if let count = remaining[layer], count > 0 {
-                remaining[layer] = count - 1
+            if var operands = remaining.removeValue(forKey: layer) {
+                if operands.count > 1 {
+                    operands.section?.append(value)
+                    operands.count -= 1
+                    remaining[layer] = operands
+                } else if let names = operands.section {
+                    staged[index]?.value = try sectionInput(value, segment: names[0], name: names[1], target: target, directory: directory)
+                }
                 continue
             }
             if let start = options.removeValue(forKey: layer) {
                 let option = original[start].value
-                if NativePreviewBuild.Target.linkOutputOptions.contains(option) {
-                    let path = option == "-o" ? output.path : option == "-install_name" ? installName ?? value
-                        : directory.appendingPathComponent(URL(filePath: value).lastPathComponent).path
+                if option == "-mllvm" {
+                    llvm.append((value, [start, index]))
+                } else if NativePreviewBuild.Target.linkOutputOptions.contains(option) {
                     // This may be Swift's only input. Clang checks positional
                     // paths for existence before ld sees the output option.
                     let positional = swift && bare && destination == .driver
-                    if positional && option != "-install_name" && option != "-o" {
-                        try Data().write(to: URL(filePath: path), options: .withoutOverwriting)
+                    switch option {
+                    case "-o":
+                        staged[index]?.value = output.path
+                        redirectedOutput = true
+                    case "-install_name": staged[index]?.value = installName ?? value
+                    case "-cache_path_lto", "-cache_dir":
+                        // ld may also prune existing files in its cache.
+                        let cache = directory.appendingPathComponent("LinkCache-\(start)", isDirectory: true)
+                        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+                        staged[index]?.value = cache.path
+                    default:
+                        let file = directory.appendingPathComponent(URL(filePath: value).lastPathComponent)
+                        if positional { try Data().write(to: file, options: .withoutOverwriting) }
+                        staged[index]?.value = file.path
                     }
-                    staged[index]?.value = path
                     if bare && !positional { staged[index]?.destination = original[start].destination }
                 } else if option == "-filelist" {
                     var entries: [String] = []
@@ -704,7 +849,7 @@ enum NativePreviewStaging {
                     staged[start] = nil
                     staged[index] = nil
                 }
-            } else if NativePreviewBuild.Target.linkOutputOptions.contains(value) || value == "-filelist"
+            } else if NativePreviewBuild.Target.linkOutputOptions.contains(value) || value == "-filelist" || value == "-mllvm"
                         || NativePreviewBuild.Target.fileOptions.contains(value) || NativePreviewBuild.Target.frameworkOptions.contains(value) {
                 options[layer] = index
             } else if let option = NativePreviewBuild.Target.libraryOption(for: value) {
@@ -712,20 +857,27 @@ enum NativePreviewStaging {
                 else if excludingLibrary(false, String(value.dropFirst(option.count))) { staged[index] = nil }
             } else {
                 let count = NativePreviewBuild.Target.nonInputOperandCount(for: value)
-                if count > 0 { remaining[layer] = count }
-                else if let replacement = stagedInput(value) { staged[index]?.value = replacement }
+                if count > 0 {
+                    remaining[layer] = (count, value == "-sectcreate" ? [] : nil)
+                } else if let replacement = stagedInput(value) { staged[index]?.value = replacement }
                 else { staged[index] = nil }
             }
         }
         if let index = options.values.first(where: { NativePreviewBuild.Target.linkOutputOptions.contains(original[$0].value) }) {
             throw NativeRuntimeError.unsupportedContract("Could not identify the output path for \(original[index].value) in \(target.buildableName).")
         }
+        guard redirectedOutput || target.outputURL == nil else {
+            throw NativeRuntimeError.unsupportedContract("Could not redirect the link output for \(target.buildableName).")
+        }
+        // Swift, Clang and architecture-specific flags can supply different
+        // halves of the same LTO option. ld receives one ordered stream.
+        for index in NativePreviewBuildInputs.llvmOutputSlots(in: llvm) { staged[index] = nil }
         // Decide after removing complete option/operand pairs. Use the first
         // slot seen by ld unless Swift would otherwise lose its only input.
         let needsSwiftInput = swift && !staged.contains { $0?.swiftInput != nil }
         var pendingObject = replacement.flatMap { $0.archive ? nil : $0.file }
         if let file = pendingObject,
-           let slot = NativePreviewBuild.Target.linkerOrder(original).lazy.compactMap({ removed[$0] }).first(where: { slot in
+           let slot = NativePreviewBuild.Target.linkerOrder(original, swift: swift).lazy.compactMap({ removed[$0] }).first(where: { slot in
                !needsSwiftInput || original[slot.input].swiftInput != nil || slot.option.flatMap { original[$0].swiftInput } != nil
            }) {
             if let list = slot.list {
@@ -796,6 +948,7 @@ enum NativePreviewStaging {
             else { appendLinkerArguments([pendingObject.path], to: &result) }
         }
         appendLinkerArguments(linkerArguments, to: &result)
+        if original.contains(where: \.isSwiftSource) { result += swiftModuleCaches(in: directory) }
         if !swiftInputs.isEmpty { result += ["--"] + swiftInputs }
         return result
     }

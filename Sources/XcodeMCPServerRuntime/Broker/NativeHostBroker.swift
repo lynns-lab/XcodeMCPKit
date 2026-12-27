@@ -127,11 +127,20 @@ package final class NativeHostBroker: ServerRuntimeServing, Sendable {
     private func guiConnection() throws -> NativeHostConnection {
         try state.withLockedValue { storage in
             guard !storage.stopped, storage.resetsInProgress == 0 else { throw CancellationError() }
+            let pinnedPID = (guiSessionFactory as? GUIXcodeSessionFactory)?.pinnedProcessID
+            // A new bridge inherits the same explicit PID. Xcode's own
+            // connection timeout exceeds the broker's catalog timeout.
+            if let pid = pinnedPID, pid > 0, kill(pid, 0) == -1, errno == ESRCH {
+                storage.guiConnection?.retire(drainReplies: true)
+                let message = "Xcode (pid \(pid)) is no longer running. To reconnect, " + GUIXcodeSessionFactory.updatePin
+                throw NativeHostBrokerReplyError(description: message, reply: .error(id: nil, code: -32001, message: message))
+            }
             if let connection = storage.guiConnection { return connection }
             let connection = NativeHostConnection(factory: guiSessionFactory,
                 handshake: Self.initializeParams,
                 handshakeTimeout: handshakeTimeout, catalogTimeout: catalogTimeout,
                 prewarmsCatalog: false, clock: clock, logger: ServerLogging.make("mcpbridge"),
+                retireOnResponse: { GUIXcodeSessionFactory.explainConnectionFailure(in: &$0, pinned: pinnedPID != nil) },
                 onEvent: { [weak self] event in self?.receive(event, from: Self.guiHostIdentifier) })
             storage.guiConnection = connection
             return connection

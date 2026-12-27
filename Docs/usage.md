@@ -101,6 +101,9 @@ entitlements with an ad hoc signature. Capabilities that require a provisioning
 profile may be unavailable.
 
 The snippet runs on the main actor and can use `try` and `await`.
+The launcher loads Core Foundation to run the main thread's event loop.
+As a result, `dlsym` can find symbols in the snippet process that the
+app would not load on its own.
 Standard input is closed, so `readLine()` returns `nil`.
 For console output over 32 MiB, `executionResults` reports the byte count
 and the path to a file containing the complete output on the host.
@@ -142,6 +145,16 @@ to `XcodeMessageSend`. This request checks the connection.
 Apple's `mcpbridge` returns `response.pong` for a successful ping. Use
 `messages.list` to discover the messages available in that tab. Standalone
 headless hosts have no GUI tabs and omit this tool.
+
+If Xcode rejects or drops the GUI connection, bring the workspace window to
+the front and call `XcodeListWindows` again. Use the new list to select the
+tab. The server replaces the disconnected bridge and keeps headless workspaces
+open. It never resends the failed message. Check whether the action completed
+before repeating it.
+
+If you set `MCP_XCODE_PID` and that Xcode process has exited, restart the
+server with the new PID. To let the server select a running instance of
+the chosen Xcode installation, unset `MCP_XCODE_PID` before restarting.
 
 ## Collect crash reports
 

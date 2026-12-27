@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 import XcodeMCPWire
 @testable import XcodeMCPNativeRuntime
@@ -121,14 +122,9 @@ struct NativePreviewProcessTests {
     @Test func cancelledCommandFinishesAfterItsChildExits() async throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
-        let marker = fixture.root.appendingPathComponent("pid")
-        let command = "echo $$ > '\(marker.path)'; exec /bin/sleep 60"
         let log = fixture.root.appendingPathComponent("out.log")
-        let task = Task { try await fixture.process.run("/bin/sh", ["-c", command], outputLog: log) }
-        while !FileManager.default.fileExists(atPath: marker.path) {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        let pid = try #require(Int32(String(contentsOf: marker, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)))
+        let (task, pid) = try await fixture.startChild(ignoringTermination: false, outputLog: log)
+        defer { task.cancel() }
         // Cancelling must not try to read the output, even if the log has disappeared.
         try FileManager.default.removeItem(at: log)
         task.cancel()
@@ -139,55 +135,66 @@ struct NativePreviewProcessTests {
         #expect(kill(pid, 0) == -1)
     }
 
-    @Test func cancelledCommandThatIgnoresTerminationIsReaped() async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        let marker = fixture.root.appendingPathComponent("pid")
-        let command = "trap '' TERM; echo $$ > '\(marker.path)'; exec /bin/sleep 12"
-        let readinessDeadline = ContinuousClock.now.advanced(by: .seconds(5))
-        let task = Task { try await fixture.process.run("/bin/sh", ["-c", command]) }
-        defer { task.cancel() }
-        var identifier: Int32?
-        while identifier == nil, ContinuousClock.now < readinessDeadline {
-            if let value = try? String(contentsOf: marker, encoding: .utf8) {
-                identifier = Int32(value.trimmingCharacters(in: .whitespacesAndNewlines))
+    @Test(arguments: [false, true])
+    func cancellationWaitsForDescendantsInAnotherProcessGroup(denyKill: Bool) async throws {
+        let fixture = try Fixture { pid, signal in
+            if denyKill && signal == SIGKILL {
+                errno = EPERM
+                return -1
             }
-            if identifier == nil { try await Task.sleep(for: .milliseconds(10)) }
+            return kill(pid, signal)
         }
-        let pid = try #require(identifier)
+        defer { fixture.remove() }
+        let (task, pid) = try await fixture.startChild("""
+            set -m
+            /bin/sh -c 'trap "" TERM; echo $$ > "$1"; exec /bin/sleep 15' child "$1" &
+            wait
+            """)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("A cancelled preview command returned success")
+        } catch is CancellationError {
+            #expect(!denyKill)
+            #expect(kill(pid, 0) == -1)
+        } catch {
+            #expect(denyKill)
+            #expect(String(describing: error).contains("PID \(pid)"))
+            if denyKill { #expect(kill(pid, SIGKILL) == 0) }
+        }
+    }
+
+    @Test func cancelledCommandThatIgnoresTerminationIsReaped() async throws {
+        let forced = Mutex<ContinuousClock.Instant?>(nil)
+        let fixture = try Fixture { pid, signal in
+            if signal == SIGKILL { forced.withLock { $0 = .now } }
+            return kill(pid, signal)
+        }
+        defer { fixture.remove() }
+        let (task, pid) = try await fixture.startChild(ignoringTermination: true)
         let cancelledAt = ContinuousClock.now
         task.cancel()
         do {
             _ = try await task.value
             Issue.record("A cancelled preview command returned success")
         } catch is CancellationError {}
-        #expect(cancelledAt.duration(to: ContinuousClock.now) < .seconds(5))
+        let forcedAt = try #require(forced.withLock { $0 })
+        #expect(cancelledAt.duration(to: forcedAt) < .seconds(5))
         #expect(kill(pid, 0) == -1)
     }
 
     @Test func failedCancellationReportsItsLiveChildAndObservesItsEventualExit() async throws {
+        let forced = Mutex<ContinuousClock.Instant?>(nil)
         let fixture = try Fixture(sendSignal: { identifier, signal in
             if signal == SIGKILL {
+                forced.withLock { $0 = .now }
                 errno = EPERM
                 return -1
             }
             return kill(identifier, signal)
         })
         defer { fixture.remove() }
-        let marker = fixture.root.appendingPathComponent("pid")
-        let command = "trap '' TERM; echo $$ > '\(marker.path)'; exec /bin/sleep 12"
-        let readinessDeadline = ContinuousClock.now.advanced(by: .seconds(5))
-        let task = Task { try await fixture.process.run("/bin/sh", ["-c", command]) }
-        defer { task.cancel() }
-        var identifier: Int32?
-        while identifier == nil, ContinuousClock.now < readinessDeadline {
-            if let value = try? String(contentsOf: marker, encoding: .utf8) {
-                identifier = Int32(value.trimmingCharacters(in: .whitespacesAndNewlines))
-            }
-            if identifier == nil { try await Task.sleep(for: .milliseconds(10)) }
-        }
-        let pid = try #require(identifier)
-        defer { _ = kill(pid, SIGKILL) }
+        let (task, pid) = try await fixture.startChild(ignoringTermination: true)
         let cancelledAt = ContinuousClock.now
         task.cancel()
         var terminationFailure: NativePreviewProcess.TerminationFailure?
@@ -198,7 +205,9 @@ struct NativePreviewProcessTests {
             terminationFailure = error
         }
         let failure = try #require(terminationFailure)
-        #expect(cancelledAt.duration(to: ContinuousClock.now) < .seconds(5))
+        defer { if failure.process.isRunning { _ = kill(pid, SIGKILL) } }
+        let forcedAt = try #require(forced.withLock { $0 })
+        #expect(cancelledAt.duration(to: forcedAt) < .seconds(5))
         #expect(failure.errnoValue == EPERM)
         #expect(failure.executable == "/bin/sh")
         #expect(failure.processIdentifier == pid)
@@ -230,6 +239,36 @@ struct NativePreviewProcessTests {
             try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/Frameworks/IDEFoundation.framework"), withIntermediateDirectories: true)
             process = NativePreviewProcess(installation: try NativeXcodeInstallation(developerDirectory: app), artifacts: root,
                                            sendSignal: sendSignal)
+        }
+
+        func startChild(ignoringTermination: Bool, outputLog: URL? = nil) async throws -> (Task<String, any Error>, Int32) {
+            let trap = ignoringTermination ? "trap '' TERM; " : ""
+            return try await startChild(trap + #"echo $$ > "$1" && exec /bin/sleep 60"#, outputLog: outputLog)
+        }
+
+        func startChild(_ command: String, outputLog: URL? = nil) async throws -> (Task<String, any Error>, Int32) {
+            let marker = root.appendingPathComponent("pid")
+            let task = Task { try await process.run("/bin/sh", ["-c", command, "sh", marker.path], outputLog: outputLog) }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            do {
+                // The main actor can resume after the deadline with a ready child.
+                while true {
+                    if let value = try? String(contentsOf: marker, encoding: .utf8),
+                       value.hasSuffix("\n"), let pid = Int32(value.dropLast()) {
+                        return (task, pid)
+                    }
+                    try #require(ContinuousClock.now < deadline, "The child did not publish its PID")
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+            } catch {
+                task.cancel()
+                // The failed-termination fixture deliberately denies SIGKILL.
+                if case .failure(let failure as NativePreviewProcess.TerminationFailure) = await task.result,
+                   failure.process.isRunning {
+                    #expect(kill(failure.processIdentifier, SIGKILL) == 0)
+                }
+                throw error
+            }
         }
 
         func remove() { try? FileManager.default.removeItem(at: root) }

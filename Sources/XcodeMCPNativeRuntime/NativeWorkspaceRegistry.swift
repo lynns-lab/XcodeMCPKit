@@ -5,6 +5,7 @@ import XcodeMCPNativeSwiftABI
 @MainActor
 final class NativeWorkspaceRegistry {
     private let runtime = ABIRuntime.shared
+    let projectInputs = NativePreviewProjectInputs()
     private let registry: AnyObject
     private let listEntries: NativeBoundSwiftMethod<() -> NativeSwiftValue>
     private let setChangeHandler: NativeBoundSwiftMethod<(NativeSwiftValue) -> Void>
@@ -192,6 +193,22 @@ final class NativeWorkspaceRegistry {
         }
         if opensIfMissing { try await prepareDocument(for: selector) }
         return selector
+    }
+
+    func selectionContext(for identifier: String, inspection: NativeWorkspaceSelections.Inspection) async throws -> NativeWorkspaceSelections.Context {
+        guard let workspace = try await workspace(with: identifier) else { return .init() }
+        let project = inspection == .synchronizeProject ? try await projectInputs.prepareSelection(in: workspace) : nil
+        guard let manager = try NativeObjCGetters.object(workspace, selector: "runContextManager") else { return .init(project: project) }
+        let scheme = try NativeObjCGetters.object(manager, selector: "activeRunContext")
+        let destination = try NativeObjCGetters.object(manager, selector: "activeRunDestination")
+        var context = NativeWorkspaceSelections.Context(project: project, scheme: scheme, destination: destination)
+        if destination == nil, let scheme {
+            let references = try? NativeObjCGetters.object(scheme, selector: "ownedBuildableTrackingReferences") as? NSHashTable<AnyObject>
+            let available = try? NativeObjCGetters.object(scheme, selector: "nonFaultingAvailableRunDestinations") as? NSArray
+            context.hasNoBuildables = references?.count == 0
+            context.nativeDestinationsEmpty = available?.count == 0
+        }
+        return context
     }
 
     func prepareDebugger(for identifier: String) async throws {

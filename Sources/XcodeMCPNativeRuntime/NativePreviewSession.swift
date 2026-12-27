@@ -100,7 +100,9 @@ final class NativePreviewSession {
     var activeUIStage: RendererStage?
     var plan: RetainedPlan?
     var inputRevision: UInt64 = 0
+    private var snippetModuleInputs: NativePreviewInputSnapshot?
 
+    var snippetModulesDirectory: URL { directory.appendingPathComponent("SnippetModules", isDirectory: true) }
     var stagesDirectory: URL { directory.appendingPathComponent("Stages", isDirectory: true) }
     var simulatorDeviceSet: URL { directory.appendingPathComponent("Devices", isDirectory: true) }
     var simctlArguments: [String] { ["simctl", "--set", simulatorDeviceSet.path] }
@@ -108,6 +110,25 @@ final class NativePreviewSession {
     init(directory: URL, artifactsRoot: URL) {
         self.directory = directory
         self.artifactsRoot = artifactsRoot
+    }
+
+    // Clang can reuse a module after same-size header edits within one second.
+    // Retain the inputs of earlier snippets, even if the next one omits their imports.
+    func prepareSnippetModules() throws -> Set<URL> {
+        defer { snippetModuleInputs = nil }
+        if let snapshot = snippetModuleInputs, (try? snapshot.matchesCurrentFiles()) == true {
+            return Set(snapshot.roots)
+        }
+        if FileManager.default.fileExists(atPath: snippetModulesDirectory.path) {
+            try FileManager.default.removeItem(at: snippetModulesDirectory)
+        }
+        return []
+    }
+
+    func retainSnippetModules(inputs: Set<URL>, compiledAfter start: Date) async throws {
+        let snapshot = try? await NativePreviewInputSnapshot.capture(roots: Array(inputs))
+        try Task.checkCancellation()
+        if let snapshot, snapshot.predates(start) { snippetModuleInputs = snapshot }
     }
 
     func stop(_ stage: RendererStage, process: NativePreviewProcess) async throws {

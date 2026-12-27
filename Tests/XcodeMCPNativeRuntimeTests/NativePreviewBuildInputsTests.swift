@@ -340,6 +340,34 @@ struct NativePreviewBuildInputsTests {
         }
     }
 
+    @Test func assemblerAndFrontendLogsKeepTheirOwnOperands() {
+        let log = URL(filePath: "/staged/Assembly.log")
+        var flags = ["-Xclangas", "-as-secure-log-file", "-Xclang", "-as-secure-log-file",
+                     "-mllvm", "-dot-cfg-dir", "-mllvm", "/project/graphs", "-mllvm", "-print-changed=dot-cfg-quiet",
+                     "-Xclangas", "/project/Assembly.log", "-Xclang", "/project/Clang.log"]
+        NativePreviewBuildInputs.isolateForwardedOutputs(in: &flags, assemblerLog: log)
+        #expect(flags == ["-Xclangas", "-as-secure-log-file", "-Xclang", "-as-secure-log-file",
+                          "-Xclangas", log.path, "-Xclang", log.path])
+        var swift = ["-Xllvm", "-print-changed=dot-cfg", "-Xllvm", "-print-changed=diff"]
+        NativePreviewBuildInputs.isolateForwardedOutputs(in: &swift)
+        #expect(swift == ["-Xllvm", "-print-changed=diff"])
+    }
+
+    @Test func importerAndSwiftArgumentsKeepTheirOwnOperands() throws {
+        let wrapped = ["-Xfrontend", "-Xcc", "-Xfrontend", "-DKEEP"]
+        var flags = ["-Xcc", "-index-store-path", "-Xfrontend", "-Xcc", "-Xcc", "/build/index", "-Xfrontend", "-DKEEP"]
+        var config = NativePreviewBuildInputs.ClangConfiguration()
+        try NativePreviewBuildInputs.removeImporterOutputs(from: &flags, directory: nil, architecture: "arm64", tracking: &config)
+        #expect(flags == wrapped)
+
+        let clang = ["-Xcc", "-vfsoverlay", "-Xcc", "/build/Clang.yaml"]
+        let mappings = ["-cache-replay-prefix-map", "/^src", "/project", "-vfsoverlay", "/build/Swift.yaml"]
+        var command = ["-primary-file", "/project/App.swift"] + clang
+        let cached = ["-primary-file", "/^src/App.swift"] + clang + mappings
+        try NativePreviewBuildInputs.restoreSourcePaths(from: cached, in: &command)
+        #expect(command == cached)
+    }
+
     @Test func responseFileDialectsKeepTheirNativeNestedPaths() throws {
         let data = try json(["commands": ["copy": ["tool": "file-copy", "inputs": [], "outputs": ["/build/A.txt"]]]])
         let outer = URL(filePath: "/flags/Outer.rsp")
@@ -351,11 +379,11 @@ struct NativePreviewBuildInputsTests {
                 newline: Data(), nonbreakingSpace: Data()]))
         #expect(gnu?.files == Set([outer, newline, nonbreakingSpace]))
         let first = URL(filePath: "/custom/First File.rsp")
-        let second = URL(filePath: "/custom/Second.rsp")
+        let second = URL(filePath: "/custom/rpath/Second.rsp")
         let swift = NativePreviewBuildInputs.files(manifest: manifest,
             compilerCommands: [.init(arguments: ["@" + outer.path], workingDirectory: URL(filePath: "/custom"),
                 responseFileSyntax: .swiftDriver)],
-            read: reader([manifest: data, outer: Data("// @Ignored.rsp\n@'First File.rsp'\n-DVALUE=1\u{a0}@Second.rsp".utf8),
+            read: reader([manifest: data, outer: Data("// @Ignored.rsp\n@'First File.rsp'\n-DVALUE=1\u{a0}@rpath/Second.rsp".utf8),
                 first: Data(), second: Data()]))
         #expect(swift?.files == Set([outer, first, second]))
     }
