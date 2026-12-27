@@ -307,9 +307,9 @@ final class NativeWorkspaceSelections {
             let pendingBeforeSwitch = states[workspace]?.pendingDestination
             states[workspace]?.pendingDestination = nil
             guard let output else { return applied }
-            // When only the scheme could be restored, record the explicit change
-            // without replacing the other saved choice with Xcode's default.
-            let recovering = !reportsSelection && requested?.isUnknown == false ? requested : nil
+            // Verify the field that changed. The other choice may disappear
+            // during the switch, so retain it for the next operation to restore.
+            let original = applied ?? (requested?.isUnknown == false ? requested : nil)
             // A reload can change the scheme after preparation but before Xcode executes the action.
             if tool != "XcodeSwitchScheme",
                let name = NativeWorkspaceSelection.string(output[tool == "XcodeSwitchTestPlan" ? "schemeName" : "activeSchemeName"]),
@@ -327,7 +327,7 @@ final class NativeWorkspaceSelections {
                    let destination = NativeWorkspaceSelection.string(output["activeDestinationDisplayTitle"]) {
                     // The explicit choice needs the list, not Xcode's default.
                     var selected: NativeWorkspaceSelection
-                    if let original = applied ?? recovering {
+                    if let original {
                         selected = original
                     } else {
                         let current = try await currentSelection(in: workspace, run: run, until: deadline)
@@ -337,8 +337,7 @@ final class NativeWorkspaceSelections {
                     }
                     selected.destination = destination
                     selected.pendingDestination = nil
-                    try await restore(selected, in: workspace, run: run, until: deadline,
-                                      ignoring: recovering == nil ? [] : [\.testPlan])
+                    try await restore(selected, in: workspace, run: run, until: deadline, ignoring: [\.testPlan])
                     return selected
                 }
                 if tool == "XcodeSwitchTestPlan",
@@ -347,11 +346,10 @@ final class NativeWorkspaceSelections {
                     // Only a still-current observation may adopt the default that
                     // appeared during this switch. An intervening client must not
                     // supply the destination merely by selecting the same scheme.
-                    if var previous = applied ?? recovering,
+                    if var previous = original,
                        previous.pendingDestination == nil || previous.pendingDestination != pendingBeforeSwitch {
                         previous.testPlan = plan
-                        try await restore(previous, in: workspace, run: run, until: deadline,
-                                          ignoring: recovering == nil ? [] : [\.destination])
+                        try await restore(previous, in: workspace, run: run, until: deadline, ignoring: [\.destination])
                         return previous
                     }
                     let selected = try await selection(in: workspace, run: run)

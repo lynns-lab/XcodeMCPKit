@@ -320,6 +320,7 @@ struct NativeWorkspaceSelectionsTests {
             output: ["activeTestPlanName": .string("Integration")], reportsSelection: true, in: "w1", run: workspace.run)
         #expect(applied?.testPlan == "Integration")
         #expect(applied?.destination == original.destination)
+        _ = try await selections.prepare(for: "BuildProject", requested: applied, in: "w1", run: workspace.run)
         #expect(workspace.destination == original.destination)
         #expect(workspace.scheme == original.scheme)
         #expect(workspace.testPlan == "Integration")
@@ -344,11 +345,16 @@ struct NativeWorkspaceSelectionsTests {
         #expect(selected == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit"))
     }
 
-    @Test(arguments: ["XcodeSwitchRunDestination", "XcodeSwitchTestPlan"])
-    func bothInvalidChoicesCanBeRepairedInEitherOrder(_ first: String) async throws {
+    @Test(arguments: ["XcodeSwitchRunDestination", "XcodeSwitchTestPlan"], [false, true])
+    func bothInvalidChoicesCanBeRepairedInEitherOrder(_ first: String, removedDuringSwitch: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
-        workspace.unavailableDestination = "Old Mac"
+        if removedDuringSwitch {
+            workspace.destination = "Old Mac"
+            workspace.testPlan = "Retired"
+        } else {
+            workspace.unavailableDestination = "Old Mac"
+        }
         let previous = NativeWorkspaceSelection(scheme: "App", destination: "Old Mac", testPlan: "Retired")
         let run: NativeWorkspaceSelections.Run = { tool, arguments in
             if tool == "XcodeSwitchTestPlan", arguments["testPlanName"] == .string("Retired") {
@@ -360,18 +366,29 @@ struct NativeWorkspaceSelectionsTests {
         var choice = previous
         for tool in [first, second] {
             let reports = try await selections.prepare(for: tool, requested: choice, in: "w1", run: run)
+            if tool == first, removedDuringSwitch {
+                workspace.context.project = NSObject()
+                workspace.destination = "My Mac"
+                workspace.unavailableDestination = "Old Mac"
+                workspace.testPlan = "Unit"
+            }
             let output = try await run(tool, tool == "XcodeSwitchRunDestination"
                 ? ["displayTitle": .string("My Mac")] : ["testPlanName": .string("Unit")])
             let updated = await selections.finish(tool, changesWorkspace: true, output: output, reportsSelection: reports,
                                                   requested: choice, in: "w1", run: run)
             choice = try #require(updated)
             if tool == first {
+                #expect(choice.scheme == previous.scheme)
                 await #expect(throws: NativeToolExecutionError.self) {
                     _ = try await selections.prepare(for: "BuildProject", requested: choice, in: "w1", run: run)
                 }
+                let other = NativeWorkspaceSelection(scheme: "Tool", destination: "Other Mac", testPlan: "ToolTests")
+                try await selections.apply(other, in: "w1", run: run)
             }
         }
         #expect(choice == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit"))
+        _ = try await selections.prepare(for: "BuildProject", requested: choice, in: "w1", run: run)
+        #expect(workspace.scheme == "App")
     }
 
     @Test func anUnavailableDestinationDoesNotDelayEveryRecoveryRequest() async throws {
