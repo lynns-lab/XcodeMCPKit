@@ -807,10 +807,12 @@ final class NativePreviewBuild {
             switch flag.prefix(while: { $0 != "=" }) {
             case "-fsanitize", "-fno-sanitize", "-fsanitize-coverage", "-fno-sanitize-coverage",
                  "-fsanitize-trap", "-fno-sanitize-trap", "-fsanitize-undefined-trap-on-error", "-fno-sanitize-undefined-trap-on-error",
-                 "-fsanitize-link-runtime", "-fno-sanitize-link-runtime",
-                 "-fsanitize-minimal-runtime", "-fno-sanitize-minimal-runtime", "-shared-libsan", "-static-libsan",
-                 "-coverage", "--coverage", "-fprofile-arcs", "-fno-profile-arcs", "-fprofile-instr-generate",
-                 "-fno-profile-instr-generate", "-fprofile-generate", "-fno-profile-generate", "-fcs-profile-generate":
+                 "-fsanitize-link-runtime", "-fno-sanitize-link-runtime", "-fsanitize-minimal-runtime", "-fno-sanitize-minimal-runtime",
+                 "-fsanitize-stable-abi", "-fno-sanitize-stable-abi", "-fsanitize-stats", "-fno-sanitize-stats",
+                 "-shared-libsan", "-static-libsan", "-shared-libasan", "-static-libasan",
+                 "-coverage", "--coverage", "-fprofile-arcs", "-fno-profile-arcs", "-fcreate-profile",
+                 "-fprofile-instr-generate", "-fno-profile-instr-generate", "-fprofile-generate", "-fno-profile-generate",
+                 "-fcs-profile-generate", "-fprofile-generate-cold-function-coverage":
                 return true
             default: return false
             }

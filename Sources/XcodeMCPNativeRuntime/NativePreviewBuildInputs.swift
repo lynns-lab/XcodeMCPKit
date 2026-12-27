@@ -176,7 +176,8 @@ struct NativePreviewBuildInputs {
 
     static func clangAuxiliaryOutputOperands(_ option: String) -> Int? {
         switch option {
-        case "-dependency-file", "-dependency-dot", "-serialize-diagnostic-file", "-index-store-path", "-index-unit-output-path",
+        case "-dependency-file", "-dependency-dot", "-module-dependency-dir", "-serialize-diagnostic-file",
+             "-index-store-path", "-index-unit-output-path",
              "-coverage-notes-file", "-coverage-data-file", "-split-dwarf-output", "-opt-record-file", "-stats-file",
              "-diagnostic-log-file", "-header-include-file", "-stack-usage-file", "-dumpdir", "-dsym-dir",
              "-MJ", "-MF", "-MT", "-MQ", "-serialize-diagnostics", "--serialize-diagnostics", "-gen-cdb-fragment-path":

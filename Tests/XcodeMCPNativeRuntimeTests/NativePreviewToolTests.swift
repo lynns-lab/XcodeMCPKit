@@ -290,6 +290,7 @@ struct NativePreviewToolTests {
                 "-Xllvm", "-stack-usage-file=" + stackUsage.path,
                 "-Xllvm", "-opt-bisect-limit=0", "-Xllvm", "-opt-bisect-print-ir-path=" + records.appendingPathComponent("App.ll").path,
                 "-Xcc", "-Xclang", "-Xcc", "-header-include-file", "-Xcc", "-Xclang", "-Xcc", references.path,
+                "-Xcc", "-Xclang", "-Xcc", "-module-dependency-dir", "-Xcc", "-Xclang", "-Xcc", records.path,
                 "-Xcc", "-Xclang", "-Xcc", "-dump-minimization-hints=" + records.appendingPathComponent("Swift.json").path,
                 "@Compile.rsp", "-emit-reference-dependencies-path", references.path,
                 "-save-optimization-record-path", optimizationRecord.path,
@@ -1965,7 +1966,8 @@ struct NativePreviewToolTests {
         var objects: [(file: URL, sources: Set<URL>)] = [(dependencyObject, [dependencyObject.appendingPathExtension("c")])]
         var compile: [String] = []
         if kind == .hostedObject {
-            try Data("int additional_value(void); int linked_value(void);".utf8).write(to: root.appendingPathComponent("Extra.h"))
+            try Data("int additional_value(void); int linked_value(void); void __llvm_profile_reset_counters(void);".utf8)
+                .write(to: root.appendingPathComponent("Extra.h"))
             try Data(#"module Extra { header "Extra.h" link "Extra" link "Linked" export * }"#.utf8)
                 .write(to: root.appendingPathComponent("module.modulemap"))
             for (library, body) in [
@@ -2088,9 +2090,11 @@ struct NativePreviewToolTests {
                 "-Xarch_arm64", "-Wl,-L," + fallback.path]
             var instrumented = linkedTarget
             instrumented.enableAddressSanitizer = false
+            var stable = host
+            stable.linkCommandLine += ["-fsanitize=address", "-fsanitize-stable-abi"]
             var implicit = host
             implicit.linkCommandLine.removeAll { $0 == linked.path }
-            implicit.linkCommandLine += ["-L", root.path]
+            implicit.linkCommandLine += ["-L", root.path, "-fprofile-generate-cold-function-coverage=" + root.path]
             var optedOut = host
             optedOut.linkCommandLine += ["-fno-sanitize=address", "-fsanitize=undefined", "-fsanitize-trap=undefined"]
             // A second product describes the same object. Its settings must
@@ -2193,8 +2197,9 @@ struct NativePreviewToolTests {
                 (selection, "import Extra\nprint(readSource(), additional_value(), linked_value())", "11 19 6"),
                 (NativePreviewStaging.Selection(source: explicitHost, host: explicitHost, dependencyTargets: [instrumented]),
                     "print(readSource())", "11"),
+                (NativePreviewStaging.Selection(source: stable, host: stable), "print(readSource())", "11"),
                 (NativePreviewStaging.Selection(source: implicit, host: implicit, dependencyTargets: [linkedTarget]),
-                    "import Extra\nprint(readSource(), linked_value())", "11 6"),
+                    "import Extra\n__llvm_profile_reset_counters()\nprint(readSource(), linked_value())", "11 6"),
                 (NativePreviewStaging.Selection(source: optedOut, host: optedOut, dependencyTargets: [linkedTarget]),
                     "print(readSource())", "11"),
                 (NativePreviewStaging.Selection(source: direct, host: direct, dependencyTargets: [linkedTarget, other]),
@@ -2218,9 +2223,10 @@ struct NativePreviewToolTests {
                 let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
                     let program = try await snippet.build(source: swift, selection: context,
                         platform: .macOS, directory: directory, session: session, process: process)
-                    if context.host.linkCommandLine == optedOut.linkCommandLine {
+                    if context.host.linkCommandLine == optedOut.linkCommandLine || context.host.linkCommandLine == stable.linkCommandLine {
                         let libraries = try await process.xcrun(["otool", "-L", program.executable.path])
                         #expect(!libraries.contains("libclang_rt.ubsan"))
+                        #expect(!libraries.contains("libclang_rt.asan"))
                     }
                     return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
                 }
