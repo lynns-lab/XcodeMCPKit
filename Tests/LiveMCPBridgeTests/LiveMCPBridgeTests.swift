@@ -71,12 +71,13 @@ struct NativeHostLiveTests {
                 "workspaceIdentifier": .string(manifest.path),
                 "sourceFilePath": "PackageWorkspaceProbe/Sources/PackageWorkspaceProbe/Probe.swift",
                 "purpose": "Read a file-private value and its package dependency",
-                "codeSnippet": "print(missingValue)",
+                "codeSnippet": "import Foundation\nprint(missingValue)",
             ]
             let failure = try await client.callTool("RunCodeSnippet", arguments: arguments)
             #expect(failure.isError)
             let error = try #require(failure.structuredContent?["error"])
             #expect(error["summary"]?.stringValue?.contains("missingValue") == true)
+            #expect(error["summary"]?.stringValue?.contains(":2:7: error:") == true)
             let path = try #require(error["detailsPath"]?.stringValue)
             #expect(try String(contentsOfFile: path, encoding: .utf8).contains("print(missingValue)"))
 

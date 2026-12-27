@@ -49,7 +49,7 @@ struct NativePreviewBuildInputs {
     // Auxiliary files produced by that compilation belong to the original build.
     private static let llvmOutputOptions: Set<Substring> = [
         "stack-usage-file", "info-output-file", "save-ir", "save-irgen", "save-sil", "sil-stats-output-file",
-        "as-secure-log-file", "ir-dump-directory", "module-summary-dot-file", "print-on-crash-path",
+        "as-secure-log-file", "ir-dump-directory", "module-summary-dot-file", "print-on-crash-path", "opt-bisect-print-ir-path",
         "lowertypetests-write-summary", "wholeprogramdevirt-write-summary", "lto-pass-remarks-output", "lto-stats-file",
     ]
 

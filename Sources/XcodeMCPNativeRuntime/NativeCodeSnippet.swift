@@ -135,10 +135,18 @@ struct NativeCodeSnippet: Decodable {
         }
     }
 
+    private struct ParsedSource: Decodable {
+        let items: [SourceItem]
+        let file: String
+        let line: Int
+        let presumedLine: Int
+    }
+
     // Use the selected toolchain's parser. Only file-scope items and #if branches
     // participate, so text inside strings, comments and function bodies stays intact.
     @MainActor
-    private func sourceItems(_ bytes: Data, fileName: String, compiler: String, directory: URL, process: NativePreviewProcess) async throws -> [SourceItem] {
+    private func sourceItems(_ bytes: Data, fileName: String, compiler: String, directory: URL,
+                             process: NativePreviewProcess, offset: Int = 0) async throws -> ParsedSource {
         let parser = """
         import Foundation
         import SwiftParser
@@ -175,36 +183,76 @@ struct NativeCodeSnippet: Decodable {
             }
         }
         classify(syntax.statements)
-        print(String(decoding: try JSONSerialization.data(withJSONObject: spans), as: UTF8.self))
+        let origin = locations.location(for: AbsolutePosition(utf8Offset: \(offset)))
+        let result: [String: Any] = ["items": spans, "file": origin.presumedFile, "line": origin.line,
+                                     "presumedLine": origin.presumedLine]
+        print(String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self))
         """
         let input = directory.appendingPathComponent("SyntaxInput.swift")
         try bytes.write(to: input)
         let host = URL(filePath: compiler).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("lib/swift/host")
         let json = try await process.xcrun(["--sdk", "macosx", "swift", "-I", host.path, "-L", host.path, "-e", parser, input.path, fileName])
-        let items = try JSONDecoder().decode([SourceItem].self, from: Data(json.utf8))
-        guard items.allSatisfy({ 0 <= $0.start && $0.start <= $0.end && $0.end <= bytes.count }) else {
+        let parsed = try JSONDecoder().decode(ParsedSource.self, from: Data(json.utf8))
+        guard parsed.items.allSatisfy({ 0 <= $0.start && $0.start <= $0.end && $0.end <= bytes.count }) else {
             throw NativePipelineRequired(reason: "The Swift parser returned an invalid source range.")
         }
-        return items
+        return parsed
     }
 
     // The destination runs Swift concurrency even when an override makes the
     // compiler check the selected source against an earlier deployment target.
     private static let concurrencyAvailability = "@available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)"
 
+    private struct SourceText {
+        let text: Data
+        let prefixLength: Int
+        let parsed: ParsedSource?
+        let imports: [SourceItem]
+        let importsOffset: Int
+        let bodyOffset: Int
+
+        var originalImports: [SourceItem] {
+            parsed?.items.filter { $0.start < prefixLength && $0.kind == "import" } ?? []
+        }
+
+        // Keep the original diagnostic for the details file. A #sourceLocation
+        // directive in the wrapper would change #filePath and import diagnostics.
+        func failure(_ diagnostic: String, primary: String, snippet: String, origin: ParsedSource?) -> NativeRuntimeError {
+            guard let error = diagnostic.firstMatch(of: /(?:^|\n)([^\n]+):(\d+):(\d+): error: ([^\n]*)/),
+                  let line = Int(error.2) else { return .invocation(diagnostic) }
+            func names(_ path: String) -> Bool { error.1 == path || error.1.hasSuffix(": " + path) }
+            let first: Int
+            if let origin, names(origin.file) {
+                first = origin.presumedLine
+            } else if names(primary) {
+                first = origin?.line ?? (String(decoding: text.prefix(prefixLength), as: UTF8.self).count(where: \.isNewline) + 1)
+            } else {
+                return .invocation(diagnostic)
+            }
+            let relative = line - first
+            let offset = relative >= bodyOffset ? bodyOffset : importsOffset
+            guard relative >= offset, relative - offset <= snippet.count(where: \.isNewline) else { return .invocation(diagnostic) }
+            return .invocation("codeSnippet:\(relative - offset + 1):\(error.3): error: \(error.4)\n\n\(diagnostic)")
+        }
+    }
+
     @MainActor
     private func sourceText(original: String, fileName: String, entry: String, compiler: [String], directory: URL,
-                            process: NativePreviewProcess) async throws -> (text: String, imports: [SourceItem], originalImports: [SourceItem]) {
+                            process: NativePreviewProcess) async throws -> SourceText {
         var implicitImports: [SourceItem] = []
-        var originalImports: [SourceItem] = []
+        var parsed: ParsedSource?
         var imports = ""
-        var body = compiler.contains("-disable-implicit-concurrency-module-import") ? "import _Concurrency\n" + codeSnippet : codeSnippet
+        let prelude = compiler.contains("-disable-implicit-concurrency-module-import") ? "import _Concurrency\n" : ""
+        var body = prelude + codeSnippet
+        let prefix = original + "\n\n"
         if body.contains("import") {
-            var statements = Data((original + "\n\n").utf8)
+            var statements = Data(prefix.utf8)
             let offset = statements.count
             statements.append(contentsOf: body.utf8)
-            let source = try await sourceItems(statements, fileName: fileName, compiler: compiler[0], directory: directory, process: process)
-            let items = source.filter { $0.start >= offset }
+            let source = try await sourceItems(statements, fileName: fileName, compiler: compiler[0],
+                directory: directory, process: process, offset: offset)
+            parsed = source
+            let items = source.items.filter { $0.start >= offset }
             if items.contains(where: { $0.kind == "import" }) {
                 // Keep directives and newlines in both copies, including a conditional
                 // compilation block that mixes imports and executable statements.
@@ -216,25 +264,23 @@ struct NativeCodeSnippet: Decodable {
                     }
                 }
                 implicitImports = items.filter { $0.keyword != nil }
-                originalImports = source.filter { $0.start < offset && $0.kind == "import" }
                 imports = String(decoding: declarations[offset...], as: UTF8.self)
                 body = String(decoding: statements[offset...], as: UTF8.self)
             }
         }
         // A partial link can localize private externs before the driver is
         // linked. Export only the temporary entry as SPI for that driver.
-        let text = """
-        \(original)
-
+        let declaration = """
         \(imports)
         \(Self.concurrencyAvailability)
         @_silgen_name("\(entry)_body")
         @_spi(XcodeMCP) @_Concurrency.MainActor public func \(entry)_body() async throws {
-        \(body)
-        }
 
         """
-        return (text, implicitImports, originalImports)
+        let start = prelude.count(where: \.isNewline)
+        let bodyOffset = start + declaration.count(where: \.isNewline)
+        return SourceText(text: Data((prefix + declaration + body + "\n}\n").utf8), prefixLength: prefix.utf8.count,
+            parsed: parsed, imports: implicitImports, importsOffset: imports.isEmpty ? bodyOffset : start, bodyOffset: bodyOffset)
     }
 
     // Compile the launcher in its own module so the selected file can declare names
@@ -443,7 +489,7 @@ struct NativeCodeSnippet: Decodable {
         var roots = [[String: String]]()
         while true {
             if scriptInput == nil {
-                var text = Data(generated.text.utf8)
+                var text = generated.text
                 for item in generated.imports.reversed() {
                     if let module = item.module, let access = explicitImports[module],
                        let keyword = item.keyword, (item.start..<item.end).contains(keyword) {
@@ -477,11 +523,17 @@ struct NativeCodeSnippet: Decodable {
                         continue
                     }
                 }
-                guard let input = scriptInput, let main else {
-                    throw NativeRuntimeError.invocation(diagnostic)
+                guard let input = scriptInput, let main, let copy = try await isolatedScript(diagnostic,
+                    compiler: command[0], input: input, directory: directory, process: process) else {
+                    // An open #sourceLocation in the saved file also covers the appended code.
+                    var origin = generated.parsed
+                    if origin == nil, original.contains("#sourceLocation") {
+                        origin = try? await sourceItems(generated.text, fileName: primaryPath, compiler: command[0],
+                            directory: directory, process: process, offset: generated.prefixLength)
+                    }
+                    try Task.checkCancellation()
+                    throw generated.failure(diagnostic, primary: primaryPath, snippet: codeSnippet, origin: origin)
                 }
-                let copy = try await isolatedScript(diagnostic, compiler: command[0],
-                    input: input, directory: directory, process: process)
                 scriptInput = copy
                 roots.removeAll { $0["name"] == main }
                 roots.append(["type": "file", "name": main, "external-contents": copy.path])
@@ -519,11 +571,11 @@ struct NativeCodeSnippet: Decodable {
     // to the entire module would also change unrelated, nonisolated helper functions.
     @MainActor
     private func isolatedScript(_ diagnostic: String, compiler: String, input: URL,
-                                directory: URL, process: NativePreviewProcess) async throws -> URL {
+                                directory: URL, process: NativePreviewProcess) async throws -> URL? {
         let errors = diagnostic.matches(of: /(?:^|\n)([^\n]+):(\d+):(\d+): error: (.*)/)
-        guard !errors.isEmpty else { throw NativeRuntimeError.invocation(diagnostic) }
+        guard !errors.isEmpty else { return nil }
         var bytes = try Data(contentsOf: input)
-        let items = try await sourceItems(bytes, fileName: "main.swift", compiler: compiler, directory: directory, process: process)
+        let items = try await sourceItems(bytes, fileName: "main.swift", compiler: compiler, directory: directory, process: process).items
         // A hashbang is valid only in script mode. Keep source offsets intact.
         let hasHashbang = bytes.starts(with: "#!".utf8)
         if hasHashbang { bytes.replaceSubrange(0..<2, with: "//".utf8) }
@@ -541,7 +593,7 @@ struct NativeCodeSnippet: Decodable {
             error.4.hasPrefix("unknown attribute '_Concurrency'")
                 && bindings.contains { $0.contains(error.1, line: error.2, column: error.3) }
         } && !bytes.suffix(declaration.count).elementsEqual(declaration)
-        guard hasHashbang || !globals.isEmpty || needsImport else { throw NativeRuntimeError.invocation(diagnostic) }
+        guard hasHashbang || !globals.isEmpty || needsImport else { return nil }
         for item in globals.reversed() { bytes.insert(contentsOf: annotation, at: item.start) }
         if needsImport { bytes.append(contentsOf: declaration) }
         let copy = directory.appendingPathComponent("Script.swift")
@@ -1052,7 +1104,10 @@ struct NativeCodeSnippet: Decodable {
             let source = intermediates[path]?.source ?? input.resolvingSymlinksInPath()
             if let previous = intermediates[path] { compiler[job.count - 1] = previous.file.path }
             for i in compiler.indices.reversed() {
-                if let count = NativePreviewBuildInputs.clangAuxiliaryOutputOperands(compiler[i]), compiler.indices.contains(i + count) {
+                // Unlike the driver, cc1 disables implicit modules without a cache path.
+                if compiler[i].hasPrefix("-fmodules-cache-path=") {
+                    compiler[i] = "-fmodules-cache-path=" + scratch.appendingPathComponent("ModuleCache").path
+                } else if let count = NativePreviewBuildInputs.clangAuxiliaryOutputOperands(compiler[i]), compiler.indices.contains(i + count) {
                     compiler.removeSubrange(i...i + count)
                 }
             }

@@ -171,8 +171,11 @@ final class NativePreviewProcess {
         var flags = frontend ? [command[1]] : []
         if syntax == .swiftDriver { flags.append("-driver-force-response-files") }
         flags.append("@" + responseFile.path)
-        // A standalone assembler takes its log path from the environment.
         var overrides: [String: String] = [:]
+        // A staged link can invoke Clang on source files. After filtering the
+        // project's cache arguments, the driver would write to the user's cache.
+        if !frontend { overrides["CLANG_MODULE_CACHE_PATH"] = responseFile.appendingPathExtension("modules").path }
+        // A standalone assembler takes its log path from the environment.
         if environment["AS_SECURE_LOG_FILE"] != nil {
             overrides["AS_SECURE_LOG_FILE"] = responseFile.appendingPathExtension("as.log").path
         }

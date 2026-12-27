@@ -241,8 +241,9 @@ struct NativePreviewToolTests {
             -init _registerValue -rename_section __VALUES __input __CONFIG __table -rename_segment __CONFIG __APP
             """.write(to: flags, atomically: true, encoding: .utf8)
             try #""-Wl,@Link Flags.rsp" -o "\#(product.path)""#.write(to: root.appendingPathComponent("Outer.rsp"), atomically: true, encoding: .utf8)
-            let generated = root.appendingPathComponent("Generated Link.cpp")
+            let generated = root.appendingPathComponent("Generated Link.mm")
             try """
+            @import Darwin;
             #include <mach-o/getsect.h>
             #include <mach-o/ldsyms.h>
             __asm__(".secure_log_unique \\"fixture\\"");
@@ -254,6 +255,7 @@ struct NativePreviewToolTests {
             }
             """.write(to: generated, atomically: true, encoding: .utf8)
             link += ["-u_OBJC_CLASS_$_SnippetRegistration", "-iframework", vendor.path,
+                     "-fmodules", "-fcxx-modules", "-fmodules-cache-path=" + records.path,
                      "-Xclang", "-as-secure-log-file", "-Xclang", records.appendingPathComponent("Assembly.log").path,
                      "-Wp,-dependency-file," + dependenciesFile.path + ",-MT,Link",
                      "--emit-source-metadata=" + records.appendingPathComponent("Source.json").path,
@@ -283,6 +285,7 @@ struct NativePreviewToolTests {
                 "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk, "-module-name", "App",
                 "-disable-implicit-swift-modules", "-Xcc", "-fno-implicit-modules", "-Xcc", "-fno-implicit-module-maps",
                 "-Xllvm", "-stack-usage-file=" + stackUsage.path,
+                "-Xllvm", "-opt-bisect-limit=0", "-Xllvm", "-opt-bisect-print-ir-path=" + records.appendingPathComponent("App.ll").path,
                 "-Xcc", "-Xclang", "-Xcc", "-header-include-file", "-Xcc", "-Xclang", "-Xcc", references.path,
                 "@Compile.rsp", "-emit-reference-dependencies-path", references.path,
                 "-save-optimization-record-path", optimizationRecord.path,
