@@ -126,15 +126,18 @@ final class NativeWorkspaceSelections {
         // Both default discovery and restoring a saved choice can exhaust this wait.
         var timedOut: Context?
 
+        mutating func waitingForDestination(_ selection: NativeWorkspaceSelection) -> NativeWorkspaceSelection {
+            var value = selection
+            if pendingDestination == nil { pendingDestination = UUID().uuidString }
+            value.pendingDestination = pendingDestination
+            return value
+        }
+
         mutating func record(_ selection: ActiveSelection) -> ActiveSelection {
             var current = selection
             // A failed poll can return the last observation to the session.
             // Mark it pending before starting the next read.
-            if current.awaitingDefault {
-                let pending = pendingDestination ?? UUID().uuidString
-                pendingDestination = pending
-                current.value.pendingDestination = pending
-            }
+            if current.awaitingDefault { current.value = waitingForDestination(current.value) }
             // Other sessions can still present the pending id after this read.
             // A subsequent reload gets its own discovery wait.
             if !current.awaitingDefault || timedOut != current.context { timedOut = nil }
@@ -299,7 +302,15 @@ final class NativeWorkspaceSelections {
 
     private func applySelection(for tool: String, requested: NativeWorkspaceSelection?, ownsPending: Bool,
                                 in workspace: String, run: Run, until deadline: ContinuousClock.Instant) async throws -> Bool {
+        let pendingList = requested?.pendingDestination != nil
+            && (tool == "XcodeListRunDestinations" || tool == "XcodeListTestPlans")
         do {
+            if pendingList, let requested {
+                // After another session switches, offer choices in the original
+                // scheme without accepting that session's destination.
+                try await restore(requested, in: workspace, run: run, until: deadline, ignoring: [\.destination])
+                return ownsPending
+            }
             if tool == "XcodeSwitchRunDestination", requested?.isUnknown != true {
                 if let requested {
                     try await restore(requested, in: workspace, run: run, until: deadline, ignoring: [\.destination])
@@ -320,7 +331,7 @@ final class NativeWorkspaceSelections {
             return true
         } catch let error where Self.selectionTools.contains(tool) && !(error is CancellationError) {
             if requested == nil, states[workspace]?.active?.awaitingDefault == true { return true }
-            if tool == "XcodeSwitchRunDestination" || tool == "XcodeSwitchTestPlan" {
+            if pendingList || tool == "XcodeSwitchRunDestination" || tool == "XcodeSwitchTestPlan" {
                 if let requested, !requested.isUnknown {
                     // The plan and destination may both have disappeared.
                     // Repair them independently, always in the original scheme.
@@ -363,12 +374,10 @@ final class NativeWorkspaceSelections {
             let pendingBeforeSwitch = states[workspace]?.pendingDestination
             states[workspace]?.pendingDestination = nil
             guard let output else {
-                // Only the caller can renew its observation after a rejected
-                // switch. Other sessions still hold the superseded identifier.
-                guard let applied, let pending = applied.pendingDestination, pending == pendingBeforeSwitch,
-                      let current = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout)),
-                      current.value.scheme == applied.scheme, current.value.testPlan == applied.testPlan else { return applied }
-                return current.value
+                // Only the caller keeps waiting. The next operation checks the
+                // scheme and plan before accepting the resolved destination.
+                guard let applied, let pending = applied.pendingDestination, pending == pendingBeforeSwitch else { return applied }
+                return states[workspace]?.waitingForDestination(applied)
             }
             // Verify the field that changed. The other choice may disappear
             // during the switch, so retain it for the next operation to restore.

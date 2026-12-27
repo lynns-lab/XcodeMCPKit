@@ -416,8 +416,8 @@ struct NativeWorkspaceSelectionsTests {
         #expect(selections.cachedSelection(in: "w1")?.destination == "My Mac")
     }
 
-    @Test(arguments: ["XcodeSwitchScheme", "XcodeSwitchRunDestination", "XcodeSwitchTestPlan"])
-    func aRejectedSwitchCanKeepWaitingOnlyForTheCallingSession(_ tool: String) async throws {
+    @Test(arguments: ["XcodeSwitchScheme", "XcodeSwitchRunDestination", "XcodeSwitchTestPlan"], [true, false])
+    func aRejectedSwitchCanKeepWaitingOnlyForTheCallingSession(_ tool: String, failedRead: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections(destinationTimeout: .zero)
         let loading: NativeWorkspaceSelections.Run = { name, arguments in
@@ -426,14 +426,37 @@ struct NativeWorkspaceSelectionsTests {
         }
         let first = try await selections.selection(in: "w1", run: loading)
         let reports = try await selections.prepare(for: tool, requested: first, in: "w1", run: loading)
+        workspace.listsFail = failedRead
         let reported = await selections.finish(tool, changesWorkspace: true, output: nil, reportsSelection: reports,
             requested: first, in: "w1", run: loading)
+        workspace.listsFail = false
         let next = try #require(reported)
         await #expect(throws: NativeToolExecutionError.self) {
             try await selections.apply(first, in: "w1", run: workspace.run)
         }
         try await selections.apply(next, in: "w1", run: workspace.run)
         #expect(selections.cachedSelection(in: "w1")?.destination == "My Mac")
+    }
+
+    @Test(arguments: ["XcodeListRunDestinations", "XcodeListTestPlans"])
+    func recoveryListsOfferChoicesForTheOriginalScheme(_ tool: String) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        let pending = try await selections.selection(in: "w1", run: { name, arguments in
+            if name == "XcodeListRunDestinations" { return ["destinations": .array([])] }
+            return try await workspace.run(name, arguments)
+        }, waitForDefault: false)
+        let other = NativeWorkspaceSelection(scheme: "Tool", destination: "My Mac", testPlan: "ToolTests")
+        try await selections.apply(other, in: "w1", run: workspace.run)
+        let reports = try await selections.prepare(for: tool, requested: pending, in: "w1", run: workspace.run)
+        #expect(!reports)
+        #expect(workspace.scheme == "App")
+        #expect(workspace.testPlan == "Unit")
+        await #expect(throws: NativeToolExecutionError.self) {
+            try await selections.apply(pending, in: "w1", run: workspace.run)
+        }
+        try await selections.apply(other, in: "w1", run: workspace.run)
+        #expect(workspace.scheme == "Tool")
     }
 
     @Test func aFailedInitialReadDoesNotReportAnotherSessionsPendingSelection() async throws {
