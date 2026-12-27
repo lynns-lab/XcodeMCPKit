@@ -742,6 +742,22 @@ struct NativePreviewToolTests {
         var library = target
         library.linkCommandLine = ["libtool", "-static", "-L", root.path, "-lCore_debug", "-o", "libMerged.a"]
         #expect(try library.linkedInputs().files == [archive])
+
+        let framework = root.appendingPathComponent("system/Core.framework")
+        let version = framework.appendingPathComponent("Versions/Current")
+        try FileManager.default.createDirectory(at: version, withIntermediateDirectories: true)
+        let debug = version.appendingPathComponent("Core_debug")
+        try Data().write(to: debug)
+        let fallback = framework.appendingPathComponent("Core")
+        try Data().write(to: fallback)
+        library.linkCommandLine = ["clang", "-framework", "Core,_debug", "-Fsystem"]
+        #expect(try library.linkedInputs().files == [fallback])
+        library.linkCommandLine.append("-Wl,-search_in_sparse_frameworks")
+        #expect(try library.linksProduct(at: debug))
+        library.linkCommandLine = ["clang", "-Fsystem", "-Wl,-search_in_sparse_frameworks,-image_suffix,_debug", "-framework", "Core"]
+        #expect(try library.linkedInputs().files == [fallback])
+        try FileManager.default.removeItem(at: fallback)
+        #expect(try library.linksProduct(at: debug))
     }
 
     @Test func forcedArchiveInputsFollowDarwinClangLinkOrder() throws {
@@ -751,12 +767,21 @@ struct NativePreviewToolTests {
                 "-Wl,-L,Last", "-L", "First", "-Xarch_arm64", "-Wl,-L,Scoped",
                 "-Wl,-platform_version,macos,15.4,27.3,-headerpad,0x2000,-compatibility_version,1.0,-current_version,1.1",
                 "-Wl,-allowable_client,Client,-umbrella,Parent,-sub_umbrella,Child,-sub_library,libPart,-client_name,App",
-                "-Xarch_arm64", "Omitted.o", "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a", "-o", "Host.o"],
+                "-Xarch_arm64", "Omitted.o", "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a",
+                "-Fsystem", "-o", "Host.o"],
             linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false,
             inheritedLibraryPaths: ["Env", "Other"])
         let inputs = try target.linkedInputs()
         #expect(inputs.files.map(\.lastPathComponent) == ["Direct.a", "Scoped.a", "Main.o", "Forwarded.a"])
-        #expect(inputs.searchPaths.map(\.url.lastPathComponent) == ["First", "Scoped", "Env", "Other", "Forwarded", "Last", "Driver"])
+        #expect(inputs.searchPaths.map(\.url.lastPathComponent) == ["First", "Scoped", "Env", "Other", "Forwarded", "Last", "Driver", "system"])
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let output = directory.appendingPathComponent("Staged.o")
+        var staged = target
+        staged.linkCommandLine = try NativePreviewStaging.stagedLinkCommand(target, arguments: inputs.driverArguments,
+            output: output, directory: directory) { $0 }
+        #expect(staged.outputURL == output)
         let missing = #expect(throws: NativePipelineRequired.self) {
             try target.linkedInputs(in: target.linkCommandLine + ["-Wl,@Removed.rsp"])
         }
@@ -815,11 +840,12 @@ struct NativePreviewToolTests {
             sdkVariant: nil, architecture: "arm64",
             linkCommandLine: ["swiftc", "-target", NativePreviewPlatform.macOS.triple, "-module-name", "Host", "Sample.a", "Main.o",
                 "-Xlinker", "-x", "-Xlinker", "-map", "-Xlinker", "/build/Host.map",
-                "-Xclang-linker", "-working-directory", "-Xclang-linker", "Link Inputs",
+                "-Fsystem", "SDK", "-Xclang-linker", "-working-directory", "-Xclang-linker", "Link Inputs",
                 "-Xclang-linker", "-Xarch_arm64", "-Xclang-linker", "-Wl,-force_load",
                 "-Xclang-linker", "Source.a", "-Xclang-linker", "-Xlinker",
                 "-Xcc", "-DFIXTURE", "-Xclang-linker", "Nested.a", "-Xlinker", "Direct.a", "-Xlinker", "-force_load", "-o", "Host",
-                "--", "-D", "DEBUG", "-Xlinker", "-filelist", "-Xlinker", "Tail.LinkFileList"],
+                "-Xclang-linker", "-Fsystem",
+                "--", "-Fsystem", "-D", "DEBUG", "-Xlinker", "-filelist", "-Xlinker", "Tail.LinkFileList"],
             linkerWorkingDirectory: root.path, objects: [], debugDylibEnabled: false, isRunnable: true)
         try await host.resolveLinkCommand(swiftOptions: { try await SwiftLinkOptions.read(from: previewInstallation()) }) { nil }
         let inputs = try host.linkedInputs()
@@ -829,6 +855,7 @@ struct NativePreviewToolTests {
             output: root.appendingPathComponent("Staged"), directory: root) { $0 == "Source.a" ? nil : $0 }
         let staged = try host.linkedInputs(in: command)
         #expect(staged.files.map(\.lastPathComponent) == ["Sample.a", "Main.o", "Tail.o", "Direct.a", "Nested.a"])
+        #expect(staged.searchPaths.map(\.url.lastPathComponent) == ["system", "SDK", "system"])
         #expect(command.contains(root.appendingPathComponent("Host.map").path))
         #expect(!command.contains("-force_load"))
     }

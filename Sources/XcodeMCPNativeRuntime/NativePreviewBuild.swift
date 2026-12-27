@@ -196,7 +196,7 @@ final class NativePreviewBuild {
         static func nonInputOperandCount(for option: String) -> Int {
             if driverOptions.contains(option) { return 1 }
             return switch option {
-            case "-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
+            case "-lto_library", "-L", "-F", "-iframework", "-rpath", "-alias_list",
                  "-prune_interval_lto", "-prune_after_lto", "-max_relative_cache_size_lto",
                  "-allowable_client", "-client_name", "-umbrella", "-sub_umbrella", "-sub_library", "-reexported_symbols_list",
                  "-commons", "-weak_reference_mismatches", "-max_default_common_align", "-unaligned_pointers",
@@ -365,20 +365,40 @@ final class NativePreviewBuild {
         }
 
         static func libraryFile(name: String, framework: Bool, in searchPaths: [(framework: Bool, url: URL)],
-                                dylibsFirst: Bool, imageSuffixes: [String], staticArchive: Bool = false) -> URL? {
+                                dylibsFirst: Bool, imageSuffixes: [String], sparseFrameworks: Bool, staticArchive: Bool = false) -> URL? {
             let paths = searchPaths.lazy.filter { $0.framework == framework }
             // ld tries the suffixes within each directory and library kind.
             // A plain dylib precedes a suffixed archive in the same directory.
-            var variants = imageSuffixes + [""]
+            let variants = imageSuffixes + [""]
             let groups: [[String]]
             if framework {
-                var base = name
-                if let comma = name.firstIndex(of: ",") {
-                    base = String(name[..<comma])
-                    variants.insert(String(name[name.index(after: comma)...]), at: 0)
+                let base = String(name.prefix { $0 != "," })
+                let root = "\(base).framework/\(base)"
+                let version = "\(base).framework/Versions/Current/\(base)"
+                func find(_ relativePath: String, suffix: String? = nil) -> URL? {
+                    for path in paths {
+                        let binary = path.url.appendingPathComponent(relativePath)
+                        // ld follows the normal binary's symlink before appending
+                        // a suffix supplied with -framework, even without sparse search.
+                        let stem = suffix.map { binary.resolvingSymlinksInPath().path + $0 } ?? binary.path
+                        for variant in variants {
+                            let image = stem + variant
+                            for file in [image + ".tbd", image] where FileManager.default.fileExists(atPath: file) {
+                                return URL(filePath: file)
+                            }
+                        }
+                    }
+                    return nil
                 }
-                let stem = "\(base).framework/\(base)"
-                groups = [variants.flatMap { [stem + $0 + ".tbd", stem + $0] }]
+                // An explicit suffix takes precedence across all -F directories.
+                // With -image_suffix alone, ld tries the normal name in each one.
+                if let comma = name.firstIndex(of: ",") {
+                    let suffix = String(name[name.index(after: comma)...])
+                    if let match = find(root, suffix: suffix) { return match }
+                    if sparseFrameworks, let match = find(version, suffix: suffix) ?? find(version) { return match }
+                    return find(root)
+                }
+                return find(root) ?? (sparseFrameworks ? find(version) : nil)
             } else if staticArchive {
                 // libtool -static merges lib<name>.a even when a dylib or
                 // text stub appears earlier in the library search path.
@@ -413,8 +433,10 @@ final class NativePreviewBuild {
                 let inherited = inheritedLibraryPaths.map { LinkArgument("-L" + $0, .linker) }
                 effective.insert(contentsOf: inherited, at: firstInput ?? effective.endIndex)
             }
-            let arguments = Self.linkerOrder(effective).map { index in
+            let swift = NativePreviewBuildInputs.ResponseFileSyntax.driver(rawCommand) == .swiftDriver
+            let arguments = Self.linkerOrder(effective, swift: swift).map { index in
                 var argument = effective[index]
+                argument.value = argument.linkerValue(swift: swift)
                 // Clang uses the original spelling to select the source language,
                 // but sends -ObjC to ld for both Objective-C and Objective-C++.
                 if usesClang, argument.value == "-ObjC++", argument.destination == .driver || argument.destination == .clang {
@@ -428,6 +450,7 @@ final class NativePreviewBuild {
             let searchMode = command.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
             let suffixes = Self.imageSuffixes(in: command)
             let staticArchive = driver == "libtool" && command.contains("-static")
+            let sparseFrameworks = command.contains("-search_in_sparse_frameworks")
             // Darwin Clang interprets -lstdc++ as a request for the selected
             // C++ runtime. Options sent straight to ld always name a library.
             func usesLibcXX(at index: Int) -> Bool {
@@ -443,7 +466,7 @@ final class NativePreviewBuild {
             func library(_ option: String, _ name: String) -> LinkInput {
                 let file = Self.libraryFile(name: name, framework: Self.frameworkOptions.contains(option),
                     in: searchPaths, dylibsFirst: searchMode == "-search_dylibs_first", imageSuffixes: suffixes,
-                    staticArchive: staticArchive)
+                    sparseFrameworks: sparseFrameworks, staticArchive: staticArchive)
                 return .library(LinkedLibrary(option: option, name: name, file: file))
             }
             func fileInput(_ file: URL, option: String? = nil) -> LinkInput {
@@ -551,6 +574,12 @@ final class NativePreviewBuild {
             enum SwiftInput { case positional, afterSeparator }
             let swiftInput: SwiftInput?
             var isSwiftSource: Bool { swiftInput != nil && destination == .driver && value.hasSuffix(".swift") }
+
+            // Swift forwards -Fsystem <path> as -F <path>. For Clang and
+            // ld, -Fsystem already contains the relative path "system".
+            func linkerValue(swift: Bool) -> String {
+                swift && destination == .driver && swiftInput == nil && value == "-Fsystem" ? "-F" : value
+            }
 
             init(_ value: String, _ destination: LinkDestination, swiftInput: SwiftInput? = nil) {
                 self.value = value
@@ -767,7 +796,7 @@ final class NativePreviewBuild {
         // Keep the driver command intact for replay. When we construct a link
         // directly, Darwin Clang sends -force_load and -L before -Xarch inputs.
         // Explicit -Xlinker operands stay in the ordinary input sequence.
-        static func linkerOrder(_ command: [LinkArgument]) -> [Int] {
+        static func linkerOrder(_ command: [LinkArgument], swift: Bool) -> [Int] {
             guard let driver = command.first, !linkTools.contains(URL(filePath: driver.value).lastPathComponent) else { return Array(command.indices) }
             var forced: [Int] = []
             var paths: [Int] = []
@@ -783,7 +812,7 @@ final class NativePreviewBuild {
                     if let option = operands.removeValue(forKey: argument.destination) {
                         if option == "-force_load" { forced.append(index) }
                         else if option == "-L" { paths.append(index) }
-                        else if option == "-F" || option == "-Fsystem" { frameworks.append(index) }
+                        else if option == "-F" { frameworks.append(index) }
                     } else if driverOptions.contains(argument.value) || argument.value == "-o" {
                         // These values are consumed by the driver before ld
                         // binds a scoped option to its first positional input.
@@ -798,8 +827,8 @@ final class NativePreviewBuild {
                         // Darwin Clang emits its framework paths after the
                         // inputs and search paths forwarded directly to ld.
                         frameworks.append(index)
-                        if argument.value == "-F" || argument.value == "-Fsystem" {
-                            operands[argument.destination] = argument.value
+                        if argument.linkerValue(swift: swift) == "-F" {
+                            operands[argument.destination] = "-F"
                         }
                     } else {
                         remaining.append(index)
@@ -810,24 +839,27 @@ final class NativePreviewBuild {
         }
 
         var compilerSearchPaths: [(argument: String, url: URL)] {
-            searchPaths(in: compilerCommand.arguments.filter { $0 != "-Xcc" }, relativeTo: compilerCommand.workingDirectory)
+            searchPaths(in: compilerCommand.arguments, relativeTo: compilerCommand.workingDirectory, swift: true)
         }
 
         func searchPaths(in command: [String]) -> [(argument: String, url: URL)] {
-            searchPaths(in: command, relativeTo: linkerDirectory)
+            searchPaths(in: command, relativeTo: linkerDirectory, swift: false)
         }
 
-        func searchPaths(in command: [String], relativeTo directory: URL?) -> [(argument: String, url: URL)] {
+        func searchPaths(in command: [String], relativeTo directory: URL?, swift: Bool) -> [(argument: String, url: URL)] {
             var paths: [(argument: String, url: URL)] = []
             var systemFrameworks: [(argument: String, url: URL)] = []
             for index in command.indices {
                 let argument = command[index]
+                let system = swift && argument == "-Fsystem" && (index == 0 || command[index - 1] != "-Xcc")
                 guard !argument.hasPrefix("-iframeworkwithsysroot"),
-                      let option = ["-Fsystem", "-F", "-L", "-iframework"].first(where: { argument.hasPrefix($0) }) else { continue }
+                      let option = system ? "-Fsystem" : ["-F", "-L", "-iframework"].first(where: { argument.hasPrefix($0) }) else { continue }
                 let path: String
                 if argument == option {
                     guard command.indices.contains(index + 1) else { continue }
-                    path = command[index + 1]
+                    let next = swift && command[index + 1] == "-Xcc" ? index + 2 : index + 1
+                    guard command.indices.contains(next) else { continue }
+                    path = command[next]
                 } else { path = String(argument.dropFirst(option.count)) }
                 guard directory != nil || path.hasPrefix("/") else { continue }
                 let url = commandURL(path, relativeTo: directory)
@@ -1796,8 +1828,8 @@ final class NativePreviewBuild {
         var arguments = try await values("FRAMEWORK_SEARCH_PATHS").flatMap { ["-F", $0] }
         arguments += try await values("SYSTEM_FRAMEWORK_SEARCH_PATHS").flatMap { ["-Fsystem", $0] }
         let flags = try await values("OTHER_SWIFT_FLAGS")
-        arguments += try record.target.expandedCommand(["swiftc"] + flags, in: directory).filter { $0 != "-Xcc" }
-        return record.target.searchPaths(in: arguments, relativeTo: directory)
+        arguments += try record.target.expandedCommand(["swiftc"] + flags, in: directory)
+        return record.target.searchPaths(in: arguments, relativeTo: directory, swift: true)
     }
 
     private func compilerCommand(for record: TargetRecord, priorBuild: AnyObject, workspace: AnyObject,

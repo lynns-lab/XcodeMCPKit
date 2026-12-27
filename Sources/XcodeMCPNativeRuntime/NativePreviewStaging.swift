@@ -750,10 +750,11 @@ enum NativePreviewStaging {
         var lists: [(file: URL, entries: [String])] = []
         var remaining: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
         var options: [NativePreviewBuild.Target.LinkDestination: Int] = [:]
+        var redirectedOutput = false
         var llvm: [NativePreviewBuildInputs.ForwardedArgument] = []
         let suffixes = NativePreviewBuild.Target.imageSuffixes(in: original.map(\.value))
         for index in original.indices.dropFirst() {
-            let value = original[index].value
+            let value = original[index].linkerValue(swift: swift)
             let destination = original[index].destination
             guard destination != .compiler && destination != .clangCompiler else { continue }
             // Swift and Clang pass positional inputs to ld. Values consumed
@@ -787,7 +788,9 @@ enum NativePreviewStaging {
                     // paths for existence before ld sees the output option.
                     let positional = swift && bare && destination == .driver
                     switch option {
-                    case "-o": staged[index]?.value = output.path
+                    case "-o":
+                        staged[index]?.value = output.path
+                        redirectedOutput = true
                     case "-install_name": staged[index]?.value = installName ?? value
                     case "-cache_path_lto", "-cache_dir":
                         // ld may also prune existing files in its cache.
@@ -831,6 +834,9 @@ enum NativePreviewStaging {
         if let index = options.values.first(where: { NativePreviewBuild.Target.linkOutputOptions.contains(original[$0].value) }) {
             throw NativeRuntimeError.unsupportedContract("Could not identify the output path for \(original[index].value) in \(target.buildableName).")
         }
+        guard redirectedOutput || target.outputURL == nil else {
+            throw NativeRuntimeError.unsupportedContract("Could not redirect the link output for \(target.buildableName).")
+        }
         // Swift, Clang and architecture-specific flags can supply different
         // halves of the same LTO option. ld receives one ordered stream.
         for index in NativePreviewBuildInputs.llvmOutputSlots(in: llvm) { staged[index] = nil }
@@ -839,7 +845,7 @@ enum NativePreviewStaging {
         let needsSwiftInput = swift && !staged.contains { $0?.swiftInput != nil }
         var pendingObject = replacement.flatMap { $0.archive ? nil : $0.file }
         if let file = pendingObject,
-           let slot = NativePreviewBuild.Target.linkerOrder(original).lazy.compactMap({ removed[$0] }).first(where: { slot in
+           let slot = NativePreviewBuild.Target.linkerOrder(original, swift: swift).lazy.compactMap({ removed[$0] }).first(where: { slot in
                !needsSwiftInput || original[slot.input].swiftInput != nil || slot.option.flatMap { original[$0].swiftInput } != nil
            }) {
             if let list = slot.list {

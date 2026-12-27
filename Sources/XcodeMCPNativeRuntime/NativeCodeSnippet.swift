@@ -304,6 +304,7 @@ struct NativeCodeSnippet: Decodable {
             let root = object.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
             let mode = flags.last { $0 == "-search_dylibs_first" || $0 == "-search_paths_first" }
             let suffixes = NativePreviewBuild.Target.imageSuffixes(in: flags)
+            let sparseFrameworks = flags.contains("-search_in_sparse_frameworks")
             var staged: Set<URL> = []
             var options: Set<String> = []
             for product in aliases.union(products).union(archives.keys) {
@@ -325,7 +326,8 @@ struct NativeCodeSnippet: Decodable {
                 // Explicit references were already resolved, including any
                 // suffix attached to an individual -framework argument.
                 guard aliases.contains(product) || NativePreviewBuild.Target.libraryFile(name: name, framework: framework != nil, in: paths,
-                    dylibsFirst: mode == "-search_dylibs_first", imageSuffixes: suffixes)?.resolvingSymlinksInPath() == original,
+                    dylibsFirst: mode == "-search_dylibs_first", imageSuffixes: suffixes, sparseFrameworks: sparseFrameworks)?
+                    .resolvingSymlinksInPath() == original,
                       staged.insert(alias).inserted else { continue }
                 try FileManager.default.createDirectory(at: alias.deletingLastPathComponent(), withIntermediateDirectories: true)
                 // Link traces use the resolved path to identify loaded archive members.
@@ -1199,7 +1201,7 @@ struct NativeCodeSnippet: Decodable {
                     eagerLoadOptions.append(arguments.count)
                     arguments.append(flag)
                 } else if ["-noall_load", "-dead_strip", "-dead_strip_dylibs",
-                    "-search_dylibs_first", "-search_paths_first", "-export_dynamic", "-no_exported_symbols",
+                    "-search_dylibs_first", "-search_paths_first", "-search_in_sparse_frameworks", "-export_dynamic", "-no_exported_symbols",
                     "-flat_namespace", "-force_flat_namespace", "-twolevel_namespace"].contains(flag) {
                     arguments += [flag]
                 } else if flag == "-rdynamic" {
