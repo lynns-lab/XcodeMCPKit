@@ -347,7 +347,14 @@ final class NativeWorkspaceSelections {
             // Even a failed switch can change the workspace while a default is pending.
             let pendingBeforeSwitch = states[workspace]?.pendingDestination
             states[workspace]?.pendingDestination = nil
-            guard let output else { return applied }
+            guard let output else {
+                // Only the caller can renew its observation after a rejected
+                // switch. Other sessions still hold the superseded identifier.
+                guard let applied, let pending = applied.pendingDestination, pending == pendingBeforeSwitch,
+                      let current = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout)),
+                      current.value.scheme == applied.scheme, current.value.testPlan == applied.testPlan else { return applied }
+                return current.value
+            }
             // Verify the field that changed. The other choice may disappear
             // during the switch, so retain it for the next operation to restore.
             let original = applied ?? (requested?.isUnknown == false ? requested : nil)
@@ -455,7 +462,7 @@ final class NativeWorkspaceSelections {
             if let pending = requested?.pendingDestination, states[workspace]?.pendingDestination != pending {
                 throw NativeToolExecutionError(message: "The workspace changed before Xcode selected a destination. Choose one with XcodeSwitchRunDestination.")
             }
-            let resolved = try await selection(in: workspace, run: run)
+            let resolved = try await selection(in: workspace, run: run, waitForDefault: needsDestination)
             if let requested, resolved.scheme != requested.scheme || resolved.testPlan != requested.testPlan {
                 throw NativeToolExecutionError(message: "The scheme or test plan changed while Xcode was loading destinations. Switch the scheme or test plan again.")
             }

@@ -348,7 +348,7 @@ struct NativeWorkspaceSelectionsTests {
         #expect(workspace.destination == "My Mac")
     }
 
-    @Test(arguments: ["XcodeOpenWorkspace", "XcodeListSchemes", "XcodeSwitchScheme", "XcodeSwitchTestPlan", "BuildProject"],
+    @Test(arguments: ["XcodeOpenWorkspace", "XcodeSwitchScheme", "XcodeSwitchTestPlan", "BuildProject"],
           [true, false])
     func discoveryFailuresKeepTheFirstObservation(tool: String, failsDuringPoll: Bool) async throws {
         let workspace = Workspace()
@@ -378,15 +378,11 @@ struct NativeWorkspaceSelectionsTests {
             recorded = await selections.finish(tool, changesWorkspace: true, output: [
                 "schemeName": .string("App"), "activeTestPlanName": .string("Integration"),
             ], reportsSelection: true, in: "w1", run: run)
-        } else if tool == "BuildProject" {
+        } else {
             await #expect(throws: NativeToolExecutionError.self) {
                 _ = try await selections.prepare(for: tool, requested: nil, in: "w1", run: run)
             }
             recorded = selections.pendingSelection(in: "w1")
-        } else {
-            let reports = try await selections.prepare(for: tool, requested: nil, in: "w1", run: run)
-            recorded = await selections.finish(tool, changesWorkspace: false, output: try await workspace.run(tool, [:]),
-                reportsSelection: reports, in: "w1", run: run)
         }
         let choice = try #require(recorded)
         #expect(try await selections.prepare(for: "BuildProject", requested: choice, in: "w1", run: workspace.run))
@@ -396,6 +392,48 @@ struct NativeWorkspaceSelectionsTests {
         await #expect(throws: NativeToolExecutionError.self) {
             try await selections.apply(choice, in: "w1", run: workspace.run)
         }
+    }
+
+    @Test(arguments: ["XcodeListSchemes", "XcodeListTargets"])
+    func inspectionReportsThePendingChoiceWithoutPolling(_ tool: String) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections()
+        var reads = 0
+        let reports = try await selections.prepare(for: tool, requested: nil, in: "w1") { name, arguments in
+            if name == "XcodeListRunDestinations" {
+                reads += 1
+                if reads > 1 { throw NativeToolExecutionError(message: "Could not list destinations") }
+                return ["destinations": .array([])]
+            }
+            return try await workspace.run(name, arguments)
+        }
+        #expect(reads == 1)
+        let output = tool == "XcodeListSchemes" ? try await workspace.run(tool, [:]) : [:]
+        let recorded = await selections.finish(tool, changesWorkspace: false, output: output,
+            reportsSelection: reports, in: "w1", run: workspace.run)
+        let choice = try #require(recorded)
+        try await selections.apply(choice, in: "w1", run: workspace.run)
+        #expect(selections.cachedSelection(in: "w1")?.destination == "My Mac")
+    }
+
+    @Test(arguments: ["XcodeSwitchScheme", "XcodeSwitchRunDestination", "XcodeSwitchTestPlan"])
+    func aRejectedSwitchCanKeepWaitingOnlyForTheCallingSession(_ tool: String) async throws {
+        let workspace = Workspace()
+        let selections = workspace.makeSelections(destinationTimeout: .zero)
+        let loading: NativeWorkspaceSelections.Run = { name, arguments in
+            if name == "XcodeListRunDestinations" { return ["destinations": .array([])] }
+            return try await workspace.run(name, arguments)
+        }
+        let first = try await selections.selection(in: "w1", run: loading)
+        let reports = try await selections.prepare(for: tool, requested: first, in: "w1", run: loading)
+        let reported = await selections.finish(tool, changesWorkspace: true, output: nil, reportsSelection: reports,
+            requested: first, in: "w1", run: loading)
+        let next = try #require(reported)
+        await #expect(throws: NativeToolExecutionError.self) {
+            try await selections.apply(first, in: "w1", run: workspace.run)
+        }
+        try await selections.apply(next, in: "w1", run: workspace.run)
+        #expect(selections.cachedSelection(in: "w1")?.destination == "My Mac")
     }
 
     @Test func aFailedInitialReadDoesNotReportAnotherSessionsPendingSelection() async throws {
