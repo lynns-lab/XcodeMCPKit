@@ -383,18 +383,18 @@ final class NativeWorkspaceSelections {
             // A list can disprove the cached choice even if the native objects survived.
             states[workspace]?.active = nil
         }
-        if tool == "XcodeListRunDestinations", let applied,
-           applied.pendingDestination != nil || requested?.pendingDestination != nil,
+        if tool == "XcodeListRunDestinations", let original = requested ?? applied,
+           let pending = original.pendingDestination, pending == states[workspace]?.pendingDestination,
            let output, let destination = Self.activeDestination(in: output) {
-            guard NativeWorkspaceSelection.string(output["activeSchemeName"]) == before?.schemeName else { return .unknown }
-            if applied.scheme != before?.schemeName {
+            guard original.scheme == before?.value.scheme,
+                  NativeWorkspaceSelection.string(output["activeSchemeName"]) == before?.schemeName else { return .unknown }
+            if original.scheme != before?.schemeName {
                 // The list alone cannot distinguish containers sharing a scheme name.
                 guard let current = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout)),
-                      current.value.scheme == applied.scheme else { return .unknown }
+                      current.value.scheme == original.scheme else { return .unknown }
             }
-            // Keep the eligible choice the caller saw. The next operation
-            // restores it even if the project reloads immediately after listing.
-            return NativeWorkspaceSelection(scheme: applied.scheme, destination: destination, testPlan: applied.testPlan)
+            // The plan may need repair independently of the destination.
+            return NativeWorkspaceSelection(scheme: original.scheme, destination: destination, testPlan: original.testPlan)
         }
         if Self.switchTools.contains(tool) {
             // Even a failed switch can change the workspace while a default is pending.
@@ -463,8 +463,8 @@ final class NativeWorkspaceSelections {
                     // but different defaults. The switch reports unqualified names.
                     let active = states[workspace]?.active
                     if let scheme = requestedScheme ?? name, scheme != selected.scheme { return .unknown }
-                    if let plan = NativeWorkspaceSelection.string(output["activeTestPlanName"]),
-                       plan != active?.testPlanName { return .unknown }
+                    if let plan = output["activeTestPlanName"],
+                       NativeWorkspaceSelection.string(plan) != active?.testPlanName { return .unknown }
                     if let destination = NativeWorkspaceSelection.string(output["activeDestinationDisplayTitle"]),
                        destination != selected.destination {
                         // A reload may have started after Xcode reported the destination.

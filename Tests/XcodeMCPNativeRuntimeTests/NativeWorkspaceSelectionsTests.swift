@@ -738,20 +738,25 @@ struct NativeWorkspaceSelectionsTests {
         #expect(confirmed == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit"))
     }
 
-    @Test func theNextBuildUsesTheDestinationThatResolvedDuringListing() async throws {
+    @Test(arguments: [false, true])
+    func theNextBuildUsesTheDestinationThatResolvedDuringListing(planRemoved: Bool) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
         let loading: NativeWorkspaceSelections.Run = { name, arguments in
             if name == "XcodeListRunDestinations" { return ["destinations": .array([])] }
+            if name == "XcodeSwitchTestPlan", planRemoved { throw NativeToolExecutionError(message: "No such plan") }
             return try await workspace.run(name, arguments)
         }
         let pending = try await selections.selection(in: "w1", run: loading, waitForDefault: false)
+        if planRemoved { workspace.testPlan = "Other" }
         let reports = try await selections.prepare(for: "XcodeListRunDestinations", requested: pending, in: "w1", run: loading)
         let displayed = workspace.destinations()
         workspace.destination = "My Mac (Mac Catalyst)"
         let result = await selections.finish("XcodeListRunDestinations", changesWorkspace: false, output: displayed,
                                             reportsSelection: reports, requested: pending, in: "w1", run: workspace.run)
         let selected = try #require(result)
+        #expect(selected.testPlan == "Unit")
+        workspace.testPlan = "Unit"
         _ = try await selections.prepare(for: "BuildProject", requested: selected, in: "w1", run: workspace.run)
         #expect(workspace.destination == "My Mac")
     }
@@ -954,14 +959,14 @@ struct NativeWorkspaceSelectionsTests {
         }
     }
 
-    @Test(arguments: [true, false])
-    func reloadingTheSameSchemeCannotReplaceItsReportedChoices(changePlan: Bool) async throws {
+    @Test(arguments: [JSONValue.string("Integration"), .null, .string("Unit")])
+    func reloadingTheSameSchemeCannotReplaceItsReportedChoices(plan: JSONValue) async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections()
         let selected = await selections.finish("XcodeSwitchScheme", changesWorkspace: true, output: [
             "activeSchemeName": .string("App"),
-            "activeDestinationDisplayTitle": .string(changePlan ? "My Mac" : "My Mac (Mac Catalyst)"),
-            "activeTestPlanName": .string(changePlan ? "Integration" : "Unit"),
+            "activeDestinationDisplayTitle": .string(plan == .string("Unit") ? "My Mac (Mac Catalyst)" : "My Mac"),
+            "activeTestPlanName": plan,
         ], reportsSelection: true, in: "w1", run: workspace.run)
 
         #expect(selected == .unknown)
