@@ -386,12 +386,13 @@ final class NativeWorkspaceSelections {
         if tool == "XcodeListRunDestinations", let original = requested ?? applied,
            let pending = original.pendingDestination, pending == states[workspace]?.pendingDestination,
            let output, let destination = Self.activeDestination(in: output) {
+            // Listing another scheme's destinations does not change the caller's scheme.
             guard original.scheme == before?.value.scheme,
-                  NativeWorkspaceSelection.string(output["activeSchemeName"]) == before?.schemeName else { return .unknown }
+                  NativeWorkspaceSelection.string(output["activeSchemeName"]) == before?.schemeName else { return original }
             if original.scheme != before?.schemeName {
                 // The list alone cannot distinguish containers sharing a scheme name.
                 guard let current = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout)),
-                      current.value.scheme == original.scheme else { return .unknown }
+                      current.value.scheme == original.scheme else { return original }
             }
             // The plan may need repair independently of the destination.
             return NativeWorkspaceSelection(scheme: original.scheme, destination: destination, testPlan: original.testPlan)

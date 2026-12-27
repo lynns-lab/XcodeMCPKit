@@ -775,6 +775,31 @@ struct NativeWorkspaceSelectionsTests {
         #expect(session.destination == "My Mac")
     }
 
+    @Test(arguments: [false, true])
+    func aListFromAReplacementSchemeCannotRedirectTheNextSwitch(sameName: Bool) async throws {
+        let workspace = Workspace()
+        if sameName {
+            workspace.schemes = ["App": ["Mac", "iOS"]]
+            workspace.scheme = "App (iOS)"
+        }
+        let selections = workspace.makeSelections()
+        let loading: NativeWorkspaceSelections.Run = { name, args in
+            if name == "XcodeListRunDestinations" { return ["destinations": .array([])] }
+            return try await workspace.run(name, args)
+        }
+        let pending = try await selections.selection(in: "w1", run: loading, waitForDefault: false)
+        let reports = try await selections.prepare(for: "XcodeListRunDestinations", requested: pending, in: "w1", run: loading)
+        workspace.context.scheme = NSObject()
+        workspace.scheme = sameName ? "App (Mac)" : "Tool"
+        var output = workspace.destinations()
+        if sameName { output["activeSchemeName"] = .string("App") }
+        let result = await selections.finish("XcodeListRunDestinations", changesWorkspace: false, output: output,
+                                            reportsSelection: reports, requested: pending, in: "w1", run: workspace.run)
+        _ = try await selections.prepare(for: "XcodeSwitchRunDestination", requested: result ?? pending, in: "w1", run: workspace.run)
+        #expect(workspace.scheme == pending.scheme)
+        #expect(workspace.testPlan == pending.testPlan)
+    }
+
     @Test func aPendingDestinationCanSettleOnAnEmptyScheme() async throws {
         let workspace = Workspace()
         let selections = workspace.makeSelections(destinationTimeout: .zero)
