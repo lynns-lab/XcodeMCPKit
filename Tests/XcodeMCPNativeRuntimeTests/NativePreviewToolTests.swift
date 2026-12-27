@@ -155,7 +155,7 @@ struct NativePreviewToolTests {
             try primary.write(to: compilerDirectory.appendingPathComponent("Primary"), atomically: true, encoding: .utf8)
             try object.path.write(to: compilerDirectory.appendingPathComponent("Outputs"), atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-require-explicit-availability=error", "-warnings-as-errors",
-                "-disable-implicit-concurrency-module-import",
+                "-disable-implicit-concurrency-module-import", "-disable-autolink-framework", "AppKit",
                 "-enable-upcoming-feature", "InternalImportsByDefault", "-filelist", fileList.lastPathComponent,
                 "-primary-filelist", "Primary", "-output-filelist", "Outputs"]
             let base = root.appendingPathComponent("Base.c")
@@ -235,7 +235,7 @@ struct NativePreviewToolTests {
             // A save after the build must not leave the previous implementation linked.
             try prior.replacingOccurrences(of: "41", with: "42").write(to: helper, atomically: true, encoding: .utf8)
             inputs = ["-swift-version", "6", "-parse-as-library", "-warnings-as-errors", "-color-diagnostics", "-disable-implicit-concurrency-module-import",
-                "-disable-all-autolinking",
+                "-disable-all-autolinking", "-disable-autolink-frameworks",
                 "-enable-experimental-feature", "CheckImplementationOnly",
                 "-sanitize=address", "-F", root.path, "/^source/Helper.swift", "-primary-file", primary, "-o", object.path]
             let flags = root.appendingPathComponent("Link Flags.rsp")

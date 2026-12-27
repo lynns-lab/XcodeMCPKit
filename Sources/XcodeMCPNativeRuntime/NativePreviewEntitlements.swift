@@ -6,14 +6,16 @@ import Security
 @MainActor
 struct NativePreviewEntitlements {
     let signed: Data?
-    let simulator: Data?
+    let simulatorSections: [String: Data]
+
+    var simulator: Data? { simulatorSections["__entitlements"] }
 
     static func read(from bundle: URL) throws -> Self {
         guard let executable = Bundle(url: bundle)?.executableURL else {
             throw NativeRuntimeError.unsupportedContract("The preview product has no main executable: \(bundle.path)")
         }
         return try Self(signed: signedEntitlements(in: bundle),
-                        simulator: simulatorSections(in: executable)["__entitlements"])
+                        simulatorSections: readSimulatorSections(in: executable))
     }
 
     private static func staticCode(at bundle: URL) throws -> SecStaticCode {
@@ -32,14 +34,17 @@ struct NativePreviewEntitlements {
         return try SecStaticCodeCheckValidity(staticCode(at: file), flags, nil) == errSecCSUnsigned
     }
 
-    static func executableEntitlements(for target: NativePreviewBuild.Target) throws -> Data? {
-        guard let output = target.outputURL else { return nil }
+    static func executableEntitlements(for output: URL?, architecture: String, platform: NativePreviewPlatform) throws -> Self? {
+        guard let output else { return nil }
         // A Debug build can link the app's code into a dylib. The launcher
         // carries the process entitlements in that case.
         let bundle = NativePreviewStaging.productBundle(containing: output)
         let executable = bundle.flatMap { Bundle(url: $0)?.executableURL } ?? output
-        guard try NativePreviewBinary.file(at: executable, architecture: target.architecture)?.header.fileType == .execute else { return nil }
-        return try signedEntitlements(in: bundle ?? executable)
+        guard try NativePreviewBinary.file(at: executable, architecture: architecture)?.header.fileType == .execute else { return nil }
+        if platform.isSimulator {
+            return try Self(signed: nil, simulatorSections: readSimulatorSections(in: executable, architecture: architecture))
+        }
+        return try Self(signed: signedEntitlements(in: bundle ?? executable), simulatorSections: [:])
     }
 
     private static func signedEntitlements(in bundle: URL) throws -> Data? {
@@ -63,7 +68,7 @@ struct NativePreviewEntitlements {
         return try PropertyListSerialization.data(fromPropertyList: entitlements, format: .xml, options: 0)
     }
 
-    static func simulatorSections(in executable: URL, architecture: String = "arm64") throws -> [String: Data] {
+    private static func readSimulatorSections(in executable: URL, architecture: String = "arm64") throws -> [String: Data] {
         guard let file = try NativePreviewBinary.file(at: executable, architecture: architecture) else {
             throw NativeRuntimeError.unsupportedContract("The preview product has no \(architecture) executable: \(executable.path)")
         }

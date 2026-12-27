@@ -119,15 +119,17 @@ struct NativeCodeSnippet: Decodable {
         }
         let inputs = try selection.host.linkedInputs()
         let loaderFile = inputs.bundleLoader?.resolvingSymlinksInPath()
-        let (container, loader) = try await bundleLoader(loaderFile, selection: selection,
+        let loader = try await bundleLoader(loaderFile, selection: selection,
             directory: directory, sdk: platform.sdk, process: process)
-        let hostOutput = loaderFile ?? container.outputURL
+        let hostOutput = loaderFile ?? selection.host.outputURL
+        let entitlements = try NativePreviewEntitlements.executableEntitlements(for: hostOutput,
+            architecture: target.architecture, platform: platform)
         let executable = try stageResources(source: target, hostOutput: hostOutput, platform: platform, directory: directory)
         let plugin = try stagePlugin(for: selection.host, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
         let image = try await linkSnippet(selection: selection, hostInputs: inputs, loader: loader,
-            platform: platform, entry: entry, driver: driver,
+            platform: platform, simulatorSections: entitlements?.simulatorSections ?? [:], entry: entry, driver: driver,
             replacement: replacement, executable: executable, plugin: plugin, paths: paths, process: process)
         var environment = NativePreviewStaging.executionEnvironment(["XCODE_RUNNING_FOR_PREVIEWS": "1"], in: directory)
         if let output = target.outputURL {
@@ -139,9 +141,8 @@ struct NativeCodeSnippet: Decodable {
                 linkedImages: [output.resolvingSymlinksInPath(): image], nativeApp: app, executable: executable,
                 originalExecutableDirectory: hostOutput?.deletingLastPathComponent())
             try NativePreviewStaging.copyFrameworkDependencies(dependencies, into: app)
-            let entitlements = platform.isSimulator ? nil : try NativePreviewEntitlements.executableEntitlements(for: container)
             try await NativePreviewStaging.relocateFrameworkDependencies(dependencies, in: app, executable: executable,
-                entitlements: entitlements, process: process)
+                entitlements: entitlements?.signed, process: process)
             if plugin != nil, !dependencies.sanitizerRuntimes.isEmpty {
                 // Sanitizer interceptors must be installed before the launcher
                 // reaches main. Use the same images that the bundle will load.
@@ -464,7 +465,7 @@ struct NativeCodeSnippet: Decodable {
             } else if option == "-output-filelist" {
                 // The single output is replaced below. Never write into Xcode's file list.
                 command[index] = "-o"
-            } else if option == "-disable-implicit-swift-modules" || option == "-disable-all-autolinking" {
+            } else if ["-disable-implicit-swift-modules", "-disable-all-autolinking", "-disable-autolink-frameworks"].contains(option) {
                 // New imports are absent from both Xcode's explicit module
                 // graph and its list of libraries for the original link.
                 command.remove(at: index)
@@ -526,6 +527,17 @@ struct NativeCodeSnippet: Decodable {
         } else {
             // A single-file executable can use script globals in a file with any name.
             main = !library && swiftFiles.count == 1 ? primaryPath : nil
+        }
+        // Keep named exclusions for the original target. A new framework
+        // imported by the snippet needs its own link directive.
+        if let parsed = generated.parsed {
+            let modules = Set(parsed.items.filter { $0.start >= generated.prefixLength }.compactMap(\.module))
+                .subtracting(generated.originalImports.compactMap(\.module))
+            for index in command.indices.reversed() where command[index] == "-disable-autolink-framework" {
+                if command.indices.contains(index + 1), modules.contains(command[index + 1]) {
+                    command.removeSubrange(index...index + 1)
+                }
+            }
         }
         if !library { command.append("-parse-as-library") }
         let start = Date()
@@ -727,7 +739,8 @@ struct NativeCodeSnippet: Decodable {
 
     @MainActor
     private func buildPluginLauncher(entry: String, plugin: URL, executable: URL, directory: URL,
-                                     target: String, sdk: String, sdkRoot: String, process: NativePreviewProcess) async throws {
+                                     target: String, sdk: String, sdkRoot: String, linkerArguments: [String],
+                                     process: NativePreviewProcess) async throws {
         let launcher = directory.appendingPathComponent("Launcher.c")
         // Treat the path as bytes, including quotes and backslashes in product names.
         let bytes = plugin.path.utf8.map { String(Int8(bitPattern: $0)) }.joined(separator: ",")
@@ -748,7 +761,7 @@ struct NativeCodeSnippet: Decodable {
         }
         """.write(to: launcher, atomically: true, encoding: .utf8)
         _ = try await process.xcrun(["--sdk", sdk, "clang", "-target", target, "-isysroot", sdkRoot,
-                                     launcher.path, "-o", executable.path])
+                                     launcher.path, "-o", executable.path] + linkerArguments.flatMap { ["-Xlinker", $0] })
     }
 
     // A relocatable link resolves symbols and can incorporate force-loaded
@@ -1223,17 +1236,16 @@ struct NativeCodeSnippet: Decodable {
     // definitions in a separate image so the bundle can define the same symbols.
     @MainActor
     private func bundleLoader(_ file: URL?, selection: NativePreviewStaging.Selection,
-                              directory: URL, sdk: String, process: NativePreviewProcess) async throws
-        -> (container: NativePreviewBuild.Target, image: URL?) {
+                              directory: URL, sdk: String, process: NativePreviewProcess) async throws -> URL? {
         let host = selection.host
-        guard let file else { return (host, nil) }
+        guard let file else { return nil }
         let targets = selection.dependencyTargets.filter {
             $0.architecture == host.architecture && $0.sdkRoot == host.sdkRoot && $0.sdkVariant == host.sdkVariant
         }
         let target = targets.first { $0.outputURL?.resolvingSymlinksInPath() == file }
         if FileManager.default.fileExists(atPath: file.path),
            try NativePreviewBinary.isDynamicLibrary(at: file, architecture: host.architecture) {
-            return (target ?? host, file)
+            return file
         }
         guard let target else {
             // A Debug loader can be a launcher whose definitions live in the
@@ -1244,7 +1256,7 @@ struct NativeCodeSnippet: Decodable {
                    guard candidate.debugDylibEnabled, let output = candidate.outputURL else { return false }
                    return NativePreviewStaging.productBundle(containing: output)?.resolvingSymlinksInPath() == product
                }), let image = app.outputURL, try NativePreviewBinary.isDynamicLibrary(at: image, architecture: host.architecture) {
-                return (app, image)
+                return image
             }
             // A bundle can be independent of its external loader. Check the
             // built imports because -U can defer a missing symbol until launch.
@@ -1252,7 +1264,7 @@ struct NativeCodeSnippet: Decodable {
                binary.symbols64?.contains(where: { $0.nlist.symbolDescription?.libraryOrdinalType == .executable_ordinal }) == true {
                 throw NativePipelineRequired(reason: "The snippet needs symbols from the bundle loader \(file.lastPathComponent). Select a scheme that also builds the loader.")
             }
-            return (host, nil)
+            return nil
         }
         let stage = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
@@ -1271,12 +1283,12 @@ struct NativeCodeSnippet: Decodable {
             }
             if output != image { try FileManager.default.copyItem(at: output, to: image) }
         }
-        return (target, image)
+        return image
     }
 
     @MainActor
     private func linkSnippet(selection: NativePreviewStaging.Selection, hostInputs: NativePreviewBuild.Target.LinkInputs,
-                             loader: URL?, platform: NativePreviewPlatform,
+                             loader: URL?, platform: NativePreviewPlatform, simulatorSections: [String: Data],
                              entry: String, driver: URL, replacement: Replacement, executable: URL, plugin: URL?,
                              paths: CompilerPaths, process: NativePreviewProcess) async throws -> NativePreviewStaging.LinkedPreviewImage {
         let target = selection.source
@@ -1330,13 +1342,9 @@ struct NativeCodeSnippet: Decodable {
         let substitutions = replacement.files
         let products = ([target] + selection.intermediates).compactMap(\.outputURL)
         var archiveNames: Set<URL> = []
-        // Xcode's preview link description can omit the main executable's
-        // Simulator sections, especially when the app code lives in a debug dylib.
-        var simulatorSections: [String: Data] = [:]
-        if platform.isSimulator, let output = selection.host.outputURL,
-           let product = NativePreviewStaging.productBundle(containing: output), let original = Bundle(url: product)?.executableURL {
-            simulatorSections = try NativePreviewEntitlements.simulatorSections(in: original, architecture: target.architecture)
-        }
+        // Only sections linked into the process executable replace its
+        // Simulator entitlements. A loaded plug-in has its own sections.
+        var missingSections = simulatorSections
         for owner in owners {
             let inputs = try owner.outputURL == selection.host.outputURL ? hostInputs : owner.linkedInputs()
             let output = owner.outputURL?.resolvingSymlinksInPath()
@@ -1388,7 +1396,7 @@ struct NativeCodeSnippet: Decodable {
                     arguments += [flag, flags[index + 1], paths.physical(list.path)]
                 } else if flag == "-sectcreate", flags.indices.contains(index + 3),
                           let file = owner.url(for: flags[index + 3]) {
-                    if flags[index + 1] == "__TEXT" { simulatorSections[flags[index + 2]] = nil }
+                    if plugin == nil, flags[index + 1] == "__TEXT" { missingSections[flags[index + 2]] = nil }
                     arguments += [flag, flags[index + 1], flags[index + 2], paths.physical(file.path)]
                 } else if flag == "-alias", flags.indices.contains(index + 2) {
                     // Xcode's debug dylib entry point belongs to the app launcher.
@@ -1490,11 +1498,13 @@ struct NativeCodeSnippet: Decodable {
         } else if replacement.archives.isEmpty, replacement.partialTraces.isEmpty, linked.insert(replacement.object).inserted {
             arguments.append(replacement.object.path)
         }
-        for (name, data) in simulatorSections.sorted(by: { $0.key < $1.key }) {
-            let section = driver.deletingLastPathComponent().appendingPathComponent(name)
+        var sectionArguments: [String] = []
+        for (name, data) in missingSections.sorted(by: { $0.key < $1.key }) {
+            let section = directory.appendingPathComponent(name)
             try data.write(to: section)
-            arguments += ["-sectcreate", "__TEXT", name, section.path]
+            sectionArguments += ["-sectcreate", "__TEXT", name, section.path]
         }
+        if plugin == nil { arguments += sectionArguments }
         for owner in owners {
             for path in owner.compilerSearchPaths { addSearchPath(path) }
         }
@@ -1523,8 +1533,8 @@ struct NativeCodeSnippet: Decodable {
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
         if let plugin {
             try await buildPluginLauncher(entry: entry, plugin: plugin, executable: executable,
-                directory: driver.deletingLastPathComponent(), target: compiler[index + 1],
-                sdk: platform.sdk, sdkRoot: paths.physical(compiler[sdk + 1]), process: process)
+                directory: directory, target: compiler[index + 1], sdk: platform.sdk, sdkRoot: paths.physical(compiler[sdk + 1]),
+                linkerArguments: sectionArguments, process: process)
             arguments += ["-bundle", "-u", "_" + entry]
             if arguments.contains("-no_exported_symbols") || arguments.contains("-exported_symbol")
                 || arguments.contains("-exported_symbols_list") {
