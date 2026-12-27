@@ -267,6 +267,7 @@ struct NativePreviewToolTests {
                      "-MMD", "-MF", dependenciesFile.path,
                      "-MJ", references.path, "--serialize-diagnostics", diagnostics.path, "-ftime-trace=" + optimizationRecord.path,
                      "-Xclang", "-header-include-file", "-Xclang", strings.path,
+                     "-Xclang", "-dump-minimization-hints=" + records.appendingPathComponent("Clang.json").path,
                      "-fprofile-arcs", "-ftest-coverage", "-Xclang", "-coverage-notes-file=" + notes.path,
                      "-fno-integrated-as", generated.path, "-lstdc++", "@Outer.rsp"]
             expression = #"NSClassFromString("SnippetRegistration") == nil ? 0 : Int(aliasValue() + selectedValue() + linkedValue() - 7)"#
@@ -289,6 +290,7 @@ struct NativePreviewToolTests {
                 "-Xllvm", "-stack-usage-file=" + stackUsage.path,
                 "-Xllvm", "-opt-bisect-limit=0", "-Xllvm", "-opt-bisect-print-ir-path=" + records.appendingPathComponent("App.ll").path,
                 "-Xcc", "-Xclang", "-Xcc", "-header-include-file", "-Xcc", "-Xclang", "-Xcc", references.path,
+                "-Xcc", "-Xclang", "-Xcc", "-dump-minimization-hints=" + records.appendingPathComponent("Swift.json").path,
                 "@Compile.rsp", "-emit-reference-dependencies-path", references.path,
                 "-save-optimization-record-path", optimizationRecord.path,
                 "-emit-localized-strings", "-emit-localized-strings-path", root.path,

@@ -12,6 +12,9 @@ struct NativeHostLiveTests {
         try FileManager.default.createDirectory(at: source.deletingLastPathComponent(), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let manifest = directory.appendingPathComponent("Package.swift")
+        let script = directory.appendingPathComponent("Sources/Script/Tool.swift")
+        try FileManager.default.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "var number = 41\nlet answer = number + 1\n".write(to: script, atomically: true, encoding: .utf8)
         let dependencySource = directory.appendingPathComponent("Dependency/Sources/SlowDependency/Dependency.swift")
         try FileManager.default.createDirectory(at: dependencySource.deletingLastPathComponent(), withIntermediateDirectories: true)
         try """
@@ -36,10 +39,12 @@ struct NativeHostLiveTests {
         // swift-tools-version: 6.3
         import PackageDescription
         let package = Package(name: "PackageWorkspaceProbe", products: [
-            .executable(name: "PackageWorkspaceProbe", targets: ["PackageWorkspaceProbe"])
+            .executable(name: "PackageWorkspaceProbe", targets: ["PackageWorkspaceProbe"]),
+            .executable(name: "Script", targets: ["Script"])
         ], dependencies: [.package(path: "Dependency")], targets: [
             .executableTarget(name: "PackageWorkspaceProbe", dependencies: [.product(name: "SlowDependency", package: "Dependency")],
-                resources: [.process("Probe.txt")])
+                resources: [.process("Probe.txt")]),
+            .executableTarget(name: "Script")
         ])
         """.write(to: manifest, atomically: true, encoding: .utf8)
         let contents = """
@@ -60,6 +65,10 @@ struct NativeHostLiveTests {
             #expect(fromDirectory.structuredContent?["workspaceIdentifier"] == identifier)
             let closed = try await client.callTool("XcodeCloseWorkspace", arguments: ["workspaceIdentifier": .string(manifest.path)])
             #expect(!closed.isError)
+            let selected = try await client.callTool("XcodeSwitchScheme", arguments: [
+                "workspaceIdentifier": .string(manifest.path), "schemeName": "PackageWorkspaceProbe",
+            ])
+            try #require(!selected.isError)
             let schemes = try await client.callTool("XcodeListSchemes", arguments: ["workspaceIdentifier": .string(manifest.path)])
             #expect(!schemes.isError)
             #expect(schemes.structuredContent?["activeSchemeName"] == .string("PackageWorkspaceProbe"))
@@ -89,6 +98,15 @@ struct NativeHostLiveTests {
             #expect(!snippet.isError)
             #expect(snippet.structuredContent?["executionResults"] == .string("42 Probe.txt Dependency.txt\n"), "\(snippet.text)")
             #expect(try String(contentsOf: source, encoding: .utf8) == contents)
+            let switched = try await client.callTool("XcodeSwitchScheme", arguments: [
+                "workspaceIdentifier": .string(manifest.path), "schemeName": "Script",
+            ])
+            try #require(!switched.isError)
+            arguments["sourceFilePath"] = "PackageWorkspaceProbe/Sources/Script/Tool.swift"
+            arguments["purpose"] = "Read a script global from a single-file executable"
+            arguments["codeSnippet"] = "print(answer, #fileID)"
+            let scriptResult = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(scriptResult.structuredContent?["executionResults"] == .string("42 Script/Tool.swift\n"), "\(scriptResult.text)")
             await client.close()
         } catch {
             await client.close()

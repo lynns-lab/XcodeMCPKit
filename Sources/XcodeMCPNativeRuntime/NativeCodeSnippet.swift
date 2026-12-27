@@ -448,7 +448,8 @@ struct NativeCodeSnippet: Decodable {
         // Script globals use a different access convention when compiled as a library.
         // Every Swift caller must see it, including indirect callers in other source files.
         let swiftFiles = target.sourceFiles.filter { $0.pathExtension == "swift" }
-        let script = command.contains("-parse-as-library") ? nil : swiftFiles.first { $0.lastPathComponent == "main.swift" }
+        let library = command.contains("-parse-as-library")
+        let script = library ? nil : swiftFiles.first { $0.lastPathComponent == "main.swift" }
         let inputs: Set<URL>
         if script != nil { inputs = swiftFiles }
         else if swiftFiles.contains(source) { inputs = [source] }
@@ -478,8 +479,11 @@ struct NativeCodeSnippet: Decodable {
                 sources = command
             }
             main = sources.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" }
-        } else { main = nil }
-        if !command.contains("-parse-as-library") { command.append("-parse-as-library") }
+        } else {
+            // A single-file executable can use script globals in a file with any name.
+            main = !library && swiftFiles.count == 1 ? primaryPath : nil
+        }
+        if !library { command.append("-parse-as-library") }
         let start = Date()
         let dependencies = directory.appendingPathComponent("Snippet.d")
         var moduleInputs = try session.prepareSnippetModules()
@@ -525,7 +529,8 @@ struct NativeCodeSnippet: Decodable {
                     }
                 }
                 guard let input = scriptInput, let main, let copy = try await isolatedScript(diagnostic,
-                    compiler: command[0], input: input, directory: directory, process: process) else {
+                    compiler: command[0], input: input, fileName: URL(filePath: main).lastPathComponent,
+                    directory: directory, process: process) else {
                     // An open #sourceLocation in the saved file also covers the appended code.
                     var origin = generated.parsed
                     if origin == nil, original.contains("#sourceLocation") {
@@ -571,12 +576,12 @@ struct NativeCodeSnippet: Decodable {
     // Only script globals have implicit main-actor isolation. Applying -default-isolation
     // to the entire module would also change unrelated, nonisolated helper functions.
     @MainActor
-    private func isolatedScript(_ diagnostic: String, compiler: String, input: URL,
+    private func isolatedScript(_ diagnostic: String, compiler: String, input: URL, fileName: String,
                                 directory: URL, process: NativePreviewProcess) async throws -> URL? {
         let errors = diagnostic.matches(of: /(?:^|\n)([^\n]+):(\d+):(\d+): error: (.*)/)
         guard !errors.isEmpty else { return nil }
         var bytes = try Data(contentsOf: input)
-        let items = try await sourceItems(bytes, fileName: "main.swift", compiler: compiler, directory: directory, process: process).items
+        let items = try await sourceItems(bytes, fileName: fileName, compiler: compiler, directory: directory, process: process).items
         // A hashbang is valid only in script mode. Keep source offsets intact.
         let hasHashbang = bytes.starts(with: "#!".utf8)
         if hasHashbang { bytes.replaceSubrange(0..<2, with: "//".utf8) }
