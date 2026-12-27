@@ -200,6 +200,8 @@ final class NativePreviewBuild {
                  "-prune_interval_lto", "-prune_after_lto", "-max_relative_cache_size_lto",
                  "-allowable_client", "-client_name", "-umbrella", "-sub_umbrella", "-sub_library", "-reexported_symbols_list",
                  "-commons", "-weak_reference_mismatches", "-max_default_common_align", "-unaligned_pointers",
+                 "-arch_variant_lto_cache_mismatch", "-duplicate_symbols", "-read_only_relocs", "-multiply_defined",
+                 "-poison_symbol", "-poison_symbols_list", "-dylinker_install_name", "-seg_addr_table", "-Y", "-dtrace",
                  "-deployment_target_mismatches", "-keep_duplicate", "-keep_duplicates_list", "-oso_prefix", "-dylib_file",
                  "-non_global_symbols_strip_list", "-non_global_symbols_no_strip_list", "-interposable_list", "-dirty_data_list",
                  "-u", "-U", "-undefined", "-mllvm", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",

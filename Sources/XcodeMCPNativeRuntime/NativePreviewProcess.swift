@@ -17,6 +17,7 @@ final class NativePreviewProcess {
         }
     }
 
+    let developerDirectory: URL
     private let environment: [String: String]
     private let artifacts: URL
     private let sendSignal: @Sendable (Int32, Int32) -> Int32
@@ -30,7 +31,8 @@ final class NativePreviewProcess {
         for key in environment.keys where key.hasPrefix("DYLD_") || key.hasPrefix("SIMCTL_CHILD_") {
             environment[key] = nil
         }
-        environment["DEVELOPER_DIR"] = installation.developerDirectory.path
+        developerDirectory = installation.developerDirectory
+        environment["DEVELOPER_DIR"] = developerDirectory.path
         self.environment = environment
         self.artifacts = artifacts
         self.sendSignal = sendSignal

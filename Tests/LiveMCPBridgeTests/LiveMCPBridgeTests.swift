@@ -103,6 +103,18 @@ struct NativeHostLiveTests {
         let project = directory.appendingPathComponent("StandalonePreviewFramework.xcodeproj")
         let settings = project.appendingPathComponent("project.pbxproj")
         let original = try String(contentsOf: settings, encoding: .utf8)
+            .replacingOccurrences(of: "SWIFT_ACTIVE_COMPILATION_CONDITIONS =",
+                with: #"SWIFT_INCLUDE_PATHS = "$(SRCROOT)/Headers"; SWIFT_ACTIVE_COMPILATION_CONDITIONS ="#)
+        try original.write(to: settings, atomically: true, encoding: .utf8)
+        let headers = directory.appendingPathComponent("Headers")
+        try FileManager.default.createDirectory(at: headers, withIntermediateDirectories: false)
+        try Data(#"module Answer { header "Answer.h" export * }"#.utf8).write(to: headers.appendingPathComponent("module.modulemap"))
+        let header = headers.appendingPathComponent("Answer.h")
+        func saveAnswer(_ value: Int) throws {
+            try Data("static inline int answer(void) { return \(value); }".utf8).write(to: header)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceReferenceDate: 0)], ofItemAtPath: header.path)
+        }
+        try saveAnswer(42)
         let client = try await XcodeMCP(configuration: .init(transport: .nativeHost(), requestTimeout: .seconds(120)))
         do {
             let opened = try await client.callTool("XcodeOpenWorkspace", arguments: ["path": .string(project.path)])
@@ -116,15 +128,19 @@ struct NativeHostLiveTests {
                 "sourceFilePath": "StandalonePreviewFramework/StandalonePreviewFramework/FrameworkResourcePreview.swift",
                 "purpose": "Check the saved build conditions in the framework's generated scheme",
                 "codeSnippet": """
+                import Answer
                 #if CHANGED
                 print("changed")
                 #else
-                print(Bundle(for: FrameworkResourceToken.self).bundleIdentifier ?? "missing")
+                print(Bundle(for: FrameworkResourceToken.self).bundleIdentifier ?? "missing", answer())
                 #endif
                 """,
             ]
             let first = try await client.callTool("RunCodeSnippet", arguments: arguments)
-            #expect(first.structuredContent?["executionResults"] == .string("dev.xcodemcp.previewfixture.StandalonePreviewFramework\n"), "\(first.text)")
+            #expect(first.structuredContent?["executionResults"] == .string("dev.xcodemcp.previewfixture.StandalonePreviewFramework 42\n"), "\(first.text)")
+            try saveAnswer(17)
+            let edited = try await client.callTool("RunCodeSnippet", arguments: arguments)
+            #expect(edited.structuredContent?["executionResults"] == .string("dev.xcodemcp.previewfixture.StandalonePreviewFramework 17\n"), "\(edited.text)")
             try original.replacingOccurrences(of: "DEBUG $(inherited)", with: "DEBUG CHANGED $(inherited)")
                 .write(to: settings, atomically: true, encoding: .utf8)
             let updated = try await client.callTool("RunCodeSnippet", arguments: arguments)

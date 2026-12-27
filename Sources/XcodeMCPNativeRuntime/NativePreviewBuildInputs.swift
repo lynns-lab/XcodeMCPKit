@@ -152,6 +152,7 @@ struct NativePreviewBuildInputs {
              "-output-file-map", "-index-store-path",
              "-index-unit-output-path", "-index-unit-output-path-filelist", "-ir-output-path", "-sil-output-path",
              "-ir-output-dir", "-sil-output-dir", "-serialize-breaking-changes-path", "-dependency-scan-cache-path",
+             "-module-cache-path", "-sdk-module-cache-path", "-clang-scanner-module-cache-path",
              "-stats-output-dir", "-scanner-output-dir", "-save-optimization-record-path", "-save-optimization-record-passes",
              "-dump-api-path", "-dump-migration-states-dir", "-pch-output-dir":
             return operands
@@ -179,7 +180,7 @@ struct NativePreviewBuildInputs {
         default:
             if ["-MJ", "-MF", "-MT", "-MQ", "-dsym-dir", "-fproc-stat-report=", "-save-temps=", "--save-temps=", "-ftime-trace=",
                 "-stats-file=", "-save-stats=", "-fsave-optimization-record=", "-foptimization-record-",
-                "-fdiagnostics-add-output=", "-fthin-link-bitcode=", "-fmodule-output=",
+                "-fdiagnostics-add-output=", "-fthin-link-bitcode=", "-fmodule-output=", "-fmodules-cache-path=",
                 "--emit-source-metadata=", "--source-metadata-list=", "--symbol-graph-dir=",
                 "-coverage-notes-file=", "-coverage-data-file="].contains(where: option.hasPrefix) {
                 return 0

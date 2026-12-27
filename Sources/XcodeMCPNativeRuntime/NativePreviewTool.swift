@@ -172,7 +172,14 @@ final class NativePreviewTool {
                 platform = selected
                 let selection = try await builder.snippetSelection(workspace: workspace, destination: destination.value,
                     platform: platform, source: source)
-                program = try await snippet.build(source: source, selection: selection, platform: platform, directory: directory, process: process)
+                // Keep implicit modules for subsequent snippets in this workspace.
+                // The same queue protects the session directory during cleanup.
+                program = try await renderQueue.withAccess(to: snippet.workspaceIdentifier) {
+                    let session = try self.session(workspace: snippet.workspaceIdentifier, artifacts: context.artifactsDirectory,
+                        artifactsRoot: context.artifactsRoot)
+                    return try await snippet.build(source: source, selection: selection, platform: platform,
+                        directory: directory, session: session, process: process)
+                }
             } catch NativeRuntimeError.unsupportedContract(let reason) {
                 throw NativePipelineRequired(reason: reason)
             } catch is ABIResolutionError {
@@ -450,20 +457,22 @@ final class NativePreviewTool {
             inputs: inputs, generatedInputs: generatedInputs)
     }
 
+    private func session(workspace: String, artifacts: URL, artifactsRoot: URL) throws -> NativePreviewSession {
+        if let existing = sessions[workspace] { return existing }
+        let directory = artifacts.appendingPathComponent("PreviewSession-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let session = NativePreviewSession(directory: directory, artifactsRoot: artifactsRoot)
+        sessions[workspace] = session
+        return session
+    }
+
     private func withSession(workspace: String, artifacts: URL, artifactsRoot: URL,
                              operation: @escaping @MainActor (NativePreviewSession) async throws -> JSONValue) async throws -> JSONValue {
         let identifier = UUID()
         let task = Task { @MainActor in
             try await self.renderQueue.withAccess(to: workspace) {
                 try Task.checkCancellation()
-                let session: NativePreviewSession
-                if let existing = self.sessions[workspace] { session = existing }
-                else {
-                    let directory = artifacts.appendingPathComponent("PreviewSession-\(UUID().uuidString)", isDirectory: true)
-                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-                    session = NativePreviewSession(directory: directory, artifactsRoot: artifactsRoot)
-                    self.sessions[workspace] = session
-                }
+                let session = try self.session(workspace: workspace, artifacts: artifacts, artifactsRoot: artifactsRoot)
                 do { return try await operation(session) }
                 catch {
                     let original = error

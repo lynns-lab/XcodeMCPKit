@@ -84,6 +84,7 @@ struct NativePreviewInputSnapshot: Equatable, Sendable {
     private let entries: [Entry]
     private let missingPaths: Set<String>
     private let verification: VerificationPlan
+    var roots: [URL] { verification.roots }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         // The verification recipe does not change which filesystem observations are equal.

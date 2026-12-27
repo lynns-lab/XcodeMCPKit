@@ -51,7 +51,7 @@ struct NativeCodeSnippet: Decodable {
 
     @MainActor
     func build(source: URL, selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
-               directory: URL, process: NativePreviewProcess) async throws -> Program {
+               directory: URL, session: NativePreviewSession, process: NativePreviewProcess) async throws -> Program {
         var target = selection.source
         // Nested response files can name the original build's diagnostics and
         // dependency outputs. Filter the expanded command before compiling.
@@ -60,7 +60,8 @@ struct NativeCodeSnippet: Decodable {
         selection.source = target
         let entry = "XcodeMCPSnippet_" + UUID().uuidString.replacingOccurrences(of: "-", with: "_")
         let paths = CompilerPaths(target.compilerCommand.arguments)
-        var replacement = try await compile(source: source, target: target, entry: entry, directory: directory, paths: paths, process: process)
+        var replacement = try await compile(source: source, target: target, entry: entry, directory: directory,
+            session: session, paths: paths, process: process)
         // The build graph lists the containing products from the source out
         // to the consumer. Feed each temporary product into the next link.
         for product in [target] + selection.intermediates {
@@ -352,7 +353,7 @@ struct NativeCodeSnippet: Decodable {
 
     @MainActor
     private func compile(source: URL, target: NativePreviewBuild.Target, entry: String, directory: URL,
-                         paths: CompilerPaths, process: NativePreviewProcess) async throws -> Replacement {
+                         session: NativePreviewSession, paths: CompilerPaths, process: NativePreviewProcess) async throws -> Replacement {
         var command = target.compilerCommand.arguments
         let workingDirectory = target.compilerCommand.workingDirectory
         func fileList(_ operand: String) throws -> [String] {
@@ -432,6 +433,11 @@ struct NativeCodeSnippet: Decodable {
             main = sources.first { $0.hasSuffix("/main.swift") || $0 == "main.swift" }
         } else { main = nil }
         if !command.contains("-parse-as-library") { command.append("-parse-as-library") }
+        let start = Date()
+        let dependencies = directory.appendingPathComponent("Snippet.d")
+        var moduleInputs = try session.prepareSnippetModules()
+        command += NativePreviewStaging.swiftModuleCaches(in: session.snippetModulesDirectory)
+        command += ["-emit-dependencies-path", dependencies.path, "-track-system-dependencies"]
         var explicitImports: [String: String] = [:]
         var scriptInput: URL?
         var roots = [[String: String]]()
@@ -452,6 +458,15 @@ struct NativeCodeSnippet: Decodable {
             do {
                 try await process.runCompiler(command, responseFile: directory.appendingPathComponent("Snippet.rsp"),
                     directory: workingDirectory)
+                if let data = try? Data(contentsOf: dependencies),
+                   let files = try? NativePreviewBuildInputs.makefileInputs(data, relativeTo: workingDirectory) {
+                    let developer = process.developerDirectory.path + "/"
+                    for file in files {
+                        let name = paths.physical(file.path)
+                        if !name.hasPrefix(developer) { moduleInputs.insert(URL(filePath: name)) }
+                    }
+                    try await session.retainSnippetModules(inputs: moduleInputs, compiledAfter: start)
+                }
                 return Replacement(object: object, originals: Set(originals.map { $0.file.resolvingSymlinksInPath() }))
             } catch NativeRuntimeError.invocation(let diagnostic) {
                 if !generated.imports.isEmpty {
@@ -1210,7 +1225,8 @@ struct NativeCodeSnippet: Decodable {
                 } else if flag == "-final_output", flags.indices.contains(index + 1) {
                     finalOutput = flags[index + 1]
                 } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-image_suffix",
-                           "-sectalign", "-client_name", "-stack_size", "-stack_addr",
+                           "-sectalign", "-client_name", "-stack_size", "-stack_addr", "-duplicate_symbols",
+                           "-arch_variant_lto_cache_mismatch", "-poison_symbol",
                            "-add_empty_section", "-rename_section", "-rename_segment"].contains(flag) {
                     let end = index + NativePreviewBuild.Target.nonInputOperandCount(for: flag)
                     if flags.indices.contains(end) { arguments += flags[index...end] }
@@ -1229,9 +1245,9 @@ struct NativeCodeSnippet: Decodable {
                     if flags[index + 2] != "___debug_main_executable_dylib_entry_point" {
                         arguments += [flag, flags[index + 1], flags[index + 2]]
                     }
-                } else if flag == "-alias_list", flags.indices.contains(index + 1),
-                          let aliases = owner.url(for: flags[index + 1]) {
-                    arguments += [flag, aliases.path]
+                } else if flag == "-alias_list" || flag == "-poison_symbols_list", flags.indices.contains(index + 1),
+                          let list = owner.url(for: flags[index + 1]) {
+                    arguments += [flag, paths.physical(list.path)]
                 } else if flag == "-rpath", flags.indices.contains(index + 1) {
                     let path = paths.physical(flags[index + 1])
                     addRunPath(path)

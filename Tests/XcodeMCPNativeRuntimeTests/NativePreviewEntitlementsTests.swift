@@ -64,7 +64,8 @@ struct NativePreviewEntitlementsTests {
         let installation = try NativeXcodeInstallation(developerDirectory: URL(filePath: developer))
         try await NativePreviewTool.withStagedDirectory(in: product.root) { directory in
             let program = try await snippet.build(source: source, selection: .init(source: target, host: target), platform: platform,
-                directory: directory, process: NativePreviewProcess(installation: installation, artifacts: directory))
+                directory: directory, session: NativePreviewSession(directory: directory, artifactsRoot: product.root),
+                process: NativePreviewProcess(installation: installation, artifacts: directory))
             let app = try #require(NativePreviewStaging.productBundle(containing: program.executable))
             let copy = try NativePreviewEntitlements.read(from: app)
             #expect(copy.simulator == simulator)

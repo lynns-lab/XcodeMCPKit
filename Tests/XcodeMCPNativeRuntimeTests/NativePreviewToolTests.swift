@@ -14,6 +14,7 @@ struct NativePreviewToolTests {
     @Test(arguments: [false, true])
     func snippetUsesTheSelectedFileWithoutRunningTheAppOrOverwritingItsProducts(script: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("Snippet \(UUID())")
+        let session = NativePreviewSession(directory: root, artifactsRoot: root)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let compilerDirectory = root.appendingPathComponent("Swift Inputs", isDirectory: true)
@@ -273,6 +274,7 @@ struct NativePreviewToolTests {
         -emit-dependencies-path "\(dependenciesFile.path)" -serialize-diagnostics-path\(separator)"\(diagnostics.path)"
         -emit-module-path="\(module.path)"
         """.write(to: compilerDirectory.appendingPathComponent("Output Flags.rsp"), atomically: true, encoding: .utf8)
+        inputs += script ? ["-module-cache-path", records.path] : ["-Xcc", "-fmodules-cache-path=" + records.path]
         var target = NativePreviewBuild.Target(moduleName: "App", buildableName: "App", sdkRoot: "macosx",
             sdkVariant: nil, architecture: "arm64", linkCommandLine: link,
             linkerWorkingDirectory: root.path, objects: objects,
@@ -309,7 +311,7 @@ struct NativePreviewToolTests {
             environment["AS_SECURE_LOG_FILE"] = records.appendingPathComponent("Driver.log").path
             let process = NativePreviewProcess(installation: installation, artifacts: directory, baseEnvironment: environment)
             let program = try await snippet.build(source: source, selection: .init(source: target, host: target),
-                platform: .macOS, directory: directory, process: process)
+                platform: .macOS, directory: directory, session: session, process: process)
             if !script {
                 let symbols = try await process.xcrun(["nm", "-gUj", program.executable.path]).split(whereSeparator: \.isNewline)
                 #expect(symbols.contains("_pluginEntry"))
@@ -330,6 +332,7 @@ struct NativePreviewToolTests {
     @Test(arguments: [false, true])
     func snippetCanCallTheBundleLoaderWithoutRunningItsMain(explicitClient: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let session = NativePreviewSession(directory: root, artifactsRoot: root)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: root) }
         let installation = try await previewInstallation()
@@ -376,13 +379,13 @@ struct NativePreviewToolTests {
         let required = await #expect(throws: NativePipelineRequired.self) {
             try await NativePreviewTool.withStagedDirectory(in: root) { directory in
                 _ = try await snippet.build(source: source, selection: .init(source: target, host: target),
-                    platform: .macOS, directory: directory, process: process)
+                    platform: .macOS, directory: directory, session: session, process: process)
             }
         }
         #expect(required?.reason?.contains(loader.lastPathComponent) == true)
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let program = try await snippet.build(source: source, selection: .init(source: target, host: target, dependencyTargets: [host]),
-                platform: .macOS, directory: directory, process: process)
+                platform: .macOS, directory: directory, session: session, process: process)
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
         }
         #expect(output == "42\n")
@@ -767,6 +770,8 @@ struct NativePreviewToolTests {
                 "-Wl,-L,Last", "-L", "First", "-Xarch_arm64", "-Wl,-L,Scoped",
                 "-Wl,-platform_version,macos,15.4,27.3,-headerpad,0x2000,-compatibility_version,1.0,-current_version,1.1",
                 "-Wl,-allowable_client,Client,-umbrella,Parent,-sub_umbrella,Child,-sub_library,libPart,-client_name,App",
+                "-Wl,-duplicate_symbols,warning,-arch_variant_lto_cache_mismatch,suppress,-read_only_relocs,error",
+                "-Wl,-poison_symbol,_unused,-multiply_defined,warning",
                 "-Xarch_arm64", "Omitted.o", "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a",
                 "-Fsystem", "-o", "Host.o"],
             linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false,
@@ -1154,6 +1159,7 @@ struct NativePreviewToolTests {
     @Test(arguments: [false, true])
     func staticFrameworkUsesItsOwnProductOrItsLinkedApp(forceLoad: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let session = NativePreviewSession(directory: root, artifactsRoot: root)
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("FrameworkPreview.swift")
         let coreSource = root.appendingPathComponent("FrameworkCore.swift")
@@ -1357,7 +1363,7 @@ struct NativePreviewToolTests {
             purpose: "Read a value that uses libraries provided by the host", timeout: nil)
         let snippetOutput = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let program = try await snippet.build(source: coreSource, selection: .init(source: snippetTarget, host: hosted.host),
-                platform: .macOS, directory: directory, process: process)
+                platform: .macOS, directory: directory, session: session, process: process)
             let symbols = try NativePreviewBinary.previewSymbols(in: [program.executable])
             #expect(!symbols.registryNames.isEmpty == forceLoad)
             return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
@@ -1382,7 +1388,7 @@ struct NativePreviewToolTests {
         #expect(commandLine.host.outputURL == tool)
         let result = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let program = try await snippet.build(source: coreSource, selection: commandLine,
-                platform: .macOS, directory: directory, process: process)
+                platform: .macOS, directory: directory, session: session, process: process)
             let symbols = try NativePreviewBinary.previewSymbols(in: [program.executable])
             #expect(!symbols.registryNames.isEmpty == forceLoad)
             return try await process.run(program.executable.path, [], directory: directory)
@@ -1408,7 +1414,7 @@ struct NativePreviewToolTests {
             try #require(nested.host.outputURL == tool)
             let wrapped = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
                 let program = try await snippet.build(source: coreSource, selection: nested,
-                    platform: .macOS, directory: directory, process: process)
+                    platform: .macOS, directory: directory, session: session, process: process)
                 return try await process.run(program.executable.path, [], directory: directory)
             }
             #expect(wrapped == result)
@@ -1428,7 +1434,7 @@ struct NativePreviewToolTests {
                 platform: .macOS, forSnippet: true)
             let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
                 let program = try await snippet.build(source: coreSource, selection: lazy,
-                    platform: .macOS, directory: directory, process: process)
+                    platform: .macOS, directory: directory, session: session, process: process)
                 return try await process.run(program.executable.path, [], directory: directory)
             }
             #expect(output.hasPrefix("22 "))
@@ -1914,6 +1920,7 @@ struct NativePreviewToolTests {
     @Test(arguments: ArchiveLinkKind.allCases)
     func staticProductsRetainArchiveMembersNeededByTheirClients(kind: ArchiveLinkKind) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let session = NativePreviewSession(directory: root, artifactsRoot: root)
         defer { try? FileManager.default.removeItem(at: root) }
         let products = root.appendingPathComponent("Staged/Products")
         try FileManager.default.createDirectory(at: products, withIntermediateDirectories: true)
@@ -2200,7 +2207,7 @@ struct NativePreviewToolTests {
                     codeSnippet: code, purpose: "Use the host's relocatable object", timeout: nil)
                 let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
                     let program = try await snippet.build(source: swift, selection: context,
-                        platform: .macOS, directory: directory, process: process)
+                        platform: .macOS, directory: directory, session: session, process: process)
                     return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
                 }
                 #expect(output == "registered\n\(expected)\n")
@@ -2218,7 +2225,7 @@ struct NativePreviewToolTests {
             let failure = await #expect(throws: NativePipelineRequired.self) {
                 try await NativePreviewTool.withStagedDirectory(in: root) { directory in
                     _ = try await snippet.build(source: swift, selection: .init(source: stripped, host: stripped),
-                        platform: .macOS, directory: directory, process: process)
+                        platform: .macOS, directory: directory, session: session, process: process)
                 }
             }
             #expect(failure?.reason?.contains(registrationObject.lastPathComponent) == true)
@@ -2568,6 +2575,7 @@ struct NativePreviewToolTests {
     func standaloneFrameworkStagesItsTransitiveDependencies(kind: FrameworkDependencyKind) async throws {
         let prebuilt = kind == .prebuilt
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let session = NativePreviewSession(directory: root, artifactsRoot: root)
         defer { try? FileManager.default.removeItem(at: root) }
         let products = root.appendingPathComponent("Products")
         let source = products.appendingPathComponent("Feature.framework/Feature")
@@ -2725,7 +2733,7 @@ struct NativePreviewToolTests {
         let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
             let program = try await snippet.build(source: swift,
                 selection: .init(source: snippetTarget, host: snippetTarget, dependencyTargets: targets),
-                platform: .macOS, directory: directory, process: process)
+                platform: .macOS, directory: directory, session: session, process: process)
             return try await process.run(program.executable.path, [], directory: directory)
         }
         #expect(output == (kind == .absoluteBuilt ? "13\n" : "0\n"))
