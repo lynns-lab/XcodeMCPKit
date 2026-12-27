@@ -30,6 +30,14 @@ struct NativeWorkspaceSelectionsTests {
             { tool, arguments in try self.perform(tool, arguments) }
         }
 
+        func destinations(active: Bool = true) -> [String: JSONValue] {
+            ["activeSchemeName": scheme.map(JSONValue.string) ?? .null,
+             "totalDestinations": .number(.int(1)),
+             "destinations": .array([.object(["displayTitle": .string(destination), "isActive": .bool(active),
+                                               "isEligible": .bool(true)])]),
+             "activeDestinationDisplayTitle": active ? .string(destination) : .null]
+        }
+
         private func perform(_ tool: String, _ arguments: [String: JSONValue]) throws -> [String: JSONValue] {
             calls.append(tool)
             if listsFail, tool.hasPrefix("XcodeList") { throw NativeToolExecutionError(message: "\(tool) failed") }
@@ -49,11 +57,7 @@ struct NativeWorkspaceSelectionsTests {
                 }
                 return ["activeSchemeName": activeName.map(JSONValue.string) ?? .null, "schemes": .array(entries)]
             case "XcodeListRunDestinations":
-                return ["activeSchemeName": scheme.map(JSONValue.string) ?? .null,
-                        "totalDestinations": .number(.int(1)),
-                        "destinations": .array([.object(["displayTitle": .string(destination), "isActive": .bool(true),
-                                                        "isEligible": .bool(true)])]),
-                        "activeDestinationDisplayTitle": .string(destination)]
+                return destinations()
             case "XcodeListTestPlans":
                 guard scheme != nil else { throw NativeToolExecutionError(message: "No scheme is active") }
                 let plans: [JSONValue] = duplicatePlanPaths.isEmpty
@@ -489,8 +493,7 @@ struct NativeWorkspaceSelectionsTests {
         let reports = try await selections.prepare(for: "XcodeListRunDestinations", requested: session, in: "w1",
                                                    run: late ? pending : workspace.run)
         let confirmed = await selections.finish("XcodeListRunDestinations", changesWorkspace: false,
-            output: ["activeSchemeName": .string("App"), "totalDestinations": .number(.int(1)),
-                     "activeDestinationDisplayTitle": .string("My Mac")],
+            output: workspace.destinations(),
             reportsSelection: reports, in: "w1", run: workspace.run)
         #expect(confirmed == NativeWorkspaceSelection(scheme: "App", destination: "My Mac", testPlan: "Unit"))
     }
@@ -502,7 +505,7 @@ struct NativeWorkspaceSelectionsTests {
         let session = try await selections.selection(in: "w1") { tool, arguments in
             if tool == "XcodeListRunDestinations", loading {
                 loading = false
-                return ["totalDestinations": .number(.int(2))]
+                return workspace.destinations(active: false)
             }
             return try await workspace.run(tool, arguments)
         }
@@ -608,7 +611,7 @@ struct NativeWorkspaceSelectionsTests {
                     workspace.scheme = "Tool"
                     workspace.context.hasNoBuildables = true
                 }
-                return ["totalDestinations": .number(.int(1))]
+                return ["totalDestinations": .number(.int(1)), "destinations": .array([])]
             }
             return try await workspace.run(tool, arguments)
         }
@@ -648,7 +651,7 @@ struct NativeWorkspaceSelectionsTests {
         let reports = try await selections.prepare(for: "XcodeSwitchRunDestination", requested: requested, in: "w1") { tool, arguments in
             if tool == "XcodeListRunDestinations" {
                 readsDuringPreparation += 1
-                if readsDuringPreparation == 1 { return ["totalDestinations": .number(.int(2))] }
+                if readsDuringPreparation == 1 { return workspace.destinations(active: false) }
             }
             return try await workspace.run(tool, arguments)
         }
@@ -660,7 +663,7 @@ struct NativeWorkspaceSelectionsTests {
             reportsSelection: reports, requested: requested, in: "w1") { tool, arguments in
                 if tool == "XcodeListRunDestinations", workspace.destination != expected {
                     readsBeforeSwitch += 1
-                    if readsBeforeSwitch == 1 { return ["totalDestinations": .number(.int(2))] }
+                    if readsBeforeSwitch == 1 { return workspace.destinations(active: false) }
                 }
                 return try await workspace.run(tool, arguments)
             }
@@ -678,7 +681,8 @@ struct NativeWorkspaceSelectionsTests {
         _ = try await selections.prepare(for: "XcodeSwitchRunDestination", requested: requested, in: "w1") { tool, arguments in
             if tool == "XcodeListRunDestinations" {
                 reads += 1
-                return ["totalDestinations": .number(.int(reads == 1 ? 0 : 2))]
+                if reads == 1 { return ["totalDestinations": .number(.int(2)), "destinations": .array([])] }
+                return workspace.destinations(active: false)
             }
             return try await workspace.run(tool, arguments)
         }
@@ -690,16 +694,18 @@ struct NativeWorkspaceSelectionsTests {
         let selections = workspace.makeSelections()
         let reports = try await selections.prepare(for: "XcodeSwitchRunDestination", requested: .unknown, in: "w1", run: workspace.run)
         let expected = "My Mac (Mac Catalyst)"
-        var empty = true
+        var reads = 0
         let applied = await selections.finish("XcodeSwitchRunDestination", changesWorkspace: true,
             output: ["activeSchemeName": .string("App"), "activeDestinationDisplayTitle": .string(expected)],
             reportsSelection: reports, in: "w1") { tool, arguments in
-                if tool == "XcodeListRunDestinations", empty {
-                    empty = false
-                    return ["totalDestinations": .number(.int(0))]
+                if tool == "XcodeListRunDestinations" {
+                    reads += 1
+                    if reads <= 2 { return ["totalDestinations": .number(.int(2)), "destinations": .array([])] }
+                    workspace.destination = expected
                 }
                 return try await workspace.run(tool, arguments)
             }
+        #expect(!workspace.calls.contains("XcodeSwitchRunDestination"))
         #expect(applied?.destination == expected)
         #expect(try await selections.prepare(for: "BuildProject", requested: applied, in: "w1", run: workspace.run))
         #expect(workspace.destination == expected)

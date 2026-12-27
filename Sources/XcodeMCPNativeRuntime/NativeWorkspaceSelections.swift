@@ -99,10 +99,10 @@ final class NativeWorkspaceSelections {
         var value: NativeWorkspaceSelection
         let schemeName: String?
         let context: Context
-        let destinationsEmpty: Bool
+        let hasEligibleDestinations: Bool
 
         var awaitingDefault: Bool {
-            value.scheme != nil && !context.hasNoBuildables && (destinationsEmpty || value.destination == nil)
+            value.scheme != nil && !context.hasNoBuildables && value.destination == nil
         }
     }
 
@@ -182,8 +182,7 @@ final class NativeWorkspaceSelections {
                     guard try await context(workspace, .synchronizeProject) != current.context else { throw error }
                     return
                 }
-                if list["totalDestinations"] != .number(.int(0)),
-                   !needsDefault || Self.activeDestination(in: list) != nil { return }
+                if needsDefault ? Self.activeDestination(in: list) != nil : Self.hasEligibleDestination(in: list) { return }
                 interval = min(interval * 2, .seconds(1))
                 nextList = ContinuousClock.now.advanced(by: interval)
             }
@@ -236,7 +235,7 @@ final class NativeWorkspaceSelections {
         }
         let value = NativeWorkspaceSelection(scheme: scheme, destination: Self.activeDestination(in: destinations), testPlan: testPlan)
         return ActiveSelection(value: value, schemeName: NativeWorkspaceSelection.string(schemes["activeSchemeName"]),
-                               context: context, destinationsEmpty: destinations["totalDestinations"] == .number(.int(0)))
+                               context: context, hasEligibleDestinations: Self.hasEligibleDestination(in: destinations))
     }
 
     /// Prepares `workspace` for `tool` with the session's `requested` selection, or with the active
@@ -252,10 +251,9 @@ final class NativeWorkspaceSelections {
         let deadline = ContinuousClock.now.advanced(by: destinationTimeout)
         while true {
             let reports = try await applySelection(for: tool, requested: requested, in: workspace, run: run, until: deadline)
-            // Xcode rejects an explicit destination while the scheme's list is
-            // empty. A populated list is sufficient even without a default.
+            // An explicit switch needs an eligible candidate but not a default.
             guard tool == "XcodeSwitchRunDestination", let current = states[workspace]?.active,
-                  current.destinationsEmpty, !current.context.hasNoBuildables,
+                  !current.hasEligibleDestinations, !current.context.hasNoBuildables,
                   states[workspace]?.timedOut != current.context, ContinuousClock.now < deadline else { return reports }
             try await waitForDestinations(current, in: workspace, run: run, until: deadline, needsDefault: false)
             states[workspace]?.active = nil
@@ -306,8 +304,7 @@ final class NativeWorkspaceSelections {
             states[workspace]?.active = nil
         }
         if tool == "XcodeListRunDestinations", let applied, applied.pendingDestination != nil,
-           let output, output["totalDestinations"] != .number(.int(0)),
-           let destination = NativeWorkspaceSelection.string(output["activeDestinationDisplayTitle"]) {
+           let output, let destination = Self.activeDestination(in: output) {
             // Discovery can finish during the list action itself.
             if let current = try? await currentSelection(in: workspace, run: run, until: .now.advanced(by: destinationTimeout)),
                !current.awaitingDefault, current.value.scheme == applied.scheme,
@@ -436,9 +433,7 @@ final class NativeWorkspaceSelections {
             // Reloading while switching a test plan can reset the scheme or destination.
             // Always restore the first mismatch in the latest complete selection.
             while let step = steps.first(where: { step in
-                guard !ignoring.contains(step.part) else { return false }
-                return current.value[keyPath: step.part] != requested[keyPath: step.part]
-                    || (step.part == \.destination && requested.destination != nil && current.destinationsEmpty)
+                !ignoring.contains(step.part) && current.value[keyPath: step.part] != requested[keyPath: step.part]
             }) {
                 try Task.checkCancellation()
                 guard let value = requested[keyPath: step.part] else {
@@ -452,7 +447,7 @@ final class NativeWorkspaceSelections {
                 let destination = step.part == \.destination
                 let previous = current
                 var failure: NativeToolExecutionError?
-                if destination && previous.destinationsEmpty && !previous.context.hasNoBuildables {
+                if destination && !previous.hasEligibleDestinations && !previous.context.hasNoBuildables {
                     guard states[workspace]?.timedOut != previous.context else {
                         throw NativeToolExecutionError(message: "No destinations are available for the current scheme. Retry or choose another scheme with XcodeSwitchScheme.")
                     }
@@ -471,7 +466,8 @@ final class NativeWorkspaceSelections {
                 current = try await currentSelection(in: workspace, run: run, until: deadline)
                 if current.value[keyPath: step.part] == value { continue }
                 if previous.context.scheme !== current.context.scheme || previous.context.project !== current.context.project { continue }
-                if destination, !current.context.hasNoBuildables, previous.destinationsEmpty || current.destinationsEmpty { continue }
+                if destination, !current.context.hasNoBuildables,
+                   !previous.hasEligibleDestinations || !current.hasEligibleDestinations { continue }
                 if let failure { throw failure }
                 throw NativeToolExecutionError(message: "This session's \(step.kind) '\(value)' could not be "
                     + "selected; Xcode selected \(current.value[keyPath: step.part].map { "'\($0)'" } ?? "none"). "
@@ -496,6 +492,15 @@ final class NativeWorkspaceSelections {
                 && activeEntry(in: output, list: "testPlans", identifier: "path", active: "activeTestPlanName") == selection.value.testPlan
         default:
             return true
+        }
+    }
+
+    // Xcode counts incompatible destinations in totalDestinations even when it filters them out.
+    private static func hasEligibleDestination(in output: [String: JSONValue]) -> Bool {
+        guard case .array(let entries)? = output["destinations"] else { return false }
+        return entries.contains { entry in
+            guard case .object(let row) = entry else { return false }
+            return row["isEligible"] == .bool(true)
         }
     }
 
