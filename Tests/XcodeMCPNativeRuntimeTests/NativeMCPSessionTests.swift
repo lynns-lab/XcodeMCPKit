@@ -249,18 +249,22 @@ struct NativeMCPSessionTests {
     @Test func workspacePreparationFailureReturnsAToolErrorAndAllowsTheNextCall() async throws {
         try await withNativeSession { harness in
             _ = try await harness.initialize()
-            harness.backend.executeError = NativeToolExecutionError(message: "The project does not exist")
-            try await harness.call("XcodeLS", id: "missing-project")
+            let selection = JSONValue.object(["scheme": .string("App"), "pendingDestination": .string("loading")])
+            harness.backend.resultMetadata = [NativeWorkspaceSelection.metadataKey: selection]
+            harness.backend.executeError = NativeToolExecutionError(message: "No destination yet")
+            try await harness.call("BuildProject", id: "waiting")
             let response = try await harness.nextMessage()
             #expect(try nativeTestObject(response)["error"] == nil)
             #expect(try nativeTestField(response, "result", "isError") == .bool(true))
             #expect(try nativeTestField(response, "result", "content") == .array([
-                .object(["type": .string("text"), "text": .string("The project does not exist")]),
+                .object(["type": .string("text"), "text": .string("No destination yet")]),
             ]))
+            #expect(try nativeTestField(response, "result", "_meta", NativeWorkspaceSelection.metadataKey) == selection)
             #expect(harness.backend.executions.isEmpty)
             #expect(harness.backend.finishedContexts.count == 1)
 
             harness.backend.executeError = nil
+            harness.backend.resultMetadata = [:]
             try await harness.call("XcodeLS", id: "existing-project")
             try await harness.backend.nextExecution().complete(.object(["items": .array([])]))
             #expect(try nativeTestField(await harness.nextMessage(), "result", "isError") == .bool(false))
