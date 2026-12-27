@@ -84,10 +84,14 @@ struct NativeCodeSnippet: Decodable {
                 replacement.partialTraces[original] = partial.trace
             }
         }
-        let executable = try stageResources(selection: selection, platform: platform, directory: directory)
+        let inputs = try selection.host.linkedInputs()
+        let (container, loader) = try await bundleLoader(inputs.bundleLoader, selection: selection,
+            directory: directory, sdk: platform.sdk, process: process)
+        let executable = try stageResources(source: target, host: container, platform: platform, directory: directory)
         let driver = directory.appendingPathComponent("Driver.swift")
         try driverSource(entry: entry).write(to: driver, atomically: true, encoding: .utf8)
-        let image = try await linkExecutable(selection: selection, platform: platform, entry: entry, driver: driver,
+        let image = try await linkExecutable(selection: selection, hostInputs: inputs, loader: loader,
+            platform: platform, entry: entry, driver: driver,
             replacement: replacement, executable: executable, paths: paths, process: process)
         if let output = target.outputURL {
             // Resolve the load commands of the finished executable. Its direct
@@ -96,9 +100,9 @@ struct NativeCodeSnippet: Decodable {
             let dependencies = try NativePreviewStaging.frameworkDependencies(for: [target],
                 targets: selection.dependencyTargets, platform: platform, in: app,
                 linkedImages: [output.resolvingSymlinksInPath(): image], nativeApp: app,
-                originalExecutableDirectory: selection.host.outputURL?.deletingLastPathComponent())
+                originalExecutableDirectory: container.outputURL?.deletingLastPathComponent())
             try NativePreviewStaging.copyFrameworkDependencies(dependencies, into: app)
-            let entitlements = platform.isSimulator ? nil : try NativePreviewEntitlements.executableEntitlements(for: selection.host)
+            let entitlements = platform.isSimulator ? nil : try NativePreviewEntitlements.executableEntitlements(for: container)
             try await NativePreviewStaging.relocateFrameworkDependencies(dependencies, in: app, executable: executable,
                 entitlements: entitlements, process: process)
         }
@@ -529,12 +533,13 @@ struct NativeCodeSnippet: Decodable {
     }
 
     @MainActor
-    private func stageResources(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform, directory: URL) throws -> URL {
+    private func stageResources(source: NativePreviewBuild.Target, host: NativePreviewBuild.Target,
+                                platform: NativePreviewPlatform, directory: URL) throws -> URL {
         let files = FileManager.default
-        for bundle in selection.source.resourceURLs {
+        for bundle in source.resourceURLs {
             try files.copyItem(at: bundle, to: directory.appendingPathComponent(bundle.lastPathComponent))
         }
-        guard let output = selection.host.outputURL,
+        guard let output = host.outputURL,
               let product = NativePreviewStaging.productBundle(containing: output) ?? NativePreviewStaging.frameworkBundle(containing: output),
               let bundle = Bundle(url: product), let resources = bundle.resourceURL?.resolvingSymlinksInPath() else {
             return directory.appendingPathComponent("Snippet")
@@ -1042,6 +1047,51 @@ struct NativeCodeSnippet: Decodable {
         return objects
     }
 
+    // An executable cannot link against another executable. Keep the loader's
+    // definitions in a separate image so the bundle can define the same symbols.
+    @MainActor
+    private func bundleLoader(_ file: URL?, selection: NativePreviewStaging.Selection,
+                              directory: URL, sdk: String, process: NativePreviewProcess) async throws
+        -> (container: NativePreviewBuild.Target, image: URL?) {
+        let host = selection.host
+        guard let file = file?.resolvingSymlinksInPath() else { return (host, nil) }
+        let target = selection.dependencyTargets.first {
+            $0.architecture == host.architecture && $0.sdkRoot == host.sdkRoot && $0.sdkVariant == host.sdkVariant
+                && $0.outputURL?.resolvingSymlinksInPath() == file
+        }
+        if FileManager.default.fileExists(atPath: file.path),
+           try NativePreviewBinary.isDynamicLibrary(at: file, architecture: host.architecture) {
+            return (target ?? host, file)
+        }
+        guard let target else {
+            // A bundle can be independent of its external loader. Check the
+            // built imports because -U can defer a missing symbol until launch.
+            if let output = host.outputURL, let binary = try NativePreviewBinary.file(at: output, architecture: host.architecture),
+               binary.symbols64?.contains(where: { $0.nlist.symbolDescription?.libraryOrdinalType == .executable_ordinal }) == true {
+                throw NativePipelineRequired(reason: "The snippet needs symbols from the bundle loader \(file.lastPathComponent). Select a scheme that also builds the loader.")
+            }
+            return (host, nil)
+        }
+        let stage = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false)
+        let image = stage.appendingPathComponent(file.lastPathComponent + ".dylib")
+        try await NativePreviewStaging.withLinkFiles(in: stage) { auxiliary in
+            let inputs = try target.linkedInputs()
+            let output = try NativePreviewStaging.stagedOutput(for: target, inputs: inputs, in: auxiliary, fallback: image)
+            let command = try NativePreviewStaging.stagedLinkCommand(target, arguments: inputs.driverArguments,
+                output: output, directory: auxiliary,
+                linkerArguments: ["-dylib", "-install_name", image.path, "-headerpad_max_install_names"]) { $0 }
+            do {
+                try await process.runCompiler(command, responseFile: auxiliary.appendingPathComponent("Loader.rsp"),
+                    sdk: sdk, directory: target.driverDirectory)
+            } catch NativeRuntimeError.invocation(let reason) {
+                throw NativePipelineRequired(reason: "Could not link the bundle loader \(file.lastPathComponent) for the snippet. \(reason)")
+            }
+            if output != image { try FileManager.default.copyItem(at: output, to: image) }
+        }
+        return (target, image)
+    }
+
     // A C object can require a profiling or sanitizer runtime even if
     // instrumentation is disabled for the selected Swift file.
     private func isClangRuntimeOption(_ flag: String) -> Bool {
@@ -1058,7 +1108,8 @@ struct NativeCodeSnippet: Decodable {
     }
 
     @MainActor
-    private func linkExecutable(selection: NativePreviewStaging.Selection, platform: NativePreviewPlatform,
+    private func linkExecutable(selection: NativePreviewStaging.Selection, hostInputs: NativePreviewBuild.Target.LinkInputs,
+                                loader: URL?, platform: NativePreviewPlatform,
                                 entry: String, driver: URL, replacement: Replacement, executable: URL,
                                 paths: CompilerPaths, process: NativePreviewProcess) async throws -> NativePreviewStaging.LinkedPreviewImage {
         let target = selection.source
@@ -1087,6 +1138,7 @@ struct NativeCodeSnippet: Decodable {
         }
         var arguments: [String] = []
         var eagerLoadOptions: [Int] = []
+        var finalOutput = selection.host.outputURL?.path
         var runPaths: Set<String> = ["/usr/lib/swift"]
         func addRunPath(_ path: String) {
             if runPaths.insert(path).inserted { arguments += ["-rpath", path] }
@@ -1119,7 +1171,7 @@ struct NativeCodeSnippet: Decodable {
             simulatorSections = try NativePreviewEntitlements.simulatorSections(in: original, architecture: target.architecture)
         }
         for owner in owners {
-            let inputs = try owner.linkedInputs()
+            let inputs = try owner.outputURL == selection.host.outputURL ? hostInputs : owner.linkedInputs()
             let output = owner.outputURL?.resolvingSymlinksInPath()
             let archive = output.flatMap { replacement.archives[$0] }
             if archive == nil { inputsInOrder += inputs.files }
@@ -1153,7 +1205,9 @@ struct NativeCodeSnippet: Decodable {
                 } else if flag == "-rdynamic" {
                     // Clang translates this driver option before invoking ld.
                     arguments.append("-export_dynamic")
-                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-image_suffix", "-sectalign",
+                } else if flag == "-final_output", flags.indices.contains(index + 1) {
+                    finalOutput = flags[index + 1]
+                } else if ["-u", "-U", "-undefined", "-exported_symbol", "-unexported_symbol", "-init", "-image_suffix", "-sectalign", "-client_name",
                            "-add_empty_section", "-rename_section", "-rename_segment"].contains(flag) {
                     let end = index + NativePreviewBuild.Target.nonInputOperandCount(for: flag)
                     if flags.indices.contains(end) { arguments += flags[index...end] }
@@ -1198,6 +1252,13 @@ struct NativeCodeSnippet: Decodable {
             lazy var recordedInputs = owner.recordedLinkInputs(in: flags)
             let previouslyLinked = linked
             for item in inputs.items {
+                if case .file(_, "-bundle_loader", _) = item {
+                    if let loader {
+                        libraries.append(loader)
+                        arguments += ["-needed_library", loader.path]
+                    }
+                    continue
+                }
                 let path = item.file?.resolvingSymlinksInPath()
                 if let path, let archive = replacement.archives[path] {
                     guard let file = archive.file else { continue }
@@ -1287,6 +1348,9 @@ struct NativeCodeSnippet: Decodable {
             inputsInOrder.append(file)
             try link(file)
         }
+        // ld also infers the client name for restricted libraries from the
+        // original output name, which can differ from the temporary executable.
+        if let finalOutput { arguments += ["-final_output", finalOutput] }
         // Keep the target's @main available to the snippet, but start execution at the snippet itself.
         arguments += ["-e", "_" + entry, "-headerpad_max_install_names"]
         // Swift expands its response files before starting Clang. Pass the file
@@ -1373,6 +1437,9 @@ struct NativeCodeSnippet: Decodable {
                 }
                 return .init(url: executable, searchPaths: imagePaths, linkInputs: libraries)
             } catch NativeRuntimeError.invocation(let diagnostic) {
+                if loader == nil, let file = hostInputs.bundleLoader, diagnostic.contains("Undefined symbols") {
+                    throw NativePipelineRequired(reason: "Could not link the snippet without its bundle loader \(file.lastPathComponent). \(diagnostic)")
+                }
                 // A snippet can be the first caller of an archive member. Only
                 // retry this link if it needs additional settings from its inputs.
                 guard hasDependencies, diagnostic.contains("Undefined symbols") || diagnostic.contains("auto-linked") else {

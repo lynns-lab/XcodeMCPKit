@@ -320,6 +320,65 @@ struct NativePreviewToolTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func snippetCanCallTheBundleLoaderWithoutRunningItsMain(explicitClient: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = try await previewInstallation()
+        let process = linkProcess(installation: installation, artifacts: root)
+        let sdk = try await process.xcrun(["--sdk", "macosx", "--show-sdk-path"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let frontend = try await process.xcrun(["--find", "swift-frontend"]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let loader = root.appendingPathComponent("Loader")
+        let code = root.appendingPathComponent("Loader.c")
+        let object = root.appendingPathComponent("Loader.o")
+        try Data("int host_value(void) { return 40; } int main(void) { return 1; }".utf8).write(to: code)
+        let clang = ["clang", "-target", NativePreviewPlatform.macOS.triple]
+        _ = try await process.xcrun(["--sdk", "macosx"] + clang + ["-c", code.path, "-o", object.path])
+        let link = clang + [object.path, "-o", loader.path]
+        _ = try await process.xcrun(["--sdk", "macosx"] + link)
+        let host = NativePreviewBuild.Target(moduleName: "Loader", buildableName: "Loader", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: link, linkerWorkingDirectory: root.path,
+            objects: [(object, [code])], debugDylibEnabled: false, isRunnable: true)
+        let source = root.appendingPathComponent("Plugin.swift")
+        try Data("""
+        @_silgen_name("host_value") func loaded() -> Int32
+        @_silgen_name("preview_fixture_value") func increment() -> Int32
+        public func value() -> Int32 { loaded() + increment() }
+        """.utf8).write(to: source)
+        let plugin = root.appendingPathComponent("Plugin")
+        let client = explicitClient ? "Allowed" : plugin.lastPathComponent
+        let library = root.appendingPathComponent("libIncrement.dylib")
+        try await compilePreviewLibrary(at: library, value: 2, platform: .macOS, installName: library.path, allowedClient: client)
+        try await previewBinaryOutput("/usr/bin/codesign", ["--force", "--sign", "-", library.path])
+        let member = root.appendingPathComponent("Plugin.o")
+        let compile = [frontend, "-frontend", "-c", "-target", NativePreviewPlatform.macOS.triple, "-sdk", sdk,
+                       "-module-name", "Plugin", "-parse-as-library", "-primary-file", source.path, "-o", member.path]
+        _ = try await process.run(frontend, Array(compile.dropFirst()), directory: root)
+        let bundle = clang + ["-bundle", "-Wl,-bundle_loader," + loader.path, member.path, library.path, "-o", plugin.path]
+            + (explicitClient ? ["-Wl,-client_name," + client] : [])
+        _ = try await process.xcrun(["--sdk", "macosx"] + bundle)
+        let target = NativePreviewBuild.Target(moduleName: "Plugin", buildableName: "Plugin", sdkRoot: "macosx",
+            sdkVariant: nil, architecture: "arm64", linkCommandLine: bundle, linkerWorkingDirectory: root.path,
+            objects: [(member, [source])], debugDylibEnabled: false, isRunnable: false,
+            compilerCommand: .init(arguments: compile, workingDirectory: root))
+        let snippet = NativeCodeSnippet(workspaceIdentifier: "workspace", sourceFilePath: source.lastPathComponent,
+            codeSnippet: "print(value())", purpose: "Call the bundle loader", timeout: nil)
+        let required = await #expect(throws: NativePipelineRequired.self) {
+            try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+                _ = try await snippet.build(source: source, selection: .init(source: target, host: target),
+                    platform: .macOS, directory: directory, process: process)
+            }
+        }
+        #expect(required?.reason?.contains(loader.lastPathComponent) == true)
+        let output = try await NativePreviewTool.withStagedDirectory(in: root) { directory in
+            let program = try await snippet.build(source: source, selection: .init(source: target, host: target, dependencyTargets: [host]),
+                platform: .macOS, directory: directory, process: process)
+            return try await process.run(program.executable.path, [], environment: program.environment, directory: directory)
+        }
+        #expect(output == "42\n")
+    }
+
     @Test func previewResultMatchesTheAdvertisedOutputContract() {
         let result: JSONValue = .object([
             "previewSnapshotPath": .string("/preview.png"),
@@ -678,6 +737,7 @@ struct NativePreviewToolTests {
             linkCommandLine: ["clang", "-F", "Driver", "-Wl,-F,Forwarded", "Main.o", "-Xlinker", "-force_load", "-Xlinker", "Forwarded.a",
                 "-Wl,-L,Last", "-L", "First", "-Xarch_arm64", "-Wl,-L,Scoped",
                 "-Wl,-platform_version,macos,15.4,27.3,-headerpad,0x2000,-compatibility_version,1.0,-current_version,1.1",
+                "-Wl,-allowable_client,Client,-umbrella,Parent,-sub_umbrella,Child,-sub_library,libPart,-client_name,App",
                 "-Xarch_arm64", "Omitted.o", "-Xarch_arm64", "-Wl,-force_load,Scoped.a", "-force_load", "Direct.a", "-o", "Host.o"],
             linkerWorkingDirectory: "/build", objects: [], debugDylibEnabled: false, isRunnable: false,
             inheritedLibraryPaths: ["Env", "Other"])

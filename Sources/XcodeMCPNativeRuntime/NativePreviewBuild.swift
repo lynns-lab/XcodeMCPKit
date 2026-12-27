@@ -198,6 +198,10 @@ final class NativePreviewBuild {
             return switch option {
             case "-lto_library", "-L", "-F", "-Fsystem", "-iframework", "-rpath", "-alias_list",
                  "-prune_interval_lto", "-prune_after_lto", "-max_relative_cache_size_lto",
+                 "-allowable_client", "-client_name", "-umbrella", "-sub_umbrella", "-sub_library", "-reexported_symbols_list",
+                 "-commons", "-weak_reference_mismatches", "-max_default_common_align", "-unaligned_pointers",
+                 "-deployment_target_mismatches", "-keep_duplicate", "-keep_duplicates_list", "-oso_prefix", "-dylib_file",
+                 "-non_global_symbols_strip_list", "-non_global_symbols_no_strip_list", "-interposable_list", "-dirty_data_list",
                  "-u", "-U", "-undefined", "-mllvm", "-exported_symbol", "-unexported_symbol", "-exported_symbols_list", "-unexported_symbols_list",
                  "-ref-framework", "-syslibroot", "-arch_only", "-arch_variant", "-add_ast_path", "-e", "-init", "-image_suffix",
                  "-compatibility_version", "-current_version", "-dylib_compatibility_version", "-dylib_current_version",
@@ -250,7 +254,7 @@ final class NativePreviewBuild {
         ]
         static let fileOptions: Set<String> = [
             "-force_load", "-load_hidden", "-weak_library", "-assert_weak_library", "-needed_library", "-reexport_library",
-            "-upward_library", "-delay_library", "-lazy_library", "-merge_library", "-possible_library",
+            "-upward_library", "-delay_library", "-lazy_library", "-merge_library", "-possible_library", "-bundle_loader",
         ]
 
         static func libraryOption(for argument: String) -> String? {
@@ -285,6 +289,11 @@ final class NativePreviewBuild {
             let arguments: [LinkArgument]
             let driverArguments: [LinkArgument]
             let swiftCompilerArguments: [String]
+
+            var bundleLoader: URL? {
+                for case .file(let file, "-bundle_loader", _) in items { return file }
+                return nil
+            }
 
             var linksObjectiveCRuntime: Bool {
                 var swift = false
