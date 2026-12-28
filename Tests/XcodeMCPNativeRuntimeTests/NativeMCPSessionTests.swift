@@ -491,6 +491,47 @@ struct NativeMCPSessionTests {
         }
     }
 
+    @Test func standaloneConsoleQueriesKeepTheLaunchReferenceAndItsWorkspace() async throws {
+        try await withNativeSession { harness in
+            _ = try await harness.initialize()
+            let reference = JSONValue.string("launch")
+            let query = ["launchSessionReference": reference, "pattern": .string("selected")]
+            harness.backend.resolvedWorkspace = "owner"
+            try await harness.call("RunProject", id: "run", arguments: ["workspaceIdentifier": .string("/Example.xcodeproj")])
+            try await harness.backend.nextExecution().complete(.object([
+                "buildErrors": .array([]), "processIdentifier": .number(.int(42)), "launchSessionReference": reference,
+            ]))
+            _ = try await harness.nextMessage()
+            harness.backend.resolvedWorkspace = "other"
+            try await harness.call("DeviceInteractionStartWorkspaceSession", id: "device", arguments: [
+                "workspaceIdentifier": .string("other"), "sessionIdentifier": reference,
+            ])
+            try await harness.backend.nextExecution().complete(.object(["interactionSessionKey": reference]))
+            _ = try await harness.nextMessage()
+            harness.backend.resolvedWorkspace = nil
+
+            try await harness.call("GetConsoleOutput", id: "read", arguments: query)
+            let read = try await harness.backend.nextExecution()
+            var expected = query
+            expected["workspaceIdentifier"] = .string("owner")
+            #expect(harness.backend.resourceArguments == expected)
+            #expect(read.arguments == expected)
+            try read.emit("error", data: .string("Expired launch"))
+            read.finish()
+            #expect(try nativeTestField(await harness.nextMessage(), "result", "isError") == .bool(true))
+
+            harness.backend.resolvedWorkspace = "owner"
+            try await harness.call("XcodeCloseWorkspace", id: "close", arguments: ["workspaceIdentifier": .string("owner")])
+            try await harness.backend.nextExecution().complete(.object([:]))
+            _ = try await harness.nextMessage()
+            try await harness.call("GetConsoleOutput", id: "closed", arguments: query)
+            let closed = try await harness.backend.nextExecution()
+            #expect(closed.arguments == query)
+            try closed.complete(.object([:]))
+            _ = try await harness.nextMessage()
+        }
+    }
+
     @Test func invalidParametersAndUnknownToolsPreserveRequestErrors() async throws {
         try await withNativeSession { harness in
             _ = try await harness.initialize()

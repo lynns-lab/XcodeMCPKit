@@ -118,7 +118,11 @@ Xcode's native action. The host never retries code that has started running.
 
 `RunProject` returns a `launchSessionReference`. Pass it to `GetConsoleOutput`
 to read that launch's logs without resupplying a workspace or selecting a host.
-The server retains the creating host and native launch reference.
+The server retains the creating host and native launch reference. A standalone
+native host also remembers the workspace for each launch reference.
+Xcode can expire the reference after `StopProject`. If you want the most recent
+launch instead, pass only `workspaceIdentifier`. That query can return output
+from a different launch.
 
 `DeviceInteractionStartSession` accepts an optional `workspaceIdentifier`. With
 one, it prepares project-bound interaction, including build/install operations;

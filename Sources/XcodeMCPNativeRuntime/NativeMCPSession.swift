@@ -15,7 +15,14 @@ package actor NativeMCPSession {
     package static let conversationKey = "com.lynnswap.xcode-mcpkit/conversation"
     /// Used when a request does not name its session.
     private let conversationID = UUID().uuidString
-    private var standaloneDeviceWorkspaces: [String: String] = [:]
+
+    // Device session names can be chosen by the caller and may match an Xcode launch reference.
+    private enum SessionReference: Hashable {
+        case device(String)
+        case launch(String)
+    }
+
+    private var standaloneWorkspaces: [SessionReference: String] = [:]
     private var initialized = false
     private var stopping = false
     private var requests: [String: Task<Void, Never>] = [:]
@@ -174,8 +181,8 @@ package actor NativeMCPSession {
         var metadata: [String: JSONValue] = [:]
         if case .object(let values)? = fields["_meta"] { metadata = values }
         let caller = NativeWorkspaceSelection.string(metadata[Self.conversationKey])
-        if caller == nil, name == "DeviceInteractionInstallAndRun", arguments["workspaceIdentifier"] == nil,
-           case .string(let key)? = arguments["interactionSessionKey"], let workspace = standaloneDeviceWorkspaces[key] {
+        if caller == nil, arguments["workspaceIdentifier"] == nil,
+           let workspace = standaloneWorkspace(for: name, arguments: arguments) {
             arguments["workspaceIdentifier"] = .string(workspace)
         }
         let resource = try await backend.executionResource(for: name, arguments: arguments)
@@ -188,6 +195,19 @@ package actor NativeMCPSession {
         } catch {
             await executionQueue.release(permit)
             throw error
+        }
+    }
+
+    private func standaloneWorkspace(for name: String, arguments: [String: JSONValue]) -> String? {
+        switch name {
+        case "DeviceInteractionInstallAndRun":
+            guard case .string(let key)? = arguments["interactionSessionKey"] else { return nil }
+            return standaloneWorkspaces[.device(key)]
+        case "GetConsoleOutput":
+            guard case .string(let reference)? = arguments["launchSessionReference"] else { return nil }
+            return standaloneWorkspaces[.launch(reference)]
+        default:
+            return nil
         }
     }
 
@@ -293,19 +313,23 @@ package actor NativeMCPSession {
             throw NativeRuntimeError.invocation("Native action ended without a completion result")
         }
         if context.isStandalone, case .object(let fields)? = output {
+            // Retain the resolved ID so a reference cannot reopen a closed project by path.
             switch name {
             case "DeviceInteractionStartWorkspaceSession", "DeviceInteractionStartSession":
                 if case .string(let key)? = fields["interactionSessionKey"] {
-                    // Retain the resolved ID so a path cannot reopen a closed project on a later install.
-                    standaloneDeviceWorkspaces[key] = await backend.workspaceIdentifier(for: context.artifactsDirectory)
+                    standaloneWorkspaces[.device(key)] = await backend.workspaceIdentifier(for: context.artifactsDirectory)
+                }
+            case "RunProject":
+                if case .string(let reference)? = fields["launchSessionReference"] {
+                    standaloneWorkspaces[.launch(reference)] = await backend.workspaceIdentifier(for: context.artifactsDirectory)
                 }
             case "DeviceInteractionEndSession":
                 if case .string(let key)? = arguments["interactionSessionKey"] {
-                    standaloneDeviceWorkspaces.removeValue(forKey: key)
+                    standaloneWorkspaces.removeValue(forKey: .device(key))
                 }
             case "XcodeCloseWorkspace":
                 if let closed = await backend.workspaceIdentifier(for: context.artifactsDirectory) {
-                    standaloneDeviceWorkspaces = standaloneDeviceWorkspaces.filter { $0.value != closed }
+                    standaloneWorkspaces = standaloneWorkspaces.filter { $0.value != closed }
                 }
             default:
                 break
