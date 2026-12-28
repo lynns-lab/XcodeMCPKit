@@ -40,6 +40,8 @@ package protocol NativeToolBackend: AnyObject, Sendable {
     func execute(_ name: String, arguments: [String: JSONValue], context: NativeToolContext) async throws -> AsyncStream<Data>
     func executionResource(for name: String, arguments: [String: JSONValue]) async throws -> NativeExecutionResource
     func finishExecution(_ name: String, context: NativeToolContext, outcome: NativeToolOutcome) async throws
+    /// The native identifier resolved for this request, available until result metadata is collected.
+    func workspaceIdentifier(for request: URL) -> String?
     /// `_meta` fields for the result of `name`, which completed with `output`.
     func resultMetadata(for name: String, output: JSONValue?, context: NativeToolContext) async -> [String: JSONValue]
     /// A failure that leaves this process unable to serve further requests.
@@ -148,14 +150,13 @@ package final class NativeXcodeBackend: NativeToolBackend {
         if Self.bypassesCrashWorkspace(name, arguments: arguments) {
             return NativeExecutionResource()
         }
-        let heavy = ["BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "RenderPreview", "RunCodeSnippet"].contains(name)
         if name == "XcodeOpenWorkspace", case .string(let path) = arguments["path"] {
-            return NativeExecutionResource(workspace: try workspaces.executionKey(for: path), heavy: heavy)
+            return tool.executionResource(workspace: try workspaces.executionKey(for: path))
         }
         if tool.acceptsWorkspaceIdentifier, case .string(let selector) = arguments["workspaceIdentifier"] {
-            return NativeExecutionResource(workspace: try workspaces.executionKey(for: selector), heavy: heavy)
+            return tool.executionResource(workspace: try workspaces.executionKey(for: selector))
         }
-        return NativeExecutionResource(processExclusive: tool.requiresPreviewBuildInvalidation, heavy: heavy)
+        return tool.executionResource()
     }
 
     package func execute(_ name: String, arguments: [String: JSONValue], context: NativeToolContext) async throws -> AsyncStream<Data> {
@@ -275,6 +276,10 @@ package final class NativeXcodeBackend: NativeToolBackend {
             if case .string = arguments["bundle_id"], case .string = arguments["platform"] { return true }
             return false
         }
+    }
+
+    package func workspaceIdentifier(for request: URL) -> String? {
+        requestWorkspaces[request]?.identifier
     }
 
     package func resultMetadata(for name: String, output: JSONValue?,

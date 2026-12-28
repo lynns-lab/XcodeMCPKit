@@ -6,6 +6,16 @@ package struct NativeTool: Equatable, Sendable {
     package let descriptor: JSONValue
     package let workspaceScoped: Bool
 
+    // These actions can start a build, so they need a destination and share the host's heavy-operation limit.
+    static let buildTools: Set<String> = [
+        "BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "RenderPreview", "RunCodeSnippet", "DeviceInteractionInstallAndRun",
+    ]
+
+    func executionResource(workspace: String? = nil) -> NativeExecutionResource {
+        NativeExecutionResource(workspace: workspace, processExclusive: workspace == nil && requiresPreviewBuildInvalidation,
+                                heavy: Self.buildTools.contains(name))
+    }
+
     package var requiresPreviewBuildInvalidation: Bool {
         if case .object(let fields) = descriptor,
            case .object(let annotations) = fields["annotations"],
