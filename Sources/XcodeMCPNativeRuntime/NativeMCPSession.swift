@@ -15,6 +15,7 @@ package actor NativeMCPSession {
     package static let conversationKey = "com.lynnswap.xcode-mcpkit/conversation"
     /// Used when a request does not name its session.
     private let conversationID = UUID().uuidString
+    private var standaloneDeviceWorkspaces: [String: String] = [:]
     private var initialized = false
     private var stopping = false
     private var requests: [String: Task<Void, Never>] = [:]
@@ -169,11 +170,19 @@ package actor NativeMCPSession {
             arguments = object
         }
         try Task.checkCancellation()
+        // A broker supplies the workspace. A direct host needs it before acquiring the workspace permit.
+        var metadata: [String: JSONValue] = [:]
+        if case .object(let values)? = fields["_meta"] { metadata = values }
+        let caller = NativeWorkspaceSelection.string(metadata[Self.conversationKey])
+        if caller == nil, name == "DeviceInteractionInstallAndRun", arguments["workspaceIdentifier"] == nil,
+           case .string(let key)? = arguments["interactionSessionKey"], let workspace = standaloneDeviceWorkspaces[key] {
+            arguments["workspaceIdentifier"] = .string(workspace)
+        }
         let resource = try await backend.executionResource(for: name, arguments: arguments)
         let permit = try await executionQueue.acquire(resource, requestBytes: requestBytes)
         do {
             try Task.checkCancellation()
-            let result = try await executeTool(params: params, name: name, arguments: arguments, resource: resource)
+            let result = try await executeTool(metadata: metadata, caller: caller, name: name, arguments: arguments, resource: resource)
             await executionQueue.release(permit)
             return result
         } catch {
@@ -182,20 +191,16 @@ package actor NativeMCPSession {
         }
     }
 
-    private func executeTool(params: JSONValue?, name: String, arguments: [String: JSONValue],
+    private func executeTool(metadata: [String: JSONValue], caller: String?, name: String, arguments: [String: JSONValue],
                              resource: NativeExecutionResource) async throws -> JSONValue {
         let directory = artifactsRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // The server identifies the calling MCP session and its selection for a headless workspace.
-        var metadata: [String: JSONValue] = [:]
-        if case .object(let fields)? = fieldsForMetadata(params) { metadata = fields }
         // Results can name files in the directory, so only a directory nothing was written to is removed.
         defer {
             if (try? FileManager.default.contentsOfDirectory(atPath: directory.path))?.isEmpty == true {
                 try? FileManager.default.removeItem(at: directory)
             }
         }
-        let caller = NativeWorkspaceSelection.string(metadata[Self.conversationKey])
         let context = NativeToolContext(
             artifactsDirectory: directory, artifactsRoot: artifactsRoot,
             conversationID: caller ?? conversationID, isStandalone: caller == nil,
@@ -203,17 +208,17 @@ package actor NativeMCPSession {
             executionResource: resource, crashCacheRoot: crashCacheRoot)
         return try await NativeExecutionOperations.$scope.withValue(context.executionScope) {
             try await withTaskCancellationHandler {
-                try await executeTool(params: params, name: name, arguments: arguments, context: context)
+                try await executeTool(progressToken: metadata["progressToken"], name: name, arguments: arguments, context: context)
             } onCancel: {
                 context.executionScope.cancel()
             }
         }
     }
 
-    private func executeTool(params: JSONValue?, name: String, arguments: [String: JSONValue],
+    private func executeTool(progressToken: JSONValue?, name: String, arguments: [String: JSONValue],
                              context: NativeToolContext) async throws -> JSONValue {
         do {
-            let completion = try await consumeTool(params: params, name: name, arguments: arguments, context: context)
+            let completion = try await consumeTool(progressToken: progressToken, name: name, arguments: arguments, context: context)
             do { try await backend.finishExecution(name, context: context, outcome: completion.outcome) }
             catch { await NativeErrorPresentation.report(error as NSError) }
             return completion.result
@@ -232,7 +237,7 @@ package actor NativeMCPSession {
         var outcome: NativeToolOutcome
     }
 
-    private func consumeTool(params: JSONValue?, name: String, arguments: [String: JSONValue],
+    private func consumeTool(progressToken: JSONValue?, name: String, arguments: [String: JSONValue],
                              context: NativeToolContext) async throws -> ToolCompletion {
         let updates: AsyncStream<Data>
         do {
@@ -252,8 +257,7 @@ package actor NativeMCPSession {
             try Task.checkCancellation()
             switch type {
             case "update":
-                if case .object(let metadata) = fieldsForMetadata(params), let token = metadata["progressToken"],
-                   requestID(token.foundationObject) != nil,
+                if let token = progressToken, requestID(token.foundationObject) != nil,
                    case .object(var progress) = fields["data"] {
                     progress["progressToken"] = token
                     try send(.object([
@@ -288,6 +292,25 @@ package actor NativeMCPSession {
         guard let completed else {
             throw NativeRuntimeError.invocation("Native action ended without a completion result")
         }
+        if context.isStandalone, case .object(let fields)? = output {
+            switch name {
+            case "DeviceInteractionStartWorkspaceSession", "DeviceInteractionStartSession":
+                if case .string(let key)? = fields["interactionSessionKey"] {
+                    // Retain the resolved ID so a path cannot reopen a closed project on a later install.
+                    standaloneDeviceWorkspaces[key] = await backend.workspaceIdentifier(for: context.artifactsDirectory)
+                }
+            case "DeviceInteractionEndSession":
+                if case .string(let key)? = arguments["interactionSessionKey"] {
+                    standaloneDeviceWorkspaces.removeValue(forKey: key)
+                }
+            case "XcodeCloseWorkspace":
+                if let closed = await backend.workspaceIdentifier(for: context.artifactsDirectory) {
+                    standaloneDeviceWorkspaces = standaloneDeviceWorkspaces.filter { $0.value != closed }
+                }
+            default:
+                break
+            }
+        }
         return await completion(for: name, result: completed, output: output, context: context)
     }
 
@@ -305,11 +328,6 @@ package actor NativeMCPSession {
             result["_meta"] = .object(["com.lynnswap.xcode-mcpkit/origin": .object(origin)])
         }
         return .object(result)
-    }
-
-    private func fieldsForMetadata(_ params: JSONValue?) -> JSONValue? {
-        guard case .object(let fields) = params else { return nil }
-        return fields["_meta"]
     }
 
     private func toolResult(_ data: JSONValue, isError: Bool) throws -> [String: JSONValue] {

@@ -453,6 +453,44 @@ struct NativeMCPSessionTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func standaloneDeviceInstallsUseTheWorkspaceThatStartedTheSession(closeWorkspace: Bool) async throws {
+        try await withNativeSession { harness in
+            _ = try await harness.initialize()
+            let key = ["interactionSessionKey": JSONValue.string("device")]
+            harness.backend.resolvedWorkspace = "owner"
+            try await harness.call("DeviceInteractionStartWorkspaceSession", id: "start", arguments: [
+                "workspaceIdentifier": .string("/Example.xcodeproj"), "sessionIdentifier": .string("example"),
+            ])
+            try await harness.backend.nextExecution().complete(.object(key))
+            _ = try await harness.nextMessage()
+            harness.backend.resolvedWorkspace = nil
+
+            @MainActor func install(_ arguments: [String: JSONValue], workspace: JSONValue?) async throws {
+                try await harness.call("DeviceInteractionInstallAndRun", id: "install", arguments: arguments)
+                let execution = try await harness.backend.nextExecution()
+                #expect(harness.backend.resourceArguments["workspaceIdentifier"] == workspace)
+                #expect(execution.arguments["workspaceIdentifier"] == workspace)
+                try execution.complete(.object([:]))
+                _ = try await harness.nextMessage()
+            }
+
+            try await install(key, workspace: .string("owner"))
+            try await install(["interactionSessionKey": .string("device"), "workspaceIdentifier": .string("explicit")],
+                              workspace: .string("explicit"))
+            try await install(["interactionSessionKey": .string("other")], workspace: nil)
+            if closeWorkspace {
+                harness.backend.resolvedWorkspace = "owner"
+                try await harness.call("XcodeCloseWorkspace", id: "close", arguments: ["workspaceIdentifier": .string("owner")])
+            } else {
+                try await harness.call("DeviceInteractionEndSession", id: "end", arguments: key)
+            }
+            try await harness.backend.nextExecution().complete(.object([:]))
+            _ = try await harness.nextMessage()
+            try await install(key, workspace: nil)
+        }
+    }
+
     @Test func invalidParametersAndUnknownToolsPreserveRequestErrors() async throws {
         try await withNativeSession { harness in
             _ = try await harness.initialize()
@@ -1237,6 +1275,8 @@ private final class NativeSessionBackendProbe: NativeToolBackend {
     var origin: [String: JSONValue]?
     var tools: [NativeTool] = []
     var resources: [String: NativeExecutionResource] = [:]
+    var resolvedWorkspace: String?
+    private(set) var resourceArguments: [String: JSONValue] = [:]
     var listError: NativeRuntimeError?
     var executeError: (any Error)?
     var shutdownError: NativeRuntimeError?
@@ -1265,8 +1305,11 @@ private final class NativeSessionBackendProbe: NativeToolBackend {
         return tools
     }
 
+    func workspaceIdentifier(for request: URL) -> String? { resolvedWorkspace }
+
     func executionResource(for name: String, arguments: [String: JSONValue]) async throws -> NativeExecutionResource {
-        resources[name] ?? NativeExecutionResource()
+        resourceArguments = arguments
+        return resources[name] ?? NativeExecutionResource()
     }
 
     func execute(_ name: String, arguments: [String: JSONValue], context: NativeToolContext) async throws -> AsyncStream<Data> {
