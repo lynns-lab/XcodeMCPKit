@@ -773,11 +773,13 @@ struct NativeMCPSessionTests {
     @Test func theHostBoundsConcurrentAndHeavyExecutionsIndependently() async throws {
         try await withNativeSession(maximumConcurrentOperations: 2) { harness in
             _ = try await harness.initialize()
-            harness.backend.resources = ["HeavyFirst": .init(workspace: "A", heavy: true),
-                "HeavySecond": .init(workspace: "B", heavy: true)]
-            try await harness.call("HeavyFirst", id: "heavy-first")
+            let build = NativeTool(name: "BuildProject", descriptor: .object([:]), workspaceScoped: true)
+            let install = NativeTool(name: "DeviceInteractionInstallAndRun", descriptor: .object([:]), workspaceScoped: true)
+            harness.backend.resources = [build.name: build.executionResource(workspace: "A"),
+                install.name: install.executionResource(workspace: "B")]
+            try await harness.call(build.name, id: "heavy-first")
             let heavyFirst = try await harness.backend.nextExecution()
-            try await harness.call("HeavySecond", id: "heavy-second")
+            try await harness.call(install.name, id: "heavy-second")
             try await harness.call("LightFirst", id: "light-first")
             let lightFirst = try await harness.backend.nextExecution()
             #expect(lightFirst.name == "LightFirst")
@@ -786,11 +788,11 @@ struct NativeMCPSessionTests {
             #expect(try nativeTestField(await harness.nextMessage(), "id") == .string("light-first"))
             let lightSecond = try await harness.backend.nextExecution()
             #expect(lightSecond.name == "LightSecond")
-            #expect(harness.backend.executions.map(\.name) == ["HeavyFirst", "LightFirst", "LightSecond"])
+            #expect(harness.backend.executions.map(\.name) == [build.name, "LightFirst", "LightSecond"])
             try heavyFirst.complete(.object([:]))
             #expect(try nativeTestField(await harness.nextMessage(), "id") == .string("heavy-first"))
             let heavySecond = try await harness.backend.nextExecution()
-            #expect(heavySecond.name == "HeavySecond")
+            #expect(heavySecond.name == install.name)
             try lightSecond.complete(.object([:]))
             #expect(try nativeTestField(await harness.nextMessage(), "id") == .string("light-second"))
             try heavySecond.complete(.object([:]))

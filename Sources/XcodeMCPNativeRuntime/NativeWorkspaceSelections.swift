@@ -69,10 +69,6 @@ final class NativeWorkspaceSelections {
     ]
     private static let switchTools: Set<String> = ["XcodeSwitchScheme", "XcodeSwitchRunDestination", "XcodeSwitchTestPlan"]
 
-    private static let toolsRequiringDestination: Set<String> = [
-        "BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "RenderPreview", "RunCodeSnippet", "DeviceInteractionInstallAndRun",
-    ]
-
     enum DestinationRequirement {
         case required
         case restoreSavedChoice
@@ -350,7 +346,7 @@ final class NativeWorkspaceSelections {
                 _ = try await selection(in: workspace, run: run, waitForDefault: false)
             } else {
                 let requirement: DestinationRequirement
-                if Self.toolsRequiringDestination.contains(tool) { requirement = .required }
+                if NativeTool.buildTools.contains(tool) { requirement = .required }
                 else if Self.selectionTools.contains(tool), tool != "XcodeListRunDestinations" {
                     requirement = .inspectOrChangeSchemeOrPlan
                 } else { requirement = .restoreSavedChoice }

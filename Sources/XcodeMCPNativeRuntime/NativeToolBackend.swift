@@ -150,14 +150,13 @@ package final class NativeXcodeBackend: NativeToolBackend {
         if Self.bypassesCrashWorkspace(name, arguments: arguments) {
             return NativeExecutionResource()
         }
-        let heavy = ["BuildProject", "RunProject", "RunAllTests", "RunSomeTests", "RenderPreview", "RunCodeSnippet"].contains(name)
         if name == "XcodeOpenWorkspace", case .string(let path) = arguments["path"] {
-            return NativeExecutionResource(workspace: try workspaces.executionKey(for: path), heavy: heavy)
+            return tool.executionResource(workspace: try workspaces.executionKey(for: path))
         }
         if tool.acceptsWorkspaceIdentifier, case .string(let selector) = arguments["workspaceIdentifier"] {
-            return NativeExecutionResource(workspace: try workspaces.executionKey(for: selector), heavy: heavy)
+            return tool.executionResource(workspace: try workspaces.executionKey(for: selector))
         }
-        return NativeExecutionResource(processExclusive: tool.requiresPreviewBuildInvalidation, heavy: heavy)
+        return tool.executionResource()
     }
 
     package func execute(_ name: String, arguments: [String: JSONValue], context: NativeToolContext) async throws -> AsyncStream<Data> {
