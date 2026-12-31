@@ -66,7 +66,16 @@ struct ServerLoggingTests {
         #expect(HostStderrLogFilter.level(for: message) == .debug)
     }
 
-    @Test func nativeHostNSLogWithoutADeclaredLevelRemainsAnError() {
+    @Test func onlyTheMissingSourceEditorMinimapExtensionPointUsesDebug() {
+        let message = "2026-10-05 23:53:55.622 xcode-mcp-native-host[43311:36380528] "
+            + "Requested but did not find extension point with identifier Xcode.IDEMinimapToolbarItemProvider "
+            + "for extension Xcode.IDESourceEditor.IDESourceEditorMinimapToolbarItemProvider of plug-in com.apple.dt.IDESourceEditor"
+        #expect(HostStderrLogFilter.level(for: message) == .debug)
+        #expect(HostStderrLogFilter.level(for: message + ".Other") == .error)
+        #expect(HostStderrLogFilter.level(for: "[xcode-mcp-native-host] ERROR : \(message)") == .error)
+    }
+
+    @Test func otherNativeHostNSLogMessagesWithoutADeclaredLevelRemainErrors() {
         let message = "2026-10-05 23:53:55.622 xcode-mcp-native-host[43311:36380528] CoreSimulatorService connection interrupted. DEBUG logging is enabled."
         #expect(HostStderrLogFilter.level(for: message) == .error)
     }

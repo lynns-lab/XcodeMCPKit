@@ -122,7 +122,9 @@ The helper marks each line of its own diagnostics with
 `[xcode-mcp-native-host] ERROR : ...` or
 `[xcode-mcp-native-host] WARNING : ...`, so its errors and warnings remain
 visible at the default level. Messages with an explicit severity retain that
-level, and native-host NSLog diagnostics remain errors.
+level. The server logs the source editor's missing `Xcode.IDEMinimapToolbarItemProvider`
+extension point at `debug` because the headless host has no minimap toolbar.
+Other native-host NSLog diagnostics remain errors.
 
 ### Automatic connection approval
 
