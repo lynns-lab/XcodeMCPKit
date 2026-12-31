@@ -4,16 +4,21 @@ import Logging
 import NIOConcurrencyHelpers
 
 enum HostStderrLogFilter {
+    private static let missingMinimapExtensionPoint =
+        "Requested but did not find extension point with identifier Xcode.IDEMinimapToolbarItemProvider "
+        + "for extension Xcode.IDESourceEditor.IDESourceEditorMinimapToolbarItemProvider of plug-in com.apple.dt.IDESourceEditor"
+
     static func level(for message: String) -> Logger.Level {
-        let defaultLevel: Logger.Level = NativeHostRuntime.diagnostic(in: message) == nil ? .debug : .error
-        guard message.hasPrefix("["),
-              let frameEnd = message.range(of: "] "),
-              let separator = message[frameEnd.upperBound...].firstIndex(of: ":")
-        else { return defaultLevel }
-        let severity = message[frameEnd.upperBound..<separator]
-            .trimmingCharacters(in: .whitespaces)
-            .lowercased()
-        return Logger.Level(rawValue: severity) ?? defaultLevel
+        if message.hasPrefix("["),
+           let frameEnd = message.range(of: "] "),
+           let separator = message[frameEnd.upperBound...].firstIndex(of: ":") {
+            let severity = message[frameEnd.upperBound..<separator]
+                .trimmingCharacters(in: .whitespaces)
+                .lowercased()
+            if let level = Logger.Level(rawValue: severity) { return level }
+        }
+        guard let diagnostic = NativeHostRuntime.diagnostic(in: message) else { return .debug }
+        return diagnostic == missingMinimapExtensionPoint ? .debug : .error
     }
 }
 
