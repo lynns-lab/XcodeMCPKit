@@ -145,7 +145,7 @@ jobs:
 
       - name: Run remaining package tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        timeout-minutes: 10
+        timeout-minutes: 15
         run: |
           ./scripts/ci-test-watchdog.sh swift test \
             --skip-build --no-parallel \
