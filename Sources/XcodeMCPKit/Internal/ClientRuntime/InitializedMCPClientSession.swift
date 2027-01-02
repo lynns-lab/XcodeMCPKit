@@ -716,7 +716,7 @@ private extension InitializedMCPClientSession {
         }
         let code: Int?
         switch object["code"] {
-        case .number(.int(let value)): code = Int(value)
+        case .number(.int(let value)): code = Int(exactly: value)
         case .number(.double(let value)): code = Int(exactly: value)
         default: code = nil
         }
