@@ -50,6 +50,47 @@ jobs:
           git merge-base --is-ancestor HEAD "refs/remotes/origin/$DEFAULT_BRANCH"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+  notes:
+    name: Use the GitHub draft for this tag or generate release notes
+    needs: prepare
+    if: github.event_name == 'push'
+    runs-on: >-
+      ${{ github.repository_id == '1149680581' && github.repository_owner_id == '350999201' &&
+          'xcode-runnerkit-public' || 'ubuntu-24.04' }}
+    # Listing private drafts and generating notes both require push access.
+    permissions:
+      contents: write
+    outputs:
+      artifact_id: ${{ steps.notes.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - name: Install GitHub CLI in the public VM
+        if: runner.environment == 'self-hosted'
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --location --silent --show-error --retry 3 \
+            https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_macOS_arm64.zip -o gh.zip
+          echo '1d64e18a3b08c9c22109179b4c7e71efee59851afdcf36a67f0dbedbb77dc509  gh.zip' | shasum -a 256 --check
+          unzip -q gh.zip 'gh_2.108.0_macOS_arm64/bin/gh'
+          echo "$RUNNER_TEMP/gh_2.108.0_macOS_arm64/bin" >> "$GITHUB_PATH"
+      - name: Record the draft fingerprint or generate notes before signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          python3 scripts/release.py notes --repo "$GITHUB_REPOSITORY" \
+            --version "$VERSION" --target "$TAG_COMMIT" > notes.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        id: notes
+        with:
+          name: release-notes-${{ github.run_attempt }}
+          path: notes.json
+          if-no-files-found: error
+          retention-days: 35
+
   tests:
     name: Test tagged source
     needs: prepare
@@ -94,8 +135,11 @@ jobs:
 
   sign:
     name: Sign, notarize and verify the release archive
-    needs: [tests, package]
-    if: github.repository_id == '1149680581' && github.repository_owner_id == '350999201'
+    needs: [tests, package, notes]
+    if: >-
+      ${{ !cancelled() && github.repository_id == '1149680581' && github.repository_owner_id == '350999201' &&
+          needs.tests.result == 'success' && needs.package.result == 'success' &&
+          (github.event_name == 'workflow_dispatch' || needs.notes.result == 'success') }}
     runs-on: xcode-runnerkit-public
     timeout-minutes: 40
     environment: release-signing
@@ -265,55 +309,14 @@ jobs:
       - name: Check the prerelease Formula in an isolated tap
         run: scripts/test-homebrew.sh release
 
-  notes:
-    name: Prepare release notes
-    needs: [prepare, verify, check-formula]
-    if: >-
-      ${{ !cancelled() && github.event_name == 'push' && needs.verify.result == 'success' &&
-          (needs.prepare.outputs.prerelease == 'false' || needs.check-formula.result == 'success') }}
-    runs-on: >-
-      ${{ github.repository_id == '1149680581' && github.repository_owner_id == '350999201' &&
-          'xcode-runnerkit-public' || 'ubuntu-24.04' }}
-    # GitHub's generate-notes endpoint requires Contents write.
-    permissions:
-      contents: write
-    outputs:
-      artifact_id: ${{ steps.notes.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.prepare.outputs.commit }}
-          persist-credentials: false
-      - name: Install GitHub CLI in the public VM
-        if: runner.environment == 'self-hosted' && !hashFiles(format('.github/release-notes/{0}.md', env.VERSION))
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl --fail --location --silent --show-error --retry 3 \
-            https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_macOS_arm64.zip -o gh.zip
-          echo '1d64e18a3b08c9c22109179b4c7e71efee59851afdcf36a67f0dbedbb77dc509  gh.zip' | shasum -a 256 --check
-          unzip -q gh.zip 'gh_2.108.0_macOS_arm64/bin/gh'
-          echo "$RUNNER_TEMP/gh_2.108.0_macOS_arm64/bin" >> "$GITHUB_PATH"
-      - name: Prepare the title and notes once for all publication attempts
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG_COMMIT: ${{ needs.prepare.outputs.commit }}
-        run: |
-          python3 scripts/release.py notes --repo "$GITHUB_REPOSITORY" \
-            --version "$VERSION" --target "$TAG_COMMIT" > notes.json
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        id: notes
-        with:
-          name: release-notes-${{ github.run_attempt }}
-          path: notes.json
-          if-no-files-found: error
-          retention-days: 35
-
   publish:
     name: Publish GitHub Release
-    needs: [prepare, assets, notes]
+    needs: [prepare, assets, notes, verify, check-formula]
     if: >-
       ${{ !cancelled() && github.event_name == 'push' && needs.prepare.result == 'success' &&
-          needs.assets.result == 'success' && needs.notes.result == 'success' }}
+          needs.assets.result == 'success' && needs.notes.result == 'success' &&
+          needs.verify.result == 'success' &&
+          (needs.prepare.outputs.prerelease == 'false' || needs.check-formula.result == 'success') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
