@@ -53,6 +53,13 @@ class TaggedPublicationTests(unittest.TestCase):
         self.github.upload.assert_not_called()
         self.github.api.assert_not_called()
 
+    def test_publishes_an_untitled_draft_without_sending_a_null_name(self):
+        self.release.update(name=None, body="Reviewed notes", assets=[self.asset(path) for path in self.paths])
+        notes = release.release_notes(self.github, self.tag, self.sha)
+        self.github.api.side_effect = [self.release, dict(self.release, draft=False)]
+        release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
+        self.assertNotIn("name", self.github.api.call_args.args[2])
+
     def test_generates_notes_only_when_the_tag_has_no_release(self):
         self.matches.return_value = []
         self.github.api.return_value = dict(name=self.tag, body="Generated notes")

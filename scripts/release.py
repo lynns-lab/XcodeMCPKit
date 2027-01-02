@@ -209,8 +209,10 @@ def publish_tagged(github, tag, sha, run_id, paths, notes):
             raise ReleaseError(f"Release {tag} is missing verified assets.")
         require_tag()
         if release["draft"]:
-            release = github.api(release_path, "PATCH", dict(
-                pinned, draft=False, make_latest="false" if prerelease else "legacy"))
+            update = dict(pinned, draft=False, make_latest="false" if prerelease else "legacy")
+            if update["name"] is None:
+                del update["name"]
+            release = github.api(release_path, "PATCH", update)
             require_tag()
     if release["draft"] or publication_fields(release) not in (verified, pinned) or missing_assets(release):
         raise ReleaseError(f"Release {tag} is not fully published.")
