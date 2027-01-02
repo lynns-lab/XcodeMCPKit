@@ -36,30 +36,88 @@ class TaggedPublicationTests(unittest.TestCase):
         release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths,
                                dict(name=self.tag, body="Generated notes"))
 
-    def test_publishes_the_tagged_markdown_verbatim(self):
-        directory = self.paths[0].parent
-        body = "## Example\n\n- Run `example` for “こんにちは”.\n"
-        (directory / f"{self.tag}.md").write_text(body, encoding="utf-8")
-        notes = release.release_notes(self.github, self.tag, self.sha, directory)
+    def test_publishes_the_same_draft_with_its_reviewed_title_and_body(self):
+        self.release.update(name="Example release", body="## Example\n\n- Run `example` for “こんにちは”.\n")
+        notes = release.release_notes(self.github, self.tag, self.sha)
+        self.assertEqual(notes, dict(release_id=42, target=self.sha, content_digest=release.fingerprint(self.release)))
         self.github.api.assert_not_called()
-        self.release["body"] = f"<!-- XcodeMCPKit release run 123 at {self.sha} -->\n\n{body}"
-        self.release["assets"] = [self.asset(path) for path in self.paths]
+        uploaded = dict(self.release, assets=[self.asset(path) for path in self.paths])
+        self.github.api.side_effect = [uploaded, dict(uploaded, draft=False)]
+        release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
+        self.github.upload.assert_called_once_with(self.tag, self.paths)
+        self.github.api.assert_called_with("releases/42", "PATCH", dict(
+            release.publication_fields(self.release), draft=False, make_latest="legacy"))
+        self.matches.return_value = [dict(uploaded, draft=False)]
+        self.github.reset_mock()
+        release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
+        self.github.upload.assert_not_called()
+        self.github.api.assert_not_called()
+
+    def test_publishes_an_untitled_draft_with_an_explicit_empty_title(self):
+        self.release.update(name=None, body="Reviewed notes", assets=[self.asset(path) for path in self.paths])
+        notes = release.release_notes(self.github, self.tag, self.sha)
         self.github.api.side_effect = [self.release, dict(self.release, draft=False)]
         release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
-        self.assertEqual(self.github.api.call_args.args[2]["body"], self.release["body"])
+        self.assertEqual(self.github.api.call_args.args[2]["name"], "")
 
-    def test_generates_notes_only_when_the_tag_has_no_file(self):
-        directory = self.paths[0].parent
-        (directory / "v1.2.2.md").write_text("Earlier release")
+    def test_generates_notes_only_when_the_tag_has_no_release(self):
+        self.matches.return_value = []
         self.github.api.return_value = dict(name=self.tag, body="Generated notes")
-        self.assertEqual(release.release_notes(self.github, self.tag, self.sha, directory),
-                         self.github.api.return_value)
+        self.assertEqual(release.release_notes(self.github, self.tag, self.sha), self.github.api.return_value)
         self.github.api.assert_called_once_with("releases/generate-notes", "POST",
                                                 dict(tag_name=self.tag, target_commitish=self.sha))
-        (directory / f"{self.tag}.md").write_text("  \n")
+
+    def test_draft_must_match_the_tagged_source_and_have_notes(self):
+        for changes in (dict(prerelease=True), dict(draft=False),
+                        dict(body="  \n"), dict(body=None)):
+            with self.subTest(changes=changes):
+                self.matches.return_value = [dict(self.release, **changes)]
+                with self.assertRaises(release.ReleaseError):
+                    release.release_notes(self.github, self.tag, self.sha)
+        self.github.api.assert_not_called()
+
+    def test_draft_branch_must_point_to_the_tagged_commit_before_signing(self):
+        self.release["target_commitish"] = "main"
+        self.github.api.return_value = dict(sha="b" * 40)
+        with self.assertRaisesRegex(release.ReleaseError, "does not point to"):
+            release.release_notes(self.github, self.tag, self.sha)
+        self.github.api.return_value = dict(sha=self.sha)
+        notes = release.release_notes(self.github, self.tag, self.sha)
+        self.github.api.assert_called_with("commits/main")
+        self.assertEqual(notes["target"], self.sha)
         with self.assertRaises(release.ReleaseError):
-            release.release_notes(self.github, self.tag, self.sha, directory)
-        self.github.api.assert_called_once()
+            release.publish_tagged(self.github, self.tag, "b" * 40, "123", self.paths, notes)
+        self.github.upload.assert_not_called()
+
+    def test_publish_pins_the_commit_and_accepts_either_github_target_on_retry(self):
+        self.release.update(target_commitish="main", body="Reviewed notes")
+        self.github.api.return_value = dict(sha=self.sha)
+        notes = release.release_notes(self.github, self.tag, self.sha)
+        uploaded = dict(self.release, assets=[self.asset(path) for path in self.paths])
+        for target in (self.sha, "main"):
+            with self.subTest(target=target):
+                self.matches.return_value = [self.release]
+                published = dict(uploaded, draft=False, target_commitish=target)
+                self.github.api.side_effect = [uploaded, published]
+                release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
+                self.assertEqual(self.github.api.call_args.args[2]["target_commitish"], self.sha)
+                self.matches.return_value = [published]
+                self.github.reset_mock()
+                release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
+                self.github.api.assert_not_called()
+                self.github.upload.assert_not_called()
+
+    def test_an_edited_replaced_or_deleted_draft_stops_publication(self):
+        notes = release.release_notes(self.github, self.tag, self.sha)
+        for matches in ([], [self.release, dict(self.release, id=43)], [dict(self.release, id=43)],
+                        [dict(self.release, target_commitish="main")],
+                        [dict(self.release, name="Changed")], [dict(self.release, body="Changed")]):
+            with self.subTest(matches=matches):
+                self.matches.return_value = matches
+                with self.assertRaises(release.ReleaseError):
+                    release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
+        self.github.api.assert_not_called()
+        self.github.upload.assert_not_called()
 
     def test_creates_draft_then_publishes_verified_assets(self):
         self.matches.return_value = []

@@ -62,8 +62,13 @@ class GitHub:
 
 
 def publication_fields(release):
-    return {key: release[key] for key in
-            ("tag_name", "target_commitish", "name", "body", "prerelease")}
+    fields = {key: release[key] for key in
+              ("tag_name", "target_commitish", "name", "body", "prerelease")}
+    # GitHub can return null for an untitled release. PATCH needs an explicit
+    # string so a concurrent edit cannot supply a title during publication.
+    if fields["name"] is None:
+        fields["name"] = ""
+    return fields
 
 
 def fingerprint(release):
@@ -110,16 +115,34 @@ def matching_releases(github, tag):
         page += 1
 
 
-def release_notes(github, tag, sha, directory):
-    is_prerelease(tag)
-    path = directory / f"{tag}.md"
-    try:
-        body = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
+def release_for_tag(github, tag):
+    matches = matching_releases(github, tag)
+    if len(matches) > 1:
+        raise ReleaseError(f"Multiple releases use {tag}.")
+    return matches[0] if matches else None
+
+
+def release_notes(github, tag, sha):
+    check_sha(sha)
+    prerelease = is_prerelease(tag)
+    draft = release_for_tag(github, tag)
+    if draft is None:
         return github.api("releases/generate-notes", "POST", dict(tag_name=tag, target_commitish=sha))
-    if not body.strip():
-        raise ReleaseError(f"Empty release notes in {path}.")
-    return dict(name=tag, body=body)
+    if not draft["draft"]:
+        raise ReleaseError(f"Release {tag} is already published.")
+    if not (draft["body"] or "").strip():
+        raise ReleaseError(f"Draft release {tag} has no release notes.")
+    if draft["prerelease"] != prerelease:
+        raise ReleaseError(f"The draft's prerelease setting does not match {tag}.")
+    # GitHub's release editor can target a branch. Resolve it once before signing.
+    target = draft["target_commitish"]
+    if target != sha and github.api("commits/" + quote(target, safe=""))["sha"] != sha:
+        raise ReleaseError(f"Draft release {tag} targets {target}, which does not point to {sha}.")
+    # Keep unpublished text out of the public workflow artifact.
+    notes = dict(release_id=draft["id"], target=sha, content_digest=fingerprint(draft))
+    if target != sha:
+        notes["published_digest"] = fingerprint(dict(draft, target_commitish=sha))
+    return notes
 
 
 def publish_tagged(github, tag, sha, run_id, paths, notes):
@@ -128,9 +151,6 @@ def publish_tagged(github, tag, sha, run_id, paths, notes):
     if not re.fullmatch(r"[0-9]+", run_id):
         raise ReleaseError("Use the GitHub Actions run ID.")
 
-    marker = f"<!-- XcodeMCPKit release run {run_id} at {sha} -->"
-    verified = dict(tag_name=tag, target_commitish=sha, name=notes["name"],
-                    body=marker + "\n\n" + notes["body"], prerelease=prerelease)
     files = {path.name: path for path in paths}
     if not files or len(files) != len(paths):
         raise ReleaseError("Release assets must have distinct names.")
@@ -154,17 +174,33 @@ def publish_tagged(github, tag, sha, run_id, paths, notes):
             if release["draft"] and asset["state"] == "starter":
                 continue
             if asset["state"] != "uploaded" or asset.get("digest") != digests[name]:
-                raise ReleaseError(f"Release asset does not match the verified file: {name}")
+                hint = " Review and remove the stale draft asset before retrying publication." if release["draft"] else ""
+                raise ReleaseError(f"Release asset does not match the verified file: {name}.{hint}")
             del remaining[name]
         return list(remaining.values())
 
     require_tag()
-    matches = matching_releases(github, tag)
-    if len(matches) > 1:
-        raise ReleaseError(f"Multiple releases use {tag}.")
-    release = matches[0] if matches else github.api("releases", "POST", dict(verified, draft=True))
-    if publication_fields(release) != verified:
-        raise ReleaseError(f"Release {tag} belongs to a different publication or its content changed.")
+    release = release_for_tag(github, tag)
+    if "release_id" in notes:
+        approved = {notes["content_digest"]}
+        if release and not release["draft"] and "published_digest" in notes:
+            approved.add(notes["published_digest"])
+        if (release is None or release["id"] != notes["release_id"] or sha != notes["target"]
+                or fingerprint(release) not in approved):
+            raise ReleaseError(f"Draft release {tag} changed or disappeared after preparation. "
+                               "Review the draft and rerun all jobs to approve revised notes.")
+        verified = publication_fields(release)
+    else:
+        marker = f"<!-- XcodeMCPKit release run {run_id} at {sha} -->"
+        verified = dict(tag_name=tag, target_commitish=sha, name=notes["name"],
+                        body=marker + "\n\n" + notes["body"], prerelease=prerelease)
+        if release is None:
+            release = github.api("releases", "POST", dict(verified, draft=True))
+        if publication_fields(release) != verified:
+            raise ReleaseError(f"Release {tag} belongs to a different publication or its content changed.")
+    # Pin any tag GitHub creates during publication. For an existing tag GitHub
+    # may keep the draft's original target_commitish in the release response.
+    pinned = dict(verified, target_commitish=sha)
     pending = missing_assets(release)
     if release["draft"]:
         if pending:
@@ -179,8 +215,9 @@ def publish_tagged(github, tag, sha, run_id, paths, notes):
         require_tag()
         if release["draft"]:
             release = github.api(release_path, "PATCH", dict(
-                verified, draft=False, make_latest="false" if prerelease else "legacy"))
-    if release["draft"] or publication_fields(release) != verified or missing_assets(release):
+                pinned, draft=False, make_latest="false" if prerelease else "legacy"))
+            require_tag()
+    if release["draft"] or publication_fields(release) not in (verified, pinned) or missing_assets(release):
         raise ReleaseError(f"Release {tag} is not fully published.")
     print(f"Published: {release['html_url']}")
 
@@ -329,7 +366,7 @@ def verify_homebrew_ready(github, tag, release_dir):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    prepare = commands.add_parser("notes", help="Use the tagged Markdown or generate release notes")
+    prepare = commands.add_parser("notes", help="Pin a GitHub draft or generate notes for a tag without one")
     prepare.add_argument("--repo", required=True)
     prepare.add_argument("--version", required=True)
     prepare.add_argument("--target", required=True)
@@ -353,8 +390,7 @@ def main():
     arguments = parser.parse_args()
     try:
         if arguments.command == "notes":
-            print(json.dumps(release_notes(GitHub(arguments.repo), arguments.version, arguments.target,
-                                           Path(".github/release-notes"))))
+            print(json.dumps(release_notes(GitHub(arguments.repo), arguments.version, arguments.target)))
             return 0
         if arguments.command == "dispatch-tap":
             dispatch_tap(GitHub(HOMEBREW_TAP), arguments.source_repository, arguments.version,

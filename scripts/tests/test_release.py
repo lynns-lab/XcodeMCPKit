@@ -185,6 +185,19 @@ class ReleaseTests(unittest.TestCase):
             tag_name="v0.1.0", target_commitish=SHA, prerelease=False))
         self.assertFalse(github.release["draft"])
 
+    def test_untitled_draft_stays_untitled_after_a_last_minute_edit(self):
+        github = FakeGitHub(draft(name=None))
+        github.tag = SHA
+        notes = release.release_notes(github, "v0.1.0", SHA)
+        github.before_publish = lambda state: state.release.update(name="Unreviewed title")
+        paths = list(self.release_dir.iterdir())
+        release.publish_tagged(github, "v0.1.0", SHA, "123", paths, notes)
+        self.assertEqual(github.release["name"], "")
+        self.assertFalse(github.release["draft"])
+        writes = len(github.writes)
+        release.publish_tagged(github, "v0.1.0", SHA, "123", paths, notes)
+        self.assertEqual(len(github.writes), writes)
+
     def test_changed_uploads_stop_publication(self):
         def corrupt(state):
             state.release["assets"][0]["digest"] = "sha256:" + "0" * 64
