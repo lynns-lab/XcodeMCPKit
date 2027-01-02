@@ -62,8 +62,13 @@ class GitHub:
 
 
 def publication_fields(release):
-    return {key: release[key] for key in
-            ("tag_name", "target_commitish", "name", "body", "prerelease")}
+    fields = {key: release[key] for key in
+              ("tag_name", "target_commitish", "name", "body", "prerelease")}
+    # GitHub can return null for an untitled release. PATCH needs an explicit
+    # string so a concurrent edit cannot supply a title during publication.
+    if fields["name"] is None:
+        fields["name"] = ""
+    return fields
 
 
 def fingerprint(release):
@@ -209,10 +214,8 @@ def publish_tagged(github, tag, sha, run_id, paths, notes):
             raise ReleaseError(f"Release {tag} is missing verified assets.")
         require_tag()
         if release["draft"]:
-            update = dict(pinned, draft=False, make_latest="false" if prerelease else "legacy")
-            if update["name"] is None:
-                del update["name"]
-            release = github.api(release_path, "PATCH", update)
+            release = github.api(release_path, "PATCH", dict(
+                pinned, draft=False, make_latest="false" if prerelease else "legacy"))
             require_tag()
     if release["draft"] or publication_fields(release) not in (verified, pinned) or missing_assets(release):
         raise ReleaseError(f"Release {tag} is not fully published.")
