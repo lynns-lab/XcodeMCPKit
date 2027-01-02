@@ -134,7 +134,10 @@ def release_notes(github, tag, sha):
     if target != sha and github.api("commits/" + quote(target, safe=""))["sha"] != sha:
         raise ReleaseError(f"Draft release {tag} targets {target}, which does not point to {sha}.")
     # Keep unpublished text out of the public workflow artifact.
-    return dict(release_id=draft["id"], target=sha, content_digest=fingerprint(draft))
+    notes = dict(release_id=draft["id"], target=sha, content_digest=fingerprint(draft))
+    if target != sha:
+        notes["published_digest"] = fingerprint(dict(draft, target_commitish=sha))
+    return notes
 
 
 def publish_tagged(github, tag, sha, run_id, paths, notes):
@@ -174,8 +177,11 @@ def publish_tagged(github, tag, sha, run_id, paths, notes):
     require_tag()
     release = release_for_tag(github, tag)
     if "release_id" in notes:
+        approved = {notes["content_digest"]}
+        if release and not release["draft"] and "published_digest" in notes:
+            approved.add(notes["published_digest"])
         if (release is None or release["id"] != notes["release_id"] or sha != notes["target"]
-                or fingerprint(release) != notes["content_digest"]):
+                or fingerprint(release) not in approved):
             raise ReleaseError(f"Draft release {tag} changed or disappeared after preparation. "
                                "Review the draft and rerun all jobs to approve revised notes.")
         verified = publication_fields(release)
@@ -187,6 +193,9 @@ def publish_tagged(github, tag, sha, run_id, paths, notes):
             release = github.api("releases", "POST", dict(verified, draft=True))
         if publication_fields(release) != verified:
             raise ReleaseError(f"Release {tag} belongs to a different publication or its content changed.")
+    # Pin any tag GitHub creates during publication. For an existing tag GitHub
+    # may keep the draft's original target_commitish in the release response.
+    pinned = dict(verified, target_commitish=sha)
     pending = missing_assets(release)
     if release["draft"]:
         if pending:
@@ -201,8 +210,9 @@ def publish_tagged(github, tag, sha, run_id, paths, notes):
         require_tag()
         if release["draft"]:
             release = github.api(release_path, "PATCH", dict(
-                verified, draft=False, make_latest="false" if prerelease else "legacy"))
-    if release["draft"] or publication_fields(release) != verified or missing_assets(release):
+                pinned, draft=False, make_latest="false" if prerelease else "legacy"))
+            require_tag()
+    if release["draft"] or publication_fields(release) not in (verified, pinned) or missing_assets(release):
         raise ReleaseError(f"Release {tag} is not fully published.")
     print(f"Published: {release['html_url']}")
 

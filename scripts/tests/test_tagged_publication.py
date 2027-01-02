@@ -82,9 +82,28 @@ class TaggedPublicationTests(unittest.TestCase):
             release.publish_tagged(self.github, self.tag, "b" * 40, "123", self.paths, notes)
         self.github.upload.assert_not_called()
 
+    def test_publish_pins_the_commit_and_accepts_either_github_target_on_retry(self):
+        self.release.update(target_commitish="main", body="Reviewed notes")
+        self.github.api.return_value = dict(sha=self.sha)
+        notes = release.release_notes(self.github, self.tag, self.sha)
+        uploaded = dict(self.release, assets=[self.asset(path) for path in self.paths])
+        for target in (self.sha, "main"):
+            with self.subTest(target=target):
+                self.matches.return_value = [self.release]
+                published = dict(uploaded, draft=False, target_commitish=target)
+                self.github.api.side_effect = [uploaded, published]
+                release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
+                self.assertEqual(self.github.api.call_args.args[2]["target_commitish"], self.sha)
+                self.matches.return_value = [published]
+                self.github.reset_mock()
+                release.publish_tagged(self.github, self.tag, self.sha, "123", self.paths, notes)
+                self.github.api.assert_not_called()
+                self.github.upload.assert_not_called()
+
     def test_an_edited_replaced_or_deleted_draft_stops_publication(self):
         notes = release.release_notes(self.github, self.tag, self.sha)
         for matches in ([], [self.release, dict(self.release, id=43)], [dict(self.release, id=43)],
+                        [dict(self.release, target_commitish="main")],
                         [dict(self.release, name="Changed")], [dict(self.release, body="Changed")]):
             with self.subTest(matches=matches):
                 self.matches.return_value = matches
