@@ -60,19 +60,33 @@ func nativeLegacyPreviewMetadata(typeName: String) async throws -> (metadata: Da
         let layout = try await legacyPreviewLayout(preview.layout)
         let orientation = try await legacyPreviewOrientation(preview)
         let descriptionType = try await runtime.resolve(.swift(.type("PreviewsMessagingOS.PreviewDescription")), in: image)
-        let initialize = try await descriptionType.resolve(
-            .swift(
-                .initializer(
-                    "init(index: Swift.Int, contentType: Swift.String, device: Swift.String?, displayName: Swift.String?, layout: PreviewsMessagingOS.PreviewTraits.Layout, contentDomain: PreviewsMessagingOS.PreviewContentDomain, supportsLive: Swift.Bool, supportsOnDevice: Swift.Bool, interfaceOrientation: PreviewsMessagingOS.PreviewTraits.Orientation, contentCategory: PreviewsMessagingOS.ContentCategory) -> PreviewsMessagingOS.PreviewDescription",
-                    as: ((Int, String, String?, String?, NativeSwiftValue, NativeSwiftValue, Bool, Bool, NativeSwiftValue, NativeSwiftValue)
-                        -> NativeSwiftValue).self,
-                    valueABIs: [
-                        layout.type: .opaque(named: layout.type.name), domainType: .opaque(named: domainType.name),
-                orientation.type: .opaque(named: orientation.type.name), categoryType: .opaque(named: categoryType.name),
-                        descriptionType: .opaque(named: descriptionType.name),
-                    ])))
-        let description = try unsafe initialize.unsafeInvoke(preview.id, preview.contentType,
-            preview.device?.rawValue, preview.displayName, layout, domain.copy(), true, onDevice, orientation, category.copy())
+        let valueABIs: [NativeSwiftType: NativeType] = try [
+            layout.type: .opaque(named: layout.type.name), domainType: .opaque(named: domainType.name),
+            orientation.type: .opaque(named: orientation.type.name), categoryType: .opaque(named: categoryType.name),
+            descriptionType: .opaque(named: descriptionType.name),
+        ]
+        let description: NativeSwiftValue
+        do {
+            let initialize = try await descriptionType.resolve(
+                .swift(
+                    .initializer(
+                        "init(index: Swift.Int, contentType: Swift.String, device: Swift.String?, displayName: Swift.String?, layout: PreviewsMessagingOS.PreviewTraits.Layout, contentDomain: PreviewsMessagingOS.PreviewContentDomain, supportsLive: Swift.Bool, supportsOnDevice: Swift.Bool, interfaceOrientation: PreviewsMessagingOS.PreviewTraits.Orientation, contentCategory: PreviewsMessagingOS.ContentCategory, supportsViewHierarchyTextualDescription: Swift.Bool, supportsAccessibilityTree: Swift.Bool) -> PreviewsMessagingOS.PreviewDescription",
+                        as: ((Int, String, String?, String?, NativeSwiftValue, NativeSwiftValue, Bool, Bool, NativeSwiftValue, NativeSwiftValue, Bool, Bool)
+                            -> NativeSwiftValue).self,
+                        valueABIs: valueABIs)))
+            description = try unsafe initialize.unsafeInvoke(preview.id, preview.contentType,
+                preview.device?.rawValue, preview.displayName, layout, domain.copy(), true, onDevice, orientation, category.copy(), false, false)
+        } catch ABIResolutionError.declarationNotFound {
+            let initialize = try await descriptionType.resolve(
+                .swift(
+                    .initializer(
+                        "init(index: Swift.Int, contentType: Swift.String, device: Swift.String?, displayName: Swift.String?, layout: PreviewsMessagingOS.PreviewTraits.Layout, contentDomain: PreviewsMessagingOS.PreviewContentDomain, supportsLive: Swift.Bool, supportsOnDevice: Swift.Bool, interfaceOrientation: PreviewsMessagingOS.PreviewTraits.Orientation, contentCategory: PreviewsMessagingOS.ContentCategory) -> PreviewsMessagingOS.PreviewDescription",
+                        as: ((Int, String, String?, String?, NativeSwiftValue, NativeSwiftValue, Bool, Bool, NativeSwiftValue, NativeSwiftValue)
+                            -> NativeSwiftValue).self,
+                        valueABIs: valueABIs)))
+            description = try unsafe initialize.unsafeInvoke(preview.id, preview.contentType,
+                preview.device?.rawValue, preview.displayName, layout, domain.copy(), true, onDevice, orientation, category.copy())
+        }
         return try await nativeLegacyPreviewMetadata(description: description)
     } catch is ABIResolutionError {
         throw NativePreviewPipelineRequired()

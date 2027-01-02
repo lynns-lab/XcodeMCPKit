@@ -80,6 +80,12 @@ Simulator; code, resource, or destination changes invalidate the corresponding
 state. Failure, timeout, cancellation, workspace close, and host shutdown clean up
 those headless resources.
 
+For watchOS 11 previews, Xcode 27.3 requires a watchOS 11.5 or later Simulator
+even when the app targets watchOS 11.4. To choose a specific Simulator, pass
+its identifier from `supportedOverrides.renderDestinations` as
+`preferredRenderDestination.identifier`. Check `renderedDestination.systemVersion`
+in the result to see which runtime rendered the preview.
+
 ## Run a Swift snippet
 
 Pass `RunCodeSnippet` the `workspaceIdentifier`, the file's path in the project

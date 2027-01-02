@@ -31,6 +31,22 @@ struct PublicProductContractTests {
             expectBuildSucceeded(result, context: "\(target) public product fixture build")
         }
 
+        let watchSDK = try runCommand(
+            ["xcrun", "--sdk", "watchos", "--show-sdk-path"],
+            logURL: fixtureURL.appendingPathComponent("watchos-sdk.log")
+        )
+        try #require(watchSDK.exitCode == 0, "\(watchSDK.output)")
+        let watchClient = try runSwiftBuild(
+            packageURL: fixtureURL,
+            logURL: fixtureURL.appendingPathComponent("XcodeMCPKitTestingClient-watchos-swift-build.log"),
+            target: "XcodeMCPKitTestingClient",
+            additionalArguments: [
+                "--sdk", watchSDK.output.trimmingCharacters(in: .whitespacesAndNewlines),
+                "--triple", "arm64_32-apple-watchos11.4",
+            ]
+        )
+        expectBuildSucceeded(watchClient, context: "watchOS client and testing runtime fixture build")
+
         for check in lowLevelImportChecks {
             let result = try runSwiftBuild(
                 packageURL: fixtureURL,
@@ -123,7 +139,7 @@ struct PublicProductContractTests {
         let package = Package(
             name: "PublicProductContractFixture",
             platforms: [
-                .macOS("15.4")
+                .macOS("15.4"), .watchOS("11.4")
             ],
             dependencies: [
                 .package(name: "XcodeMCPKit", path: \(String(reflecting: repositoryRoot.path)))
@@ -260,6 +276,22 @@ struct PublicProductContractTests {
         packageURL: URL,
         logURL: URL,
         target: String,
+        additionalArguments: [String] = []
+    ) throws -> CommandResult {
+        try runCommand(
+            [
+                "swift", "build",
+                "--package-path", packageURL.path,
+                "--target", target,
+                "-Xswiftc", "-strict-concurrency=minimal",
+            ] + additionalArguments,
+            logURL: logURL
+        )
+    }
+
+    private func runCommand(
+        _ arguments: [String],
+        logURL: URL,
         timeoutSeconds: TimeInterval = 180
     ) throws -> CommandResult {
         let outputFD = unsafe open(logURL.path, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
@@ -272,17 +304,7 @@ struct PublicProductContractTests {
 
         let process = try SpawnedProcessGroup.spawn(
             executable: "/usr/bin/env",
-            arguments: [
-                "env",
-                "swift",
-                "build",
-                "--package-path",
-                packageURL.path,
-                "--target",
-                target,
-                "-Xswiftc",
-                "-strict-concurrency=minimal",
-            ],
+            arguments: ["env"] + arguments,
             outputFD: outputFD
         )
         let waitResult = process.wait(
@@ -290,8 +312,8 @@ struct PublicProductContractTests {
             heartbeatInterval: 30
         ) { elapsedSeconds in
             reportWatchdogHeartbeat(
-                "PublicProductContractTests: swift build still running after \(Int(elapsedSeconds))s "
-                    + "for \(target); log: \(logURL.path)"
+                "PublicProductContractTests: \(arguments.joined(separator: " ")) still running after "
+                    + "\(Int(elapsedSeconds))s; log: \(logURL.path)"
             )
         }
 

@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Darwin
 import Synchronization
@@ -604,3 +605,4 @@ package struct ProcessRunner: ProcessRunning {
         }
     }
 }
+#endif

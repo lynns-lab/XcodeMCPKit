@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 import Darwin
 import Dispatch
@@ -947,3 +948,4 @@ private extension LiveMCPProcessSession {
     }
 
 }
+#endif
