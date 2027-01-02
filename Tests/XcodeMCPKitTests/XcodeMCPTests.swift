@@ -61,6 +61,19 @@ struct XcodeMCPTests {
         #expect(await transport.closeCount() == 1)
     }
 
+    @Test func asyncInitializerRejectsUnrepresentableServerErrorCode() async throws {
+        let transport = FakeXcodeMCPTransport(responseErrors: [
+            "initialize": .object(["code": .double(1e100), "message": .string("invalid code")])
+        ])
+
+        await #expect(throws: XcodeMCPError.invalidResponse(
+            "JSON-RPC error code is not a representable integer"
+        )) {
+            _ = try await XcodeMCP(transport: transport)
+        }
+        #expect(await transport.closeCount() == 1)
+    }
+
     @Test func asyncInitializerRejectsUnsupportedInitializeProtocolVersion() async throws {
         let transport = FakeXcodeMCPTransport(initializeResult: .object([
             "protocolVersion": .string("2099-01-01"),

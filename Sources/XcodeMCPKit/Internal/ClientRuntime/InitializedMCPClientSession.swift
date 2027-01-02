@@ -635,8 +635,10 @@ private extension InitializedMCPClientSession {
                 guard let pending = pendingRequests.take(idKey: idKey) else { return }
                 pending.progressLane?.closeAdmission()
                 pending.sendTaskOwner.cancel()
-                if let errorValue = object["error"] {
-                    pending.continuation.finish(throwing: parseServerError(errorValue))
+                if case .object(let error) = object["error"] {
+                    pending.continuation.finish(throwing: MCPRuntimeError.serverError(from: error))
+                } else if object["error"] != nil {
+                    pending.continuation.finish(throwing: MCPRuntimeError.invalidResponse("JSON-RPC error is not an object"))
                 } else {
                     pending.continuation.yield(object["result"] ?? .null)
                     pending.continuation.finish()
@@ -709,11 +711,10 @@ private extension InitializedMCPClientSession {
         case .object, .array, .bool, .null: nil
         }
     }
+}
 
-    func parseServerError(_ value: JSONValue) -> MCPRuntimeError {
-        guard case .object(let object) = value else {
-            return .invalidResponse("JSON-RPC error is not an object")
-        }
+extension MCPRuntimeError {
+    static func serverError(from object: [String: JSONValue]) -> Self {
         let code: Int?
         switch object["code"] {
         case .number(.int(let value)): code = Int(exactly: value)
