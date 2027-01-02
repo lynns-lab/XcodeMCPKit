@@ -104,7 +104,7 @@ struct NativePreviewBinaryTests {
 @MainActor
 func compilePreviewLibrary(at binary: URL, value: Int = 0, uuid: Bool = true,
                            platform: NativePreviewPlatform = .iOS, installName: String = "@rpath/libPreviewFixture.dylib",
-                           libraries: [URL] = [], allowedClient: String? = nil) async throws {
+                           libraries: [URL] = []) async throws {
     try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
     let source = binary.appendingPathExtension("c")
     try Data("int preview_fixture_value(void) { return \(value); }\n".utf8).write(to: source)
@@ -115,7 +115,6 @@ func compilePreviewLibrary(at binary: URL, value: Int = 0, uuid: Bool = true,
                      "-isysroot", sdk, source.path, "-install_name", installName, "-o", binary.path,
                      "-Wl,-no_adhoc_codesign"] + libraries.map(\.path)
     if !uuid { arguments.append("-Wl,-no_uuid") }
-    if let allowedClient { arguments.append("-Wl,-allowable_client," + allowedClient) }
     try await previewBinaryOutput("/usr/bin/xcrun", arguments)
 }
 
