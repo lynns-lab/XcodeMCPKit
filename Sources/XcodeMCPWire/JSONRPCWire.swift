@@ -226,12 +226,17 @@ extension JSONRPC {
             return result
         }
 
+        package static func errorCode(_ value: Any?) -> Int? {
+            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            // JSONSerialization preserves long decimal literals that would round through Double.
+            if let decimal = number as? NSDecimalNumber { return Int(decimal.stringValue) }
+            return Int(exactly: number)
+        }
+
         package static func errorPayload(inResponseObject object: [String: Any]) -> ErrorPayload? {
             guard object["result"] == nil,
                   let errorObject = object["error"] as? [String: Any],
-                  let number = errorObject["code"] as? NSNumber,
-                  CFGetTypeID(number) != CFBooleanGetTypeID(),
-                  let code = Int(number.stringValue) ?? Int(exactly: number.doubleValue),
+                  let code = errorCode(errorObject["code"]),
                   let message = errorObject["message"] as? String else { return nil }
             let data = errorObject["data"].flatMap(JSONValue.init(any:))
             return ErrorPayload(code: code, message: message, data: data)

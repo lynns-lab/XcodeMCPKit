@@ -996,13 +996,7 @@ private extension MCPClientSessionAuthority {
     nonisolated static func validateInitializeResponse(_ envelope: MCPClientEnvelope) throws -> String {
         let object = try JSONRPC.Wire.object(fromData: envelope.data)
         if let error = object["error"] as? [String: Any] {
-            let code = (error["code"] as? NSNumber)?.intValue ?? 0
-            let message = error["message"] as? String ?? "MCP server error"
-            throw MCPRuntimeError.serverError(
-                code: code,
-                message: message,
-                data: error["data"].flatMap(JSONValue.init(any:))
-            )
+            throw MCPRuntimeError.serverError(from: error)
         } else if object["error"] != nil {
             throw MCPRuntimeError.invalidResponse("initialize error is not an object")
         }

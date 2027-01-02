@@ -61,8 +61,16 @@ func ownedPreviewValue<Value>(_ value: Value) async throws -> NativeSwiftValue {
 
 @MainActor
 func previewSource(_ preview: NativeSwiftValue) async throws -> NativeSwiftValue {
-    let dataSource = try await ABIRuntime.shared.resolve(
-        .swift(.type("DeveloperToolsSupport.Preview.DataSource")), in: .framework(named: "DeveloperToolsSupport"))
+    let dataSource: NativeSwiftType
+    do {
+        dataSource = try await ABIRuntime.shared.resolve(
+            .swift(.type("DeveloperToolsSupport.Preview.DataSource")), in: .framework(named: "DeveloperToolsSupport"))
+    } catch ABIResolutionError.declarationNotFound {
+        // Earlier runtimes expose the preview source directly.
+        let getter = try await preview.type.resolve(
+            .swift(.getter("source", as: (() -> NativeSwiftValue).self, receiverABI: .opaque(named: preview.type.name))))
+        return try unsafe getter.unsafeInvoke(on: preview).copyUnderlyingValue()
+    }
     let getter = try await preview.type.resolve(
         .swift(
             .getter(

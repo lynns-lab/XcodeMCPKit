@@ -32,6 +32,7 @@ package protocol XcodeMCPTransport: Sendable {
     func close(headers: MCPConnectionHeaders) async
 }
 
+#if os(macOS)
 package final class ProcessXcodeMCPTransport: XcodeMCPTransport {
     package nonisolated let events: AsyncStream<XcodeMCPTransportEvent>
 
@@ -127,3 +128,4 @@ package final class ProcessXcodeMCPTransport: XcodeMCPTransport {
         await bridgeTask.value
     }
 }
+#endif

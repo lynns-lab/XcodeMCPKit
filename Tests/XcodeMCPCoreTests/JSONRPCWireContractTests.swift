@@ -11,6 +11,8 @@ struct JSONRPCWireContractTests {
             #"{"error":{"code":-32000}}"#,
             #"{"error":{"code":true,"message":"boolean"}}"#,
             #"{"error":{"code":1.5,"message":"fraction"}}"#,
+            #"{"error":{"code":12345678901234567.01,"message":"fraction"}}"#,
+            #"{"error":{"code":-9223372036854775809,"message":"underflow"}}"#,
             #"{"error":{"code":18446744073709551615,"message":"overflow"}}"#,
             #"{"error":{"code":-32000,"message":1}}"#,
             #"{"result":{},"error":{"code":-32000,"message":"both"}}"#
@@ -22,6 +24,9 @@ struct JSONRPCWireContractTests {
             let object = JSONRPC.Wire.errorResponseObject(id: nil, code: code, message: "valid")
             #expect(JSONRPC.Wire.errorPayload(inResponseObject: object)?.code == code)
         }
+        let raw = #"{"error":{"code":\#(Int.max).0,"message":"exact integer"}}"#
+        let object = try JSONRPC.Wire.object(fromData: Data(raw.utf8))
+        #expect(JSONRPC.Wire.errorPayload(inResponseObject: object)?.code == Int.max)
     }
 
     @Test func requestAndResponseBuildersRemainStable() throws {

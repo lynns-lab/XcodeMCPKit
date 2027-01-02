@@ -649,6 +649,8 @@ struct NativePreviewToolTests {
         let original: [String: Any] = ["CFBundleIdentifier": "dev.lynnswap.WatchFixture",
             "WKCompanionAppBundleIdentifier": "dev.lynnswap.Companion", "WKRunsIndependentlyOfCompanionApp": true]
         let info = NativePreviewStaging.rendererInfo(original, platform: .watchOS)
+        #expect(info["MinimumOSVersion"] as? String == "11.4")
+        #expect(NativePreviewPlatform.watchOS.triple == "arm64-apple-watchos11.4-simulator")
         #expect(info["WKApplication"] as? Bool == true)
         #expect(info["WKWatchOnly"] as? Bool == true)
         #expect(info["WKCompanionAppBundleIdentifier"] == nil)

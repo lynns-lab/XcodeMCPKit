@@ -12,7 +12,7 @@ let strictSwiftSettings: [SwiftSetting] = [
 let package = Package(
     name: "XcodeMCPKit",
     platforms: [
-        .macOS("15.4"), .iOS("18.4"), .tvOS("18.4"), .watchOS("27.0"), .visionOS("2.4")
+        .macOS("15.4"), .iOS("18.4"), .tvOS("18.4"), .watchOS("11.4"), .visionOS("2.4")
     ],
     products: [
         .library(
@@ -46,7 +46,7 @@ let package = Package(
         .library(name: "XcodeMCPPreviewRenderer", type: .static, targets: ["XcodeMCPPreviewRenderer"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/lynnswap/ABIBridge.git", exact: "0.23.0"),
+        .package(url: "https://github.com/lynns-lab/ABIBridge.git", exact: "0.24.0"),
         .package(url: "https://github.com/p-x9/MachOKit.git", exact: "0.57.0"),
         .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.8.2"),
         .package(url: "https://github.com/apple/swift-nio.git", from: "2.0.0"),

@@ -75,6 +75,9 @@ let config = XcodeMCPConfiguration(
 let xcode = try await XcodeMCP(configuration: config)
 ```
 
+On watchOS 11.4 or later, use `.server(at:)` with a URL the watch can reach.
+On a physical watch, the loopback address in this example points to the watch itself.
+
 Discovery files written by the server are supported as well:
 
 ```swift
@@ -112,7 +115,7 @@ restart. Absolute workspace paths also load saved models in the default headless
 host when explicit Open is unnecessary. See [workspace usage](../../Docs/usage.md)
 for saved-file behavior, schemes, device sessions, and optional host selection.
 
-### Standalone native session
+### Standalone native session on macOS
 
 A standalone client starts its own headless native host. It needs the signed
 `XcodeMCPNativeHost.app`, found from installation paths or supplied explicitly:
@@ -174,8 +177,9 @@ let symbols = try await xcode.request(
 
 `XcodeMCPConfiguration` controls transport selection and MCP initialization:
 
-- `transport` chooses `.server()`, `.server(discoveryFile:)`, `.server(at:)`,
-  `.nativeHost(bundleURL:developerDirectoryURL:)`, or
+- `transport` chooses `.server()`, `.server(discoveryFile:)`, or `.server(at:)`.
+  On macOS, it can also launch a child process with
+  `.nativeHost(bundleURL:developerDirectoryURL:)` or
   `.process(command:arguments:environment:)`.
 - The default transport is `.server()` and requires a running server with a
   discovery record.

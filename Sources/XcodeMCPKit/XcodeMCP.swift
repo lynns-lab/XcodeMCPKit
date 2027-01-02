@@ -4,7 +4,7 @@ import Foundation
 /// Settings used to connect to and initialize an MCP endpoint.
 ///
 /// The default configuration connects to the running XcodeMCPKit server, which
-/// loads saved workspace models in its owned headless host. Use
+/// loads saved workspace models in its owned headless host. On macOS, use
 /// ``XcodeMCPConfiguration/Transport/nativeHost(bundleURL:developerDirectoryURL:)``
 /// for a standalone native host, or
 /// ``XcodeMCPConfiguration/Transport/process(command:arguments:environment:)``
@@ -15,8 +15,10 @@ public struct XcodeMCPConfiguration: Equatable, Sendable {
         package enum Storage: Equatable, Sendable {
             case endpoint(URL)
             case discoveryFile(URL)
+            #if os(macOS)
             case nativeHost(bundleURL: URL?, developerDirectoryURL: URL?)
             case process(command: String, arguments: [String], environment: [String: String])
+            #endif
         }
 
         package let storage: Storage
@@ -49,6 +51,7 @@ public struct XcodeMCPConfiguration: Equatable, Sendable {
             Self(storage: .endpoint(endpoint))
         }
 
+        #if os(macOS)
         /// A windowless native host that the client launches and owns.
         ///
         /// - Parameters:
@@ -77,6 +80,7 @@ public struct XcodeMCPConfiguration: Equatable, Sendable {
                 environment: environment
             ))
         }
+        #endif
     }
 
     /// What the client connects to.
@@ -130,8 +134,8 @@ public struct XcodeMCPConfiguration: Equatable, Sendable {
 /// `XcodeMCP` connects through the configured transport, performs the MCP
 /// initialize handshake, and exposes the dynamic Xcode tool catalog through
 /// ``listTools(timeout:)`` and ``callTool(_:arguments:timeout:onProgress:)``.
-/// The default transport connects to the running server. Other transports
-/// start an owned windowless host or another MCP process.
+/// The default transport connects to the running server. On macOS, the client
+/// can also start a windowless host or another MCP process.
 ///
 /// The tool catalog is discovered at runtime. This package intentionally does
 /// not promise tool-specific Swift methods or typed request/response models for
@@ -189,6 +193,7 @@ public actor XcodeMCP {
         do {
             let recipe: MCPTransportRecipe
             switch configuration.transport.storage {
+            #if os(macOS)
             case .nativeHost(let bundleURL, let developerDirectoryURL):
                 recipe = MCPTransportRecipe {
                     let invocation = try NativeHostInvocation.resolve(
@@ -209,6 +214,7 @@ public actor XcodeMCP {
                         environment: environment
                     )
                 }
+            #endif
             case .endpoint(let endpoint):
                 recipe = MCPTransportRecipe {
                     try await StreamableHTTPXcodeMCPTransport.start(

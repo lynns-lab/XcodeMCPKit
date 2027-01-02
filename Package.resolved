@@ -1,13 +1,13 @@
 {
-  "originHash" : "a4038f8c1c64a04e7a1d62add902485d119f0c85a62f4a75c9564543435eb5b9",
+  "originHash" : "e9bd591c6e7b0c1068d8d6762cd79d7b6e1935b9e90f71776d1d2556465a326f",
   "pins" : [
     {
       "identity" : "abibridge",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/lynnswap/ABIBridge.git",
+      "location" : "https://github.com/lynns-lab/ABIBridge.git",
       "state" : {
-        "revision" : "99ab40907b8bcb7d5e340c0433041cb27cf135bb",
-        "version" : "0.23.0"
+        "revision" : "2a95cfb86a414fc9a99e5e52848f063c0b64fbd3",
+        "version" : "0.24.0"
       }
     },
     {
@@ -139,10 +139,10 @@
     {
       "identity" : "zdlibffi",
       "kind" : "remoteSourceControl",
-      "location" : "https://github.com/lynnswap/ZDLibffi.git",
+      "location" : "https://github.com/lynns-lab/ZDLibffi.git",
       "state" : {
-        "revision" : "e9737c755088a4a3d2ba03f2ca5bfeadff9c09b2",
-        "version" : "0.380.1"
+        "revision" : "c77058e962ab7beb8690c1b81b05c91ac5c3add3",
+        "version" : "0.383.1"
       }
     }
   ],
