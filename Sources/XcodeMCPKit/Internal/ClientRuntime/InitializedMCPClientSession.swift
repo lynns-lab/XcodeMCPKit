@@ -626,28 +626,28 @@ private extension InitializedMCPClientSession {
 
     func handleMessage(_ envelope: MCPClientEnvelope) async {
         do {
-            let object = try parseJSONObject(envelope.data)
-            if let id = object["id"], let idKey = jsonRPCIDKey(id) {
-                if object["method"]?.stringValue != nil {
+            let object = try JSONRPC.Wire.object(fromData: envelope.data)
+            if let id = object["id"].flatMap(JSONValue.init(any:)), let idKey = jsonRPCIDKey(id) {
+                if object["method"] is String {
                     try await respondToUnsupportedServerRequest(id: id)
                     return
                 }
                 guard let pending = pendingRequests.take(idKey: idKey) else { return }
                 pending.progressLane?.closeAdmission()
                 pending.sendTaskOwner.cancel()
-                if case .object(let error) = object["error"] {
+                if let error = object["error"] as? [String: Any] {
                     pending.continuation.finish(throwing: MCPRuntimeError.serverError(from: error))
                 } else if object["error"] != nil {
                     pending.continuation.finish(throwing: MCPRuntimeError.invalidResponse("JSON-RPC error is not an object"))
                 } else {
-                    pending.continuation.yield(object["result"] ?? .null)
+                    pending.continuation.yield(JSONRPC.Wire.resultValue(inResponseObject: object) ?? .null)
                     pending.continuation.finish()
                 }
                 return
             }
 
-            if object["method"]?.stringValue == "notifications/progress",
-               let params = object["params"],
+            if envelope.method == "notifications/progress",
+               let params = object["params"].flatMap(JSONValue.init(any:)),
                let token = params.progressToken,
                let handler = progressHandlers[token],
                let lane = progressLanes[token]
@@ -697,14 +697,6 @@ private extension InitializedMCPClientSession {
         return .object(object)
     }
 
-    func parseJSONObject(_ data: Data) throws -> [String: JSONValue] {
-        let raw = try JSONRPC.Wire.object(fromData: data)
-        guard let value = JSONValue(any: raw), case .object(let object) = value else {
-            throw MCPRuntimeError.invalidResponse("JSON-RPC message is not an object")
-        }
-        return object
-    }
-
     func jsonRPCIDKey(_ value: JSONValue) -> String? {
         switch value {
         case .string, .number: JSONRPC.ID(any: value.foundationObject)?.key
@@ -714,28 +706,16 @@ private extension InitializedMCPClientSession {
 }
 
 extension MCPRuntimeError {
-    static func serverError(from object: [String: JSONValue]) -> Self {
-        let code: Int?
-        switch object["code"] {
-        case .number(.int(let value)): code = Int(exactly: value)
-        case .number(.double(let value)): code = Int(exactly: value)
-        default: code = nil
-        }
-        guard let code else {
+    static func serverError(from object: [String: Any]) -> Self {
+        guard let code = JSONRPC.Wire.errorCode(object["code"]) else {
             return .invalidResponse("JSON-RPC error code is not a representable integer")
         }
-        let message: String
-        if case .string(let value) = object["message"] { message = value } else { message = "MCP server error" }
-        return .serverError(code: code, message: message, data: object["data"])
+        let message = object["message"] as? String ?? "MCP server error"
+        return .serverError(code: code, message: message, data: object["data"].flatMap(JSONValue.init(any:)))
     }
 }
 
 private extension JSONValue {
-    var stringValue: String? {
-        guard case .string(let value) = self else { return nil }
-        return value
-    }
-
     var progressToken: String? {
         guard case .object(let object) = self,
               case .string(let token) = object["progressToken"] else { return nil }
